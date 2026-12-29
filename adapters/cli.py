@@ -1,0 +1,70 @@
+"""CLI entry point (composition root) for Sagittarius Python lint."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import tomllib
+from pathlib import Path
+
+from adapters.config import PythonRulesLoader
+from adapters.files import LocalFileStore
+from adapters.process import SubprocessRunner
+from adapters.workspace import GitWorkspace
+from pythonlint.use_case import LintWorkspace
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sagittarius plugin command line interface.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    py_parser = subparsers.add_parser("pythonlint", help="Run Python OOP/composition AST rules lint")
+    py_parser.add_argument(
+        "files",
+        nargs="*",
+        help="Python files to check (relative to root; default: changed staged files or workspace)",
+    )
+    py_parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="check staged blobs from the git index instead of working tree contents",
+    )
+    py_parser.add_argument(
+        "--root",
+        default=None,
+        help="target repository/directory (default: git toplevel of cwd, or cwd when outside git)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.command == "pythonlint":
+        runner = SubprocessRunner()
+        workspace = GitWorkspace(runner, LocalFileStore())
+        root = (
+            Path(args.root).expanduser().resolve()
+            if args.root
+            else workspace.resolve_root(Path.cwd())
+        )
+        try:
+            config = PythonRulesLoader().load()
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+            print(f"python-rules lint: cannot load bundled rules config: {exc}", file=sys.stderr)
+            return 2
+
+        report = LintWorkspace(config, workspace).execute(root, args.files, args.staged)
+        scope = "staged" if report.staged else "Python"
+        if report.exit_code == 2:
+            for rel in report.missing:
+                print(f"lint-python: cannot read {rel}", file=sys.stderr)
+            return 2
+        if report.exit_code == 0:
+            print(f"python-rules lint: OK ({report.checked_count} {scope} files)")
+            return 0
+        for violation in report.violations:
+            print(f"ERROR: {violation.format()}", file=sys.stderr)
+        print(f"python-rules lint: {len(report.violations)} violation(s)", file=sys.stderr)
+        return 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

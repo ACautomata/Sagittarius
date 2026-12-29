@@ -1,0 +1,14 @@
+{
+  "name": "sagittarius",
+  "owner": {
+    "name": "ACautomata"
+  },
+  "description": "Self-contained marketplace for the Sagittarius development standards plugin.",
+  "plugins": [
+    {
+      "name": "sagittarius",
+      "source": "./",
+      "description": "Unified Git Flow, Conventional Commits, Python OOP AST lint, and explicit auto-mode rule sync."
+    }
+  ]
+}
