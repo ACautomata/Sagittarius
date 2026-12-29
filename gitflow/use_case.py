@@ -247,8 +247,10 @@ class GitFlowLint:
             branch = resolved.remote_branch()
             if branch is None or self.rules.check_remote_branch_name(branch):
                 continue
-            candidate = resolved.local_sha if not self.is_zero_sha(resolved.local_sha) else (
-                resolved.source or "HEAD"
+            candidate = (
+                resolved.local_sha
+                if resolved.local_sha and not self.is_zero_sha(resolved.local_sha)
+                else (resolved.source or "HEAD")
             )
             if not self.git.has_commit(root, candidate):
                 continue
