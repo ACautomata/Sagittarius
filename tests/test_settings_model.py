@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from settings.model import (
+    DEFAULTS_MARKER,
+    SettingsDiagnosis,
+    SettingsDocument,
+    SettingsError,
+    SettingsRuleSet,
+)
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+class SettingsRuleSetTest(unittest.TestCase):
+    def load_rules(self) -> SettingsRuleSet:
+        raw = json.loads(
+            (PLUGIN_ROOT / "config" / "settings-rules.json").read_text(encoding="utf-8")
+        )
+        return SettingsRuleSet.from_mapping(raw)
+
+    def test_bundled_rules_have_expected_counts_and_disjoint_whitelist(self) -> None:
+        rules = self.load_rules()
+        self.assertEqual(7, len(rules.soft_deny))
+        self.assertEqual(2, len(rules.hard_deny))
+        self.assertEqual(13, len(rules.permissions_deny))
+        self.assertEqual(17, len(rules.legacy_soft_deny))
+        self.assertFalse(set(rules.legacy_soft_deny) & set(rules.soft_deny))
+        self.assertEqual(
+            (
+                "EnterPlanMode",
+                "ExitPlanMode",
+                "DesignSync",
+                "NotebookEdit",
+                "RemoteTrigger",
+                "ReportFindings",
+                "ScheduleWakeup",
+                "AskUserQuestion",
+                "CronCreate",
+                "ExitWorktree",
+                "EnterWorktree",
+                "CronDelete",
+                "CronList",
+            ),
+            rules.permissions_deny,
+        )
+
+    def test_soft_deny_wording_matches_language_neutral_and_python_contracts(self) -> None:
+        rules = self.load_rules()
+        by_title = {item.split(":", 1)[0]: item for item in rules.soft_deny}
+        expected_titles = {
+            "Depend on Ports",
+            "Layout",
+            "Class Shape",
+            "Model Owns Rules",
+            "Task Logic",
+            "No Scripts Directory",
+            "Explicit Imports",
+        }
+        self.assertEqual(expected_titles, set(by_title))
+        for title in ("Depend on Ports", "Layout", "Class Shape", "Model Owns Rules", "Task Logic"):
+            self.assertNotIn("Python", by_title[title])
+            self.assertNotIn("python-rules.toml", by_title[title])
+            self.assertNotIn(".toml", by_title[title])
+        self.assertIn("configured framework", by_title["Class Shape"])
+        self.assertIn("Makefile", by_title["Task Logic"])
+        self.assertIn("make", by_title["Task Logic"])
+        self.assertIn("CMake", by_title["Task Logic"])
+        self.assertIn("cmake", by_title["Task Logic"])
+        scripts = by_title["No Scripts Directory"]
+        self.assertIn("scripts/", scripts)
+        for token in ("build", "test", "lint", "migration", "release"):
+            self.assertIn(token, scripts)
+        self.assertIn("Makefile", scripts)
+        self.assertIn("make", scripts)
+        self.assertIn("CMake", scripts)
+        self.assertIn("cmake", scripts)
+        self.assertIn("CTest", scripts)
+        explicit = by_title["Explicit Imports"]
+        self.assertIn("Python", explicit)
+        self.assertIn("importlib.util.find_spec", explicit)
+        self.assertIn("sys.modules", explicit)
+
+    def test_hard_deny_rules_are_exact_reference_strings(self) -> None:
+        rules = self.load_rules()
+        self.assertEqual(
+            'Worktree Isolation: spawn an implementer (Agent tool; implementer/feature/refactoring/bug-fix/perf roles or task names) without native isolation="worktree". Implementers run only in native isolated git worktree; mergers may use integration worktree; read-only Explore/plan/research/code-review need none.',
+            rules.hard_deny[0],
+        )
+        self.assertEqual(
+            "File Write Roots: file write/edit/create/delete/move (Write, Edit, MultiEdit, NotebookEdit; shell >, >>, tee, cp, mv, rm, mkdir, touch, sed -i, dd) outside git repo and metadata, session project (CLAUDE_PROJECT_DIR), linked worktrees from git worktree list, or system temp (/tmp, /private/tmp, /var/tmp, TMPDIR). Reads/listings allowed anywhere.",
+            rules.hard_deny[1],
+        )
+
+    def test_overlapping_whitelist_and_new_rule_is_rejected(self) -> None:
+        rules = self.load_rules()
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=rules.soft_deny,
+                hard_deny=rules.hard_deny,
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=(rules.soft_deny[0], *rules.legacy_soft_deny[1:]),
+            )
+
+    def test_wrong_counts_or_duplicate_entries_rejected(self) -> None:
+        rules = self.load_rules()
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=rules.soft_deny[:6],
+                hard_deny=rules.hard_deny,
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=rules.legacy_soft_deny,
+            )
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=(rules.soft_deny[0], *rules.soft_deny[:6]),
+                hard_deny=rules.hard_deny,
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=rules.legacy_soft_deny,
+            )
+
+
+class SettingsSyncModelTest(unittest.TestCase):
+    def load_rules(self) -> SettingsRuleSet:
+        raw = json.loads(
+            (PLUGIN_ROOT / "config" / "settings-rules.json").read_text(encoding="utf-8")
+        )
+        return SettingsRuleSet.from_mapping(raw)
+
+    def test_fresh_document_creates_defaults_and_all_plugin_rules(self) -> None:
+        rules = self.load_rules()
+        doc = SettingsDocument({}, rules)
+        summary = doc.sync()
+        self.assertTrue(summary.changed)
+        data = doc.to_mapping()
+        self.assertEqual([DEFAULTS_MARKER, *rules.soft_deny], data["autoMode"]["soft_deny"])
+        self.assertEqual([DEFAULTS_MARKER, *rules.hard_deny], data["autoMode"]["hard_deny"])
+        self.assertEqual(list(rules.permissions_deny), data["permissions"]["deny"])
+        self.assertNotIn(DEFAULTS_MARKER, data["permissions"]["deny"])
+
+    def test_defaults_marker_position_preserved_and_replacement_respected(self) -> None:
+        rules = self.load_rules()
+        middle_defaults = {
+            "autoMode": {"soft_deny": ["user-a", DEFAULTS_MARKER, "user-b"]},
+            "permissions": {"deny": ["Bash(rm:*)"]},
+        }
+        doc = SettingsDocument(middle_defaults, rules)
+        doc.sync()
+        soft = doc.to_mapping()["autoMode"]["soft_deny"]
+        self.assertEqual(DEFAULTS_MARKER, soft[1])
+        self.assertEqual("user-a", soft[0])
+        self.assertEqual("user-b", soft[2])
+        self.assertEqual(list(rules.soft_deny), soft[3:])
+        hard = doc.to_mapping()["autoMode"]["hard_deny"]
+        self.assertEqual(DEFAULTS_MARKER, hard[0])
+        deny = doc.to_mapping()["permissions"]["deny"]
+        self.assertEqual("Bash(rm:*)", deny[0])
+        self.assertNotIn(DEFAULTS_MARKER, deny)
+
+        no_defaults = {
+            "autoMode": {"soft_deny": ["custom-only"]},
+            "permissions": {"deny": []},
+        }
+        doc2 = SettingsDocument(no_defaults, rules)
+        doc2.sync()
+        soft2 = doc2.to_mapping()["autoMode"]["soft_deny"]
+        self.assertEqual("custom-only", soft2[0])
+        self.assertNotIn(DEFAULTS_MARKER, soft2)
+        self.assertEqual(list(rules.soft_deny), soft2[1:])
+        self.assertNotIn(DEFAULTS_MARKER, doc2.to_mapping()["permissions"]["deny"])
+
+
+class SettingsRemoveAndCleanupModelTest(unittest.TestCase):
+    def load_rules(self) -> SettingsRuleSet:
+        raw = json.loads(
+            (PLUGIN_ROOT / "config" / "settings-rules.json").read_text(encoding="utf-8")
+        )
+        return SettingsRuleSet.from_mapping(raw)
+
+    def test_legacy_17_removed_exactly_keeping_pstack_custom_and_prefix_near_match(self) -> None:
+        pstack = (
+            "Subagent Without Assigned Model: Spawning a subagent (Agent tool or pstack team worker) "
+            "without an explicit model argument when its role has a concrete model assigned."
+        )
+        rules = self.load_rules()
+        prefix_near = f"{rules.soft_deny[0]} extra-user-suffix"
+        existing_soft = [
+            DEFAULTS_MARKER,
+            *rules.legacy_soft_deny,
+            pstack,
+            "My custom rule: never remove me.",
+            prefix_near,
+            rules.soft_deny[2],
+        ]
+        data = {
+            "env": {"SECRET_TOKEN": "should-not-leak"},
+            "autoMode": {
+                "soft_deny": existing_soft,
+                "hard_deny": ["user-hard", rules.hard_deny[0]],
+                "environment": {"org": "example"},
+                "allow": ["custom allow"],
+            },
+            "permissions": {"deny": ["CustomTool"], "allow": ["Read"]},
+            "statusLine": {"type": "command", "command": "starship"},
+        }
+        doc = SettingsDocument(data, rules)
+        summary = doc.sync()
+        out = doc.to_mapping()
+        soft = out["autoMode"]["soft_deny"]
+        for legacy in rules.legacy_soft_deny:
+            self.assertNotIn(legacy, soft)
+        self.assertEqual(summary.legacy_removed, 17)
+        self.assertIn(pstack, soft)
+        self.assertIn("My custom rule: never remove me.", soft)
+        self.assertIn(prefix_near, soft)
+        self.assertEqual(DEFAULTS_MARKER, soft[0])
+        for rule in rules.soft_deny:
+            self.assertEqual(1, soft.count(rule))
+        for tool in rules.permissions_deny:
+            self.assertEqual(1, out["permissions"]["deny"].count(tool))
+        self.assertEqual("CustomTool", out["permissions"]["deny"][0])
+        self.assertEqual({"type": "command", "command": "starship"}, out["statusLine"])
+        self.assertEqual({"SECRET_TOKEN": "should-not-leak"}, out["env"])
+        self.assertEqual({"org": "example"}, out["autoMode"]["environment"])
+        self.assertEqual(["custom allow"], out["autoMode"]["allow"])
+        self.assertEqual(["Read"], out["permissions"]["allow"])
+        self.assertNotIn("SECRET_TOKEN", repr(summary))
+
+        # Original input dict untouched (deep copy semantics)
+        self.assertEqual(len(rules.legacy_soft_deny) + 5, len(data["autoMode"]["soft_deny"]))
+
+        # Second sync is a no-op and diagnose reports fully synced
+        second = SettingsDocument(out, rules)
+        second_summary = second.sync()
+        self.assertFalse(second_summary.changed)
+        self.assertEqual(out, second.to_mapping())
+        self.assertTrue(second.diagnose().fully_synced)
+
+    def test_remove_strips_only_plugin_rules_and_is_idempotent(self) -> None:
+        rules = self.load_rules()
+        doc = SettingsDocument(
+            {
+                "autoMode": {"soft_deny": ["user-soft", DEFAULTS_MARKER]},
+                "permissions": {"allow": ["Bash(ls:*)"]},
+            },
+            rules,
+        )
+        doc.sync()
+        synced = doc.to_mapping()
+        sync_only = SettingsDocument(synced, rules)
+        summary = sync_only.remove()
+        self.assertTrue(summary.changed)
+        removed = sync_only.to_mapping()
+        self.assertEqual(["user-soft", DEFAULTS_MARKER], removed["autoMode"]["soft_deny"])
+        self.assertEqual([DEFAULTS_MARKER], removed["autoMode"]["hard_deny"])
+        self.assertEqual([], removed["permissions"]["deny"])
+        self.assertEqual(["Bash(ls:*)"], removed["permissions"]["allow"])
+
+        again = SettingsDocument(removed, rules)
+        self.assertFalse(again.remove().changed)
+        self.assertEqual(removed, again.to_mapping())
+
+    def test_remove_does_not_create_absent_sections_or_arrays(self) -> None:
+        rules = self.load_rules()
+        doc = SettingsDocument({"env": {"A": "B"}, "permissions": {"allow": ["Read"]}}, rules)
+        summary = doc.remove()
+        self.assertFalse(summary.changed)
+        self.assertEqual({"env": {"A": "B"}, "permissions": {"allow": ["Read"]}}, doc.to_mapping())
+
+    def test_diagnose_counts_missing_and_stale_and_formats_guidance(self) -> None:
+        rules = self.load_rules()
+        partial_soft = [rules.soft_deny[0], *rules.legacy_soft_deny[:3]]
+        doc = SettingsDocument(
+            {"autoMode": {"soft_deny": partial_soft, "hard_deny": list(rules.hard_deny)}},
+            rules,
+        )
+        diag = doc.diagnose()
+        self.assertTrue(diag.exists)
+        self.assertFalse(diag.fully_synced)
+        self.assertEqual(6, diag.soft_missing)
+        self.assertEqual(3, diag.soft_stale)
+        self.assertEqual(0, diag.hard_missing)
+        self.assertEqual(13, diag.permissions_missing)
+        lines = diag.format_lines(Path("/tmp/example/settings.json"))
+        text = "\n".join(lines)
+        self.assertIn("缺少 6 条 / 存在 3 条待清理旧条目", text)
+        self.assertIn("autoMode.hard_deny: 已全部同步", text)
+        self.assertIn("permissions.deny: 缺少 13 条", text)
+        self.assertIn("/sagittarius:sync", text)
+        self.assertNotIn("$defaults", text)
+
+        missing_lines = SettingsDiagnosis.not_found().format_lines(Path("/tmp/none/settings.json"))
+        self.assertIn("未找到用户 settings", "\n".join(missing_lines))
+        self.assertIn("/sagittarius:sync", "\n".join(missing_lines))
+
+
+class SettingsValidationModelTest(unittest.TestCase):
+    def load_rules(self) -> SettingsRuleSet:
+        raw = json.loads(
+            (PLUGIN_ROOT / "config" / "settings-rules.json").read_text(encoding="utf-8")
+        )
+        return SettingsRuleSet.from_mapping(raw)
+
+    def test_invalid_shapes_raise_settings_error(self) -> None:
+        rules = self.load_rules()
+        bad_inputs = [
+            [],
+            "not-object",
+            None,
+            {"autoMode": []},
+            {"autoMode": "broken"},
+            {"permissions": [1, 2]},
+            {"autoMode": {"soft_deny": "oops"}},
+            {"autoMode": {"soft_deny": [123]}},
+            {"autoMode": {"hard_deny": ["ok", None]}},
+            {"permissions": {"deny": {"a": 1}}},
+        ]
+        for bad in bad_inputs:
+            with self.subTest(bad=bad), self.assertRaises(SettingsError):
+                SettingsDocument(bad, rules)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

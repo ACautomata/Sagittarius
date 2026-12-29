@@ -11,6 +11,7 @@ from adapters.config import PythonRulesLoader
 from adapters.files import LocalFileStore
 from adapters.gitflow_cli import GitFlowCli
 from adapters.process import SubprocessRunner
+from adapters.settings_cli import SettingsCli
 from adapters.workspace import GitWorkspace
 from pythonlint.use_case import LintWorkspace
 
@@ -37,7 +38,19 @@ def main(argv: list[str] | None = None) -> int:
     GitFlowCli().configure_parser(
         subparsers.add_parser("gitflow", help="Run Git Flow branch, commit, push, and PR rules")
     )
+    settings_cli = SettingsCli()
+    settings_cli.configure_sync_parser(
+        subparsers.add_parser("sync", help="Explicitly sync or remove plugin rules in user settings.json")
+    )
+    settings_cli.configure_doctor_parser(
+        subparsers.add_parser("doctor", help="Read-only settings sync and repo git-flow readiness diagnosis")
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "sync":
+        return settings_cli.execute_sync(args)
+    if args.command == "doctor":
+        return settings_cli.execute_doctor(args)
 
     if args.command == "gitflow":
         return GitFlowCli().execute(args)
