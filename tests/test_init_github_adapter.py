@@ -136,8 +136,8 @@ class GhInitGatewayTest(unittest.TestCase):
         self.assertEqual([(11, "protect-main-develop")], [(s.ruleset_id, s.name) for s in summaries])
         details = gw.get_ruleset("acme/demo", 11)
         self.assertEqual("active", details.body["enforcement"])
-        gw.create_ruleset("acme/demo", '{"name":"restrict-branch-creation"}')
-        gw.update_ruleset("acme/demo", 11, '{"name":"protect-main-develop"}')
+        gw.create_ruleset("acme/demo", {"name": "restrict-branch-creation"})
+        gw.update_ruleset("acme/demo", 11, {"name": "protect-main-develop"})
         self.assertIn("POST", runner.calls[2].args)
         self.assertIn("PUT", runner.calls[3].args)
         self.assertTrue(runner.calls[3].args[-2:][0] == "repos/acme/demo/rulesets/11" or "repos/acme/demo/rulesets/11" in runner.calls[3].args)
@@ -152,10 +152,8 @@ class GhInitGatewayTest(unittest.TestCase):
             self.ok("https://github.com/acme/demo/pull/77\n"),
             CommandResult(0, b"", b""),
         ])
-        found = gw.find_init_issue("acme/demo", "<!-- sagittarius-init -->")
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual(8, found.number)
+        candidates = gw.issue_candidates("acme/demo", "<!-- sagittarius-init -->")
+        self.assertEqual([5, 8], [c.number for c in candidates])
 
         created_issue = gw.create_issue("acme/demo", "Title", "Body marker")
         self.assertEqual(9, created_issue.number)

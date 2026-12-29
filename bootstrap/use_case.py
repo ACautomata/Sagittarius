@@ -27,7 +27,6 @@ from bootstrap.model import (
     LocalInitSnapshot,
     ProgressCallback,
     PullRequestInfo,
-    PullRequestState,
     RunContext,
     StepKind,
 )
@@ -36,9 +35,9 @@ from bootstrap.repository import (
     FlowGuard,
     GitHubPort,
     GitPort,
+    ProcessRunner,
     RepoFiles,
 )
-from pythonlint.repository import CommandRunner
 
 T = TypeVar("T")
 StepHandler = Callable[[RunContext], None]
@@ -53,7 +52,7 @@ class InitializeRepository:
         github: GitHubPort,
         catalog: AssetCatalogPort,
         files: RepoFiles,
-        runner: CommandRunner,
+        runner: ProcessRunner,
         guard: FlowGuard,
         progress: ProgressCallback | None = None,
         policy: BootstrapPolicy | None = None,
@@ -112,9 +111,23 @@ class InitializeRepository:
         self._call(InitStage.DEVELOP, lambda: self.git.fetch_origin(root))
         self._emit(InitStage.DEVELOP, f"develop 已就绪（基分支 {base_branch}）")
 
-        issue = self._call(
-            InitStage.ISSUE, lambda: self.github.find_init_issue(repo, policy.issue_marker())
+        has_remote_lint = self._call(
+            InitStage.DEVELOP,
+            lambda: self.github.default_branch_file_exists(repo, base_branch, LINT_WORKFLOW_REL),
         )
+        has_remote_life = self._call(
+            InitStage.DEVELOP,
+            lambda: self.github.default_branch_file_exists(repo, base_branch, LIFECYCLE_WORKFLOW_REL),
+        )
+        if policy.already_initialized_on_remote(
+            develop_created, has_remote_lint, has_remote_life
+        ):
+            return self._converge_remote_initialized(root, repo, base_branch)
+
+        issue_candidates = self._call(
+            InitStage.ISSUE, lambda: self.github.issue_candidates(repo, policy.issue_marker())
+        )
+        issue = policy.select_issue(issue_candidates)
         issue_created = issue is None
         if issue is None:
             issue = self._call(
@@ -128,10 +141,10 @@ class InitializeRepository:
             f"初始化 issue #{issue.number}（{'本次新建' if issue_created else '复用既有'}），分支 {branch}",
         )
 
-        pull_request = self._call(
+        pull_request = policy.select_pull_request(self._call(
             InitStage.PULL_REQUEST,
-            lambda: self.github.find_pull_request(repo, branch, policy.develop_branch),
-        )
+            lambda: self.github.pull_request_candidates(repo, branch, policy.develop_branch),
+        ))
         remote_branch_present = (
             self._call(InitStage.BRANCH, lambda: self.github.remote_branch_sha(repo, branch))
             is not None
@@ -179,7 +192,7 @@ class InitializeRepository:
 
     def _write_assets(self, run: RunContext) -> None:
         checkout = self._feature_dir(run)
-        files_map = self.catalog.target_files()
+        files_map = self.policy.target_assets(self.catalog.target_files(), run.base_branch)
         self.policy.check_asset_paths(files_map)
         self._call(InitStage.ASSETS, lambda: self.files.write_files(checkout, files_map))
         run.asset_files = dict(files_map)
@@ -204,10 +217,11 @@ class InitializeRepository:
         body = self.policy.pr_body(run.issue.number)
         title = self.policy.pr_title(run.issue.number)
         self.policy.verify_pull_request(run.branch, base, body, InitStage.PULL_REQUEST)
-        existing = self._call(
+        candidates = self._call(
             InitStage.PULL_REQUEST,
-            lambda: self.github.find_pull_request(run.repo, run.branch, base),
+            lambda: self.github.pull_request_candidates(run.repo, run.branch, base),
         )
+        existing = self.policy.select_pull_request(candidates)
         if self.policy.reuse_pull_request(existing) and existing is not None:
             run.pull_request = existing
             return
@@ -249,13 +263,7 @@ class InitializeRepository:
             ),
         )
         run.merged_now = True
-        run.pull_request = PullRequestInfo(
-            number=pr.number,
-            state=PullRequestState.MERGED,
-            head=run.branch,
-            base=self.policy.develop_branch,
-            url=pr.url,
-        )
+        run.pull_request = pr.mark_merged()
 
     def _sync_develop(self, run: RunContext) -> None:
         self._call(InitStage.SYNC, lambda: self.git.fetch_origin(run.root))
@@ -282,7 +290,7 @@ class InitializeRepository:
                     f"本地 develop 检出缺少已落盘的 {LIFECYCLE_SCRIPT_REL}，无法补跑生命周期",
                     remedy="确认 init PR 已 squash 合入 develop 且远端 develop 包含 runner 资产后重跑 init。",
                 )
-            argv = self.policy.lifecycle_argv(
+            request = self.policy.lifecycle_request(
                 checkout,
                 LIFECYCLE_SCRIPT_REL,
                 pr.number,
@@ -291,7 +299,7 @@ class InitializeRepository:
                 run.params.python_executable,
             )
             result = self._call(
-                InitStage.LIFECYCLE, lambda: self.runner.run(argv, cwd=run.root)
+                InitStage.LIFECYCLE, lambda: self.runner.run_lifecycle(request)
             )
             if result.returncode != 0:
                 stderr_text = result.stderr.decode("utf-8", errors="replace").strip()[-2000:]
@@ -310,31 +318,71 @@ class InitializeRepository:
         )
 
     def _ensure_rulesets(self, run: RunContext) -> None:
-        desired = self.catalog.rulesets()
+        created, updated = self._sync_rulesets(run.repo, run.base_branch)
+        run.rulesets_created.extend(created)
+        run.rulesets_updated.extend(updated)
+
+    def _sync_rulesets(self, repo: str, main_role_branch: str) -> tuple[list[str], list[str]]:
+        desired = self.catalog.ruleset_mappings(main_role_branch)
         summaries = self._call(
-            InitStage.RULESETS, lambda: self.github.list_rulesets(run.repo)
+            InitStage.RULESETS, lambda: self.github.list_rulesets(repo)
         )
-        for name, body_json in desired.items():
+        created: list[str] = []
+        updated: list[str] = []
+        for name, body in desired.items():
             ruleset_id = self.policy.match_ruleset_id(name, summaries)
             if ruleset_id is None:
                 self._call(
                     InitStage.RULESETS,
-                    lambda body_json=body_json: self.github.create_ruleset(run.repo, body_json),
+                    lambda body=body: self.github.create_ruleset(repo, body),
                 )
-                run.rulesets_created.append(name)
+                created.append(name)
                 continue
             details = self._call(
                 InitStage.RULESETS,
-                lambda ruleset_id=ruleset_id: self.github.get_ruleset(run.repo, ruleset_id),
+                lambda ruleset_id=ruleset_id: self.github.get_ruleset(repo, ruleset_id),
             )
-            if self.policy.ruleset_needs_update(details.body, body_json):
+            if self.policy.ruleset_needs_update(details.body, body):
                 self._call(
                     InitStage.RULESETS,
-                    lambda ruleset_id=ruleset_id, body_json=body_json: self.github.update_ruleset(
-                        run.repo, ruleset_id, body_json
+                    lambda ruleset_id=ruleset_id, body=body: self.github.update_ruleset(
+                        repo, ruleset_id, body
                     ),
                 )
-                run.rulesets_updated.append(name)
+                updated.append(name)
+        return created, updated
+
+    def _converge_remote_initialized(
+        self, root: Path, repo: str, base_branch: str
+    ) -> InitSummary:
+        note = self._call(
+            InitStage.SYNC, lambda: self.git.sync_local_develop(root, self.policy.develop_branch)
+        )
+        self._call(
+            InitStage.SETTINGS,
+            lambda: self.github.set_delete_branch_on_merge(repo, False),
+        )
+        created, updated = self._sync_rulesets(repo, base_branch)
+        self._emit(InitStage.DONE, "远端默认分支已含标准 workflow 与 develop，幂等同步本地 develop 与保护规则完成")
+        return InitSummary(
+            root=root,
+            repo=repo,
+            default_branch=base_branch,
+            develop_created=False,
+            issue_number=0,
+            branch="",
+            pull_request_number=0,
+            pull_request_url="",
+            merged_now=False,
+            files_written=0,
+            rulesets_created=tuple(created),
+            rulesets_updated=tuple(updated),
+            steps=("develop", "settings", "rulesets", "sync"),
+            notes=(
+                "远端默认分支已包含两个标准 workflow 且远端 develop 已存在：跳过重复 init issue/PR，已同步本地 develop 与仓库保护设置。",
+                note,
+            ),
+        )
 
     def _finalize_local(self, run: RunContext) -> None:
         note = self._call(
@@ -397,11 +445,19 @@ class LocalInitProbe:
             top = self.git.top_level(root)
             if top is None:
                 return LocalInitSnapshot(False, False, False, False)
+            has_develop = self.git.local_branch_exists(top, DEVELOP_BRANCH)
+            develop_ref = f"refs/heads/{DEVELOP_BRANCH}"
+            has_lint = self.files.exists(top, LINT_WORKFLOW_REL) or (
+                has_develop and self.git.ref_file_exists(top, develop_ref, LINT_WORKFLOW_REL)
+            )
+            has_lifecycle = self.files.exists(top, LIFECYCLE_WORKFLOW_REL) or (
+                has_develop and self.git.ref_file_exists(top, develop_ref, LIFECYCLE_WORKFLOW_REL)
+            )
             return LocalInitSnapshot(
                 is_git_repo=True,
-                has_develop=self.git.local_branch_exists(top, DEVELOP_BRANCH),
-                has_lint_workflow=self.files.exists(top, LINT_WORKFLOW_REL),
-                has_lifecycle_workflow=self.files.exists(top, LIFECYCLE_WORKFLOW_REL),
+                has_develop=has_develop,
+                has_lint_workflow=has_lint,
+                has_lifecycle_workflow=has_lifecycle,
             )
         except BootstrapPortError:
             return LocalInitSnapshot(False, False, False, False)

@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 VALUE_FLAGS = ("-X", "--method", "--input", "-H", "--header", "--jq", "-q", "--repo", "-R")
 
@@ -124,6 +124,7 @@ class FakeGhCli:
             endpoint = token
             break
 
+        query = endpoint.partition("?")[2]
         path = unquote(endpoint.partition("?")[0]).lstrip("/")
         prefix = "repos/"
         repo_slug = ""
@@ -134,7 +135,7 @@ class FakeGhCli:
                 repo_slug = f"{parts[0]}/{parts[1]}"
                 rest = parts[2] if len(parts) == 3 else ""
 
-        rc, out, err = self.route_repo_api(repo_slug, rest, method, stdin_text, jq)
+        rc, out, err = self.route_repo_api(repo_slug, rest, method, stdin_text, jq, query)
         if include_headers and rc == 0 and rest == "" and method == "GET":
             scopes = self.doc.get("scopes")
             header_lines = ["HTTP/2.0 200 OK"]
@@ -144,7 +145,13 @@ class FakeGhCli:
         return rc, out, err
 
     def route_repo_api(
-        self, repo_slug: str, rest: str, method: str, stdin_text: str, jq: str | None
+        self,
+        repo_slug: str,
+        rest: str,
+        method: str,
+        stdin_text: str,
+        jq: str | None,
+        query: str = "",
     ) -> tuple[int, str, str]:
         if not repo_slug:
             return 1, "", "unsupported endpoint"
@@ -231,6 +238,20 @@ class FakeGhCli:
             if sha is None:
                 return 1, "", "gh: Commit not found (HTTP 404)"
             return self.emit_json({"sha": sha}, jq)
+
+        if rest.startswith("contents/") and method == "GET":
+            rel_path = unquote(rest.removeprefix("contents/"))
+            ref = parse_qs(query).get("ref", [self.doc.get("default_branch", "main")])[0]
+            overrides = self.doc.get("remote_file_overrides", {})
+            override = overrides.get(f"{ref}:{rel_path}")
+            if override is False:
+                return 1, "", "gh: Not Found (HTTP 404)"
+            if override is True:
+                return self.emit_json({"path": rel_path, "type": "file"}, jq)
+            proc = self.bare_git("cat-file", "-e", f"{ref}:{rel_path}")
+            if proc.returncode != 0:
+                return 1, "", "gh: Not Found (HTTP 404)"
+            return self.emit_json({"path": rel_path, "type": "file"}, jq)
 
         if rest == "branches" and method == "GET":
             proc = self.bare_git("for-each-ref", "--format=%(refname:short)", "refs/heads/")
@@ -399,14 +420,21 @@ class FakeGhCli:
                 return 8, json.dumps([{"name": "git-flow", "bucket": "pending", "state": "IN_PROGRESS"}]), ""
             return 1, json.dumps([{"name": "git-flow", "bucket": "fail", "state": "FAILURE"}]), ""
 
+        if sub == "view":
+            target = positionals[0] if positionals else ""
+            pr = self.find_pr_for_target(target)
+            if pr is None:
+                return 1, "", "PR not found (HTTP 404)"
+            if "--json" in args and "headRefName,baseRefName" in " ".join(args):
+                fields = self._json_fields(args)
+                return self.emit_json({k: pr.get(k) for k in fields}, None)
+            return self.emit_json(pr, None)
+
         if not positionals or not positionals[0].isdigit():
             return 2, "", "pr number required"
         pr = self.get_pr(int(positionals[0]))
         if pr is None:
             return 1, "", "PR not found (HTTP 404)"
-
-        if sub == "view":
-            return self.emit_json(pr, None)
         if sub == "merge":
             head_branch = pr.get("headRefName", "")
             base_branch = pr.get("baseRefName", "develop")
@@ -422,6 +450,25 @@ class FakeGhCli:
             self.save()
             return 0, "", ""
         return 1, "", f"unsupported pr subcommand {sub}"
+
+    def _json_fields(self, args: list[str]) -> list[str]:
+        idx = args.index("--json")
+        if idx + 1 < len(args):
+            return [f.strip() for f in args[idx + 1].split(",") if f.strip()]
+        return []
+
+    def find_pr_for_target(self, target: str) -> dict | None:
+        if target.isdigit():
+            return self.get_pr(int(target))
+        if "/pull/" in target:
+            tail = target.rstrip("/").rsplit("/pull/", 1)[1]
+            if tail.isdigit():
+                return self.get_pr(int(tail))
+            return None
+        for pr in self.doc["pulls"].values():
+            if pr.get("headRefName") == target:
+                return self.get_pr(int(pr["number"]))
+        return None
 
     def pr_state_label(self, pr: dict) -> str:
         if pr.get("mergedAt") or str(pr.get("state")).upper() == "MERGED":

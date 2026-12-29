@@ -8,18 +8,18 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from adapters.gitflow_git import LocalGitFlowGateway
-from bootstrap.model import BootstrapPortError
+from bootstrap.model import BootstrapPortError, PortErrorKind
 from gitflow.model import GitFlowError
+from gitflow.repository import GitFlowGateway
 from pythonlint.repository import CommandResult, CommandRunner
 
 
 class LocalInitGit:
     """Runs git write/fetch/worktree operations safely without touching user branch state."""
 
-    def __init__(self, runner: CommandRunner) -> None:
+    def __init__(self, runner: CommandRunner, reader: GitFlowGateway) -> None:
         self.runner = runner
-        self.reader = LocalGitFlowGateway(runner)
+        self.reader = reader
         self.owned_worktrees: set[Path] = set()
 
     def top_level(self, start: Path) -> Path | None:
@@ -36,6 +36,15 @@ class LocalInitGit:
 
     def local_branch_exists(self, root: Path, branch: str) -> bool:
         result = self.git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+        return result.returncode == 0
+
+    def ref_file_exists(self, root: Path, ref: str, rel_path: str) -> bool:
+        """Checks object existence inside a local ref tree via `git cat-file -e` (no network)."""
+        if ref.startswith("-") or rel_path.startswith("-") or ":" in ref:
+            return False
+        if "\x00" in rel_path or ".." in Path(rel_path).parts:
+            return False
+        result = self.git(root, "cat-file", "-e", f"{ref}:{rel_path}")
         return result.returncode == 0
 
     def fetch_origin(self, root: Path) -> None:
@@ -175,4 +184,9 @@ class LocalInitGit:
         )
         status_match = re.search(r"\bHTTP\s+(\d{3})\b", detail, re.IGNORECASE)
         status_code = int(status_match.group(1)) if status_match else None
-        return BootstrapPortError(operation, detail or f"exit code {result.returncode}", status_code)
+        kind = PortErrorKind.from_status(status_code)
+        if kind == PortErrorKind.OTHER and "permission denied" in detail.lower():
+            kind = PortErrorKind.PERMISSION_DENIED
+        return BootstrapPortError(
+            operation, detail or f"exit code {result.returncode}", status_code, kind=kind
+        )

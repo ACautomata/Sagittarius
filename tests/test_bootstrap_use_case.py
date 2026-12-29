@@ -9,6 +9,7 @@ from pathlib import Path
 from adapters.ci_assets import CiAssetCatalog
 from adapters.config import GitFlowConfigLoader
 from adapters.init_guard import GitFlowGuard
+from adapters.process import SubprocessRunner
 from bootstrap.model import (
     BootstrapError,
     BootstrapPortError,
@@ -19,7 +20,9 @@ from bootstrap.model import (
     InitStage,
     InitSummary,
     IssueInfo,
+    LifecycleRequest,
     PermissionReport,
+    PortErrorKind,
     PullRequestInfo,
     PullRequestState,
     RulesetDetails,
@@ -66,6 +69,10 @@ class FakeState:
     next_ruleset_id: int = 500
     fail_push: bool = False
     fail_rulesets_403: bool = False
+    ref_files: set[tuple[str, str]] = field(default_factory=set)
+    remote_default_files: set[tuple[str, str]] = field(default_factory=set)
+    issue_candidates_override: list[IssueInfo] | None = None
+    pr_candidates_override: list[PullRequestInfo] | None = None
 
 
 class FakeGit:
@@ -88,6 +95,10 @@ class FakeGit:
     def local_branch_exists(self, root: Path, branch: str) -> bool:
         self.log.record("git", "local_branch_exists", branch)
         return branch == "develop" and self.state.develop_sha is not None
+
+    def ref_file_exists(self, root: Path, ref: str, rel_path: str) -> bool:
+        self.log.record("git", "ref_file_exists", f"{ref}:{rel_path}")
+        return (ref, rel_path) in self.state.ref_files
 
     def fetch_origin(self, root: Path) -> None:
         self.log.record("git", "fetch_origin", str(root))
@@ -154,7 +165,11 @@ class FakeGitHub:
     def check_auth(self) -> None:
         self.log.record("github", "check_auth")
         if not self.state.authenticated:
-            raise BootstrapPortError("gh auth status", "not logged in to any GitHub hosts")
+            raise BootstrapPortError(
+                "gh auth status",
+                "not logged in to any GitHub hosts",
+                kind=PortErrorKind.AUTH_REQUIRED,
+            )
 
     def permissions(self, repo: str) -> PermissionReport:
         self.log.record("github", "permissions", repo)
@@ -177,9 +192,15 @@ class FakeGitHub:
         if branch == "develop":
             self.state.develop_sha = sha
 
-    def find_init_issue(self, repo: str, marker: str) -> IssueInfo | None:
-        self.log.record("github", "find_init_issue", marker)
-        return self.state.issue
+    def default_branch_file_exists(self, repo: str, branch: str, rel_path: str) -> bool:
+        self.log.record("github", "default_branch_file_exists", f"{branch}:{rel_path}")
+        return (branch, rel_path) in self.state.remote_default_files
+
+    def issue_candidates(self, repo: str, marker: str) -> list[IssueInfo]:
+        self.log.record("github", "issue_candidates", marker)
+        if self.state.issue_candidates_override is not None:
+            return list(self.state.issue_candidates_override)
+        return [self.state.issue] if self.state.issue is not None else []
 
     def create_issue(self, repo: str, title: str, body: str) -> IssueInfo:
         self.log.record("github", "create_issue", title)
@@ -195,9 +216,11 @@ class FakeGitHub:
             return IssueInfo(number=number, state="OPEN")
         return self.state.issue
 
-    def find_pull_request(self, repo: str, head: str, base: str) -> PullRequestInfo | None:
-        self.log.record("github", "find_pull_request", f"{head}->{base}")
-        return self.state.pull_request
+    def pull_request_candidates(self, repo: str, head: str, base: str) -> list[PullRequestInfo]:
+        self.log.record("github", "pull_request_candidates", f"{head}->{base}")
+        if self.state.pr_candidates_override is not None:
+            return list(self.state.pr_candidates_override)
+        return [self.state.pull_request] if self.state.pull_request is not None else []
 
     def create_pull_request(
         self, repo: str, head: str, base: str, title: str, body: str
@@ -260,20 +283,20 @@ class FakeGitHub:
         body = self.state.ruleset_configs[ruleset_id]
         return RulesetDetails(ruleset_id=ruleset_id, name=body["name"], body=body)
 
-    def create_ruleset(self, repo: str, body_json: str) -> None:
-        self.log.record("github", "create_ruleset", body_json)
+    def create_ruleset(self, repo: str, body: Mapping[str, object]) -> None:
+        self.log.record("github", "create_ruleset", json.dumps(dict(body), sort_keys=True))
         if self.state.fail_rulesets_403:
             raise BootstrapPortError("gh api rulesets POST", "HTTP 403 Resource not accessible", status_code=403)
-        parsed = json.loads(body_json)
+        parsed = dict(body)
         rid = self.state.next_ruleset_id
         self.state.next_ruleset_id += 1
         stored = dict(parsed)
         stored["id"] = rid
         self.state.ruleset_configs[rid] = stored
 
-    def update_ruleset(self, repo: str, ruleset_id: int, body_json: str) -> None:
-        self.log.record("github", "update_ruleset", f"{ruleset_id}:{body_json}")
-        parsed = json.loads(body_json)
+    def update_ruleset(self, repo: str, ruleset_id: int, body: Mapping[str, object]) -> None:
+        self.log.record("github", "update_ruleset", f"{ruleset_id}:{json.dumps(dict(body), sort_keys=True)}")
+        parsed = dict(body)
         parsed["id"] = ruleset_id
         self.state.ruleset_configs[ruleset_id] = parsed
 
@@ -283,10 +306,12 @@ class FakeCommandRunner:
         self.log = log
         self.returncode = returncode
         self.argvs: list[list[str]] = []
+        self.argv_builder = SubprocessRunner()
 
-    def run(self, args: list[str], cwd: Path, input_bytes: bytes | None = None) -> CommandResult:
+    def run_lifecycle(self, request: LifecycleRequest) -> CommandResult:
+        args = self.argv_builder.lifecycle_argv(request)
         self.log.record("runner", "run", " ".join(args))
-        self.argvs.append(list(args))
+        self.argvs.append(args)
         return CommandResult(returncode=self.returncode, stdout=b"", stderr=b"boom" if self.returncode else b"")
 
 
@@ -449,7 +474,7 @@ class InitializeRepositoryTest(unittest.TestCase):
         self.assertEqual(1, h.log.count("github", "create_issue"))
         self.assertEqual(1, h.log.count("github", "create_pull_request"))
         self.assertEqual(1, h.log.count("github", "merge_pull_request"))
-        self.assertGreaterEqual(h.log.count("github", "find_pull_request"), 2)
+        self.assertGreaterEqual(h.log.count("github", "pull_request_candidates"), 2)
 
     def test_check_timeout_returns_failure_without_merge(self) -> None:
         self.harness.state.check_results = [CheckResult(CheckState.PENDING, "timeout after 600 seconds")]
@@ -506,8 +531,8 @@ class InitializeRepositoryTest(unittest.TestCase):
 
     def test_drifted_existing_ruleset_updated_via_put_not_post(self) -> None:
         h = self.harness
-        desired = h.catalog.rulesets()
-        parsed = json.loads(desired["protect-main-develop"])
+        desired = h.catalog.ruleset_mappings()
+        parsed = dict(desired["protect-main-develop"])
         parsed["enforcement"] = "disabled"
         h.state.ruleset_configs[5] = parsed
         self.execute()
@@ -604,6 +629,49 @@ class InitializeRepositoryTest(unittest.TestCase):
         self.assertTrue(snap.is_ready)
         # Zero network/github port interaction.
         self.assertEqual(0, h.log.count("github", "permissions"))
+
+    def test_local_init_probe_reads_workflows_from_develop_tree_ref(self) -> None:
+        h = self.harness
+        probe = LocalInitProbe(h.git, h.files)
+        h.state.develop_sha = "dev-sha"
+        h.state.ref_files.add(("refs/heads/develop", ".github/workflows/git-flow-lint.yml"))
+        self.assertFalse(probe.inspect(Path("/virtual/repo")).is_ready)
+        h.state.ref_files.add(("refs/heads/develop", ".github/workflows/issue-branch-lifecycle.yml"))
+        self.assertTrue(probe.inspect(Path("/virtual/repo")).is_ready)
+        self.assertEqual(0, h.log.count("github", "default_branch_file_exists"))
+
+    def test_init_skips_duplicate_issue_when_remote_default_already_has_workflows(self) -> None:
+        h = self.harness
+        h.state.develop_sha = "existing-develop-sha"
+        h.state.remote_default_files.update({
+            ("main", ".github/workflows/git-flow-lint.yml"),
+            ("main", ".github/workflows/issue-branch-lifecycle.yml"),
+        })
+        summary = self.execute()
+        self.assertFalse(summary.merged_now)
+        self.assertEqual(0, h.log.count("github", "create_issue"))
+        self.assertEqual(0, h.log.count("github", "create_pull_request"))
+        self.assertEqual(0, h.log.count("github", "merge_pull_request"))
+        self.assertGreaterEqual(h.log.count("git", "sync_local_develop"), 1)
+        self.assertEqual(1, h.log.count("github", "set_delete_branch_on_merge"))
+
+    def test_model_selects_reused_issue_and_pr_from_unordered_candidates(self) -> None:
+        h = self.harness
+        h.state.develop_sha = "existing-develop-sha"
+        h.state.issue_candidates_override = [
+            IssueInfo(number=20, state="CLOSED"),
+            IssueInfo(number=7, state="OPEN"),
+            IssueInfo(number=9, state="OPEN"),
+        ]
+        h.state.pr_candidates_override = [
+            PullRequestInfo(number=50, state=PullRequestState.CLOSED),
+            PullRequestInfo(number=31, state=PullRequestState.OPEN, head="feature/issue-9-init"),
+            PullRequestInfo(number=40, state=PullRequestState.MERGED, head="feature/issue-9-init"),
+        ]
+        summary = self.execute()
+        self.assertEqual(9, summary.issue_number)
+        self.assertEqual(31, summary.pull_request_number)
+        self.assertEqual(0, h.log.count("github", "create_issue"))
 
 
 if __name__ == "__main__":

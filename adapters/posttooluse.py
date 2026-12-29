@@ -9,6 +9,8 @@ from pathlib import Path
 from adapters.rule_context import (
     BundledRuleAssets,
     FileInjectionLedger,
+    HookContextCodec,
+    PythonContextInjector,
     PythonRuleInjection,
     RuleContextCodec,
 )
@@ -17,7 +19,7 @@ from adapters.rule_context import (
 class PostToolUseHook:
     """Runs PostToolUse python.md injection against raw hook stdin and returns stdout."""
 
-    def __init__(self, injection: PythonRuleInjection, codec: RuleContextCodec) -> None:
+    def __init__(self, injection: PythonContextInjector, codec: HookContextCodec) -> None:
         self.injection = injection
         self.codec = codec
 

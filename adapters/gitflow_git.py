@@ -93,6 +93,14 @@ class LocalGitFlowGateway:
                 urls.append(cleaned)
         return urls
 
+    def local_branches(self, root: Path) -> list[str]:
+        result = self.git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise GitFlowError(f"cannot list local branches for push --all precheck: {detail}")
+        text = result.stdout.decode("utf-8", errors="replace")
+        return sorted({line.strip() for line in text.splitlines() if line.strip()})
+
     def top_level(self, start: Path) -> Path | None:
         result = self.runner.run(
             ["git", "-C", str(start), "rev-parse", "--show-toplevel"],

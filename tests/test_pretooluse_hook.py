@@ -15,6 +15,63 @@ from typing import Any
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 HOOK_ENTRY = PLUGIN_ROOT / "hooks" / "pretooluse.py"
 
+HOOK_FAKE_GH_SOURCE = '''import json
+import os
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+log_path = os.environ.get("FAKE_HOOK_GH_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(argv) + "\\n")
+
+map_path = os.environ.get("FAKE_HOOK_GH_MAP", "")
+mapping = json.loads(Path(map_path).read_text(encoding="utf-8")) if map_path and Path(map_path).is_file() else {}
+
+if not argv or argv[0] != "pr" or "view" not in argv:
+    sys.exit(0)
+
+view_idx = argv.index("view")
+rest = argv[view_idx + 1:]
+target = ""
+i = 0
+while i < len(rest):
+    tok = rest[i]
+    if tok in ("--json", "--repo", "-R"):
+        i += 2
+        continue
+    if tok.startswith("-"):
+        i += 1
+        continue
+    target = tok
+    break
+
+entry = mapping.get(target)
+if entry is None and "/pull/" in target:
+    entry = mapping.get(target.rstrip("/").rsplit("/pull/", 1)[1])
+if entry is None:
+    for key, val in mapping.items():
+        if isinstance(val, dict) and val.get("headRefName") == target:
+            entry = val
+            break
+
+if entry is None:
+    print("gh: PR not found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
+if entry.get("error"):
+    print(entry["error"], file=sys.stderr)
+    sys.exit(1)
+if entry.get("sleep"):
+    import time
+    time.sleep(float(entry["sleep"]))
+payload = {"headRefName": entry.get("headRefName", ""), "baseRefName": entry.get("baseRefName", "")}
+if "--json" in argv:
+    fields = argv[argv.index("--json") + 1].split(",")
+    payload = {k: payload.get(k) for k in fields}
+print(json.dumps(payload))
+'''
+
 
 @dataclass
 class HookSandbox:
@@ -32,12 +89,41 @@ class HookSandbox:
     def settings_file(self) -> Path:
         return self.config_dir / "settings.json"
 
+    @property
+    def gh_log(self) -> Path:
+        return self.base / "hook-gh-calls.jsonl"
+
+    def write_gh_map(self, mapping: dict[str, Any]) -> None:
+        map_path = self.base / "hook-gh-map.json"
+        map_path.write_text(json.dumps(mapping), encoding="utf-8")
+
+    def read_gh_calls(self) -> list[list[str]]:
+        if not self.gh_log.exists():
+            return []
+        return [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def clear_gh_log(self) -> None:
+        self.gh_log.write_text("", encoding="utf-8")
+
     def setup(self) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.plugin_data_dir.mkdir(parents=True, exist_ok=True)
         self.settings_file.write_text(
             json.dumps({"permissions": {"deny": ["EnterPlanMode"]}}),
             encoding="utf-8",
+        )
+        script_path = self.base / "fake_hook_gh.py"
+        script_path.write_text(HOOK_FAKE_GH_SOURCE, encoding="utf-8")
+        bin_dir = self.base / "hook-gh-bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        gh_bin = bin_dir / "gh"
+        gh_bin.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{script_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        gh_bin.chmod(0o755)
+        self.write_gh_map(
+            {"123": {"headRefName": "feature/issue-123-merge", "baseRefName": "develop"}}
         )
 
     def settings_sha256(self) -> str:
@@ -94,6 +180,8 @@ class HookSandbox:
         env["CLAUDE_PLUGIN_ROOT"] = str(PLUGIN_ROOT)
         env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
         env["CLAUDE_PLUGIN_DATA"] = str(self.plugin_data_dir)
+        env["FAKE_HOOK_GH_LOG"] = str(self.gh_log)
+        env["FAKE_HOOK_GH_MAP"] = str(self.base / "hook-gh-map.json")
         if strip_gh:
             git_bin = shutil.which("git") or "/usr/bin/git"
             py_dir = str(Path(sys.executable).resolve().parent)
@@ -105,6 +193,8 @@ class HookSandbox:
             if not git_link.exists():
                 git_link.symlink_to(git_bin)
             env["PATH"] = os.pathsep.join([str(isolated_bin), py_dir, "/usr/bin", "/bin"])
+        else:
+            env["PATH"] = os.pathsep.join([str(self.base / "hook-gh-bin"), env.get("PATH", "")])
         return subprocess.run(
             [sys.executable, str(HOOK_ENTRY)],
             input=json.dumps(payload),
@@ -469,7 +559,10 @@ class PreToolUsePushGateTest(unittest.TestCase):
         self.assert_denied(self.sandbox.run_hook("git branch -D main", repo))
         self.assert_denied(self.sandbox.run_hook("git branch -d feature/old-topic", repo))
         self.assert_allowed(self.sandbox.run_hook("git branch --list", repo))
-        self.assert_allowed(self.sandbox.run_hook("git branch new-branch-name", repo))
+        self.assert_denied(self.sandbox.run_hook("git branch new-branch-name", repo))
+        self.assert_allowed(self.sandbox.run_hook("git branch feature/new-branch-name", repo))
+        self.assert_allowed(self.sandbox.run_hook("git branch main", repo))
+        self.assert_allowed(self.sandbox.run_hook("git branch worktree-x", repo))
 
     def test_worktree_branch_push_same_name_denied_with_mapping_hint(self) -> None:
         repo = self.sandbox.make_repo("push-wt", "worktree-agent-x9")

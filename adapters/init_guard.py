@@ -2,13 +2,39 @@
 
 from __future__ import annotations
 
-from gitflow.model import GitFlowRules, PushSpec
+from typing import Protocol
+
+from gitflow.model import GitFlowViolation, PushSpec
+
+
+class GitFlowRuleSource(Protocol):
+    """Narrow structural interface for the branch/commit/PR rules used by FlowGuard."""
+
+    def is_github_url(self, url: str) -> bool: ...
+
+    def check_branch(self, name: str) -> list[GitFlowViolation]: ...
+
+    def check_commit_branch(self, branch: str) -> list[GitFlowViolation]: ...
+
+    def check_message(self, message: str) -> list[GitFlowViolation]: ...
+
+    def check_push(
+        self, specs: list[PushSpec], *, current_branch: str | None = None
+    ) -> list[GitFlowViolation]: ...
+
+    def check_pull_request(
+        self, head: str, base: str, body: str, *, check_commits: bool = True
+    ) -> list[GitFlowViolation]: ...
+
+    def check_merge_method(
+        self, head: str, base: str, method: str, *, delete_branch: bool = False
+    ) -> list[GitFlowViolation]: ...
 
 
 class GitFlowGuard:
     """Adapts GitFlowRules to the narrow FlowGuard port for bootstrap self-checks."""
 
-    def __init__(self, rules: GitFlowRules) -> None:
+    def __init__(self, rules: GitFlowRuleSource) -> None:
         self.rules = rules
 
     def is_github_url(self, url: str) -> bool:

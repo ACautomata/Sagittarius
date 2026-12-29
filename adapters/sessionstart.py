@@ -6,12 +6,15 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
 from adapters.process import SubprocessRunner
 from adapters.rule_context import (
     BundledRuleAssets,
+    HookContextCodec,
     RuleContextCodec,
+    SessionContextInjector,
     SessionStartInjection,
 )
 from adapters.session_init import InitGuidePort, ReadOnlyGitRunner, SessionInitGuide
@@ -23,8 +26,8 @@ class SessionStartHook:
 
     def __init__(
         self,
-        injection: SessionStartInjection,
-        codec: RuleContextCodec,
+        injection: SessionContextInjector,
+        codec: HookContextCodec,
         init_guide: InitGuidePort | None = None,
     ) -> None:
         self.injection = injection
@@ -62,7 +65,8 @@ class SessionStartHook:
 def main(argv: list[str] | None = None) -> int:
     del argv
     try:
-        local_git = LocalInitGit(ReadOnlyGitRunner(SubprocessRunner()))
+        safe_runner = ReadOnlyGitRunner(SubprocessRunner())
+        local_git = LocalInitGit(safe_runner, reader=LocalGitFlowGateway(safe_runner))
         probe = LocalInitProbe(local_git, LocalRepoFiles())
         hook = SessionStartHook(
             SessionStartInjection(BundledRuleAssets()),

@@ -156,7 +156,17 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
             self.assertEqual("feature/issue-1-init", summary.branch)
             self.assertEqual(settings_initial_hash, self.sha256(sandbox.settings_path))
 
-            # 3) Checkout synced local develop so working tree has both workflow files; guidance disappears.
+            # 3) Stay on main (init never switches user branch): SessionStart still recognizes
+            # local develop + workflows inside the local develop tree without any checkout.
+            self.assertEqual("main", sandbox.git_at(sandbox.root, "symbolic-ref", "--short", "HEAD"))
+            self.assertFalse((sandbox.root / LINT_WORKFLOW_REL).is_file())
+            ctx_ready = self.session_start_context(sandbox, "startup")
+            self.assertNotIn("仅在做代码/分支写操作前执行", ctx_ready)
+            self.assertNotIn("--confirm-master", ctx_ready)
+            self.assertIn("Git Flow Core Guards", ctx_ready)
+            self.assertEqual("main", sandbox.git_at(sandbox.root, "symbolic-ref", "--short", "HEAD"))
+
+            # And when user also switches to synced local develop, guidance stays absent.
             sandbox.git_at(sandbox.root, "switch", "develop")
             self.assertTrue((sandbox.root / LINT_WORKFLOW_REL).is_file())
             self.assertTrue((sandbox.root / LIFECYCLE_WORKFLOW_REL).is_file())
@@ -164,10 +174,8 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
                 sandbox.git_at(sandbox.root, "rev-parse", "HEAD"),
                 sandbox.git_at(sandbox.root, "rev-parse", "origin/develop"),
             )
-            ctx_ready = self.session_start_context(sandbox, "startup")
-            self.assertNotIn("仅在做代码/分支写操作前执行", ctx_ready)
-            self.assertNotIn("--confirm-master", ctx_ready)
-            self.assertIn("Git Flow Core Guards", ctx_ready)
+            ctx_on_develop = self.session_start_context(sandbox, "startup")
+            self.assertNotIn("仅在做代码/分支写操作前执行", ctx_on_develop)
             self.assertEqual(settings_initial_hash, self.sha256(sandbox.settings_path))
 
             # 4) Only explicit sync CLI writes user settings; remove restores plugin entries exactly.

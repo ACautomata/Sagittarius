@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
 from adapters.process import SubprocessRunner
@@ -258,12 +259,14 @@ class SessionStartInitProbeUnitTest(unittest.TestCase):
         self.sandbox = SessionStartInitSandbox(Path(self.tmp.name))
 
     def make_guide(self, runner: RecordingRunner | SubprocessRunner) -> SessionInitGuide:
-        probe = LocalInitProbe(LocalInitGit(ReadOnlyGitRunner(runner)), LocalRepoFiles())
+        git = LocalInitGit(ReadOnlyGitRunner(runner), reader=LocalGitFlowGateway(ReadOnlyGitRunner(runner)))
+        probe = LocalInitProbe(git, LocalRepoFiles())
         return SessionInitGuide(probe, CLI_PATH)
 
     def test_probe_issues_only_local_readonly_git_commands_and_never_gh_or_network(self) -> None:
         repo = self.sandbox.make_repo("probe-repo")
         self.sandbox.git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+        self.sandbox.git(repo, "branch", "develop")
         recorder = RecordingRunner(SubprocessRunner())
 
         section = self.make_guide(recorder).section_for(repo)
@@ -271,7 +274,11 @@ class SessionStartInitProbeUnitTest(unittest.TestCase):
         self.assertTrue(recorder.calls)
         for argv in recorder.calls:
             self.assertEqual("git", argv[0], argv)
-            subcommands = [tok for tok in argv[1:] if tok in ("rev-parse", "show-ref", "fetch", "push", "ls-remote")]
+            self.assertNotIn("-c", argv)
+            subcommands = [
+                tok for tok in argv[1:]
+                if tok in ("rev-parse", "show-ref", "cat-file", "fetch", "push", "ls-remote")
+            ]
             self.assertTrue(subcommands, f"unexpected git subcommand in {argv}")
             for tok in argv:
                 self.assertNotIn(tok, ("fetch", "ls-remote", "push", "gh"))

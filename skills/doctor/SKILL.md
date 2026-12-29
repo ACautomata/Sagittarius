@@ -32,8 +32,8 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor --root <目标仓库路径>
 
 2. **目标仓库本地 git-flow / 初始化状态**（纯本地只读，不联网）：
    - 是否为 git 仓库、当前分支名（或 `detached`）、本地是否存在 `develop` 分支。
-   - `.github/workflows/git-flow-lint.yml` 与 `.github/workflows/issue-branch-lifecycle.yml` 两个标准 workflow 是否存在。
-   - 「已就绪」表示本地 `develop` 与两个标准 workflow 均存在；否则把输出中的**合规提示**解释给用户：应通过 `feature/issue-<N>-<slug>` 分支与目标为 `develop` 的 PR（不直推受保护分支）按 Git Flow 流程补齐缺失项。
+   - `.github/workflows/git-flow-lint.yml` 与 `.github/workflows/issue-branch-lifecycle.yml` 两个标准 workflow 是否存在（**工作树或本地 `develop` 分支树内**存在其一即可，与 SessionStart 共用同一本地只读 probe；因此 init 后留在 `main` 不切分支也会判为已就绪）。
+   - 「已就绪」表示本地 `develop` 分支存在且两个标准 workflow 均存在（工作树或本地 `develop` 树）；否则把输出中的**合规提示**解释给用户：应通过 `feature/issue-<N>-<slug>` 分支与目标为 `develop` 的 PR（不直推受保护分支）按 Git Flow 流程补齐缺失项。
 
 ## 退出码约定
 

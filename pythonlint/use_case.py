@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from pythonlint.model import LintReport, PythonRules, PythonRulesConfig
@@ -60,5 +61,28 @@ class LintWorkspace:
             exit_code=exit_code,
             violations=violations,
             checked_count=len(sources),
+            staged=staged,
+        )
+
+    def execute_sources(
+        self, root: Path, sources: Mapping[str, str], *, staged: bool = False
+    ) -> LintReport:
+        rel_sources = {self.relative_path(root, key): value for key, value in sources.items()}
+        clean_sources = {
+            rel: value for rel, value in rel_sources.items() if not self.config.is_excluded(rel)
+        }
+        if not clean_sources:
+            return LintReport(exit_code=0, checked_count=0, staged=staged)
+        others = [rel for rel in self.tracked_candidates(root, staged) if rel not in clean_sources]
+        context_sources = self.workspace.read_sources(root, others, staged) if others else {}
+        context = {**context_sources, **clean_sources}
+        violations = PythonRules(self.config).check_sources(
+            clean_sources, context, list(clean_sources)
+        )
+        exit_code = 1 if violations else 0
+        return LintReport(
+            exit_code=exit_code,
+            violations=violations,
+            checked_count=len(clean_sources),
             staged=staged,
         )

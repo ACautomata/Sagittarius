@@ -18,6 +18,11 @@ class FakeGitGateway:
         self.remote_urls_value: list[str] = ["https://github.com/o/r.git"]
         self.calls: list[tuple] = []
         self.commit_objects: set[str] = set()
+        self.local_branches_value: list[str] = ["feature/login"]
+
+    def local_branches(self, root: Path) -> list[str]:
+        self.calls.append(("local_branches", root))
+        return list(self.local_branches_value)
 
     def current_branch(self, root: Path) -> str:
         self.calls.append(("current_branch", root))

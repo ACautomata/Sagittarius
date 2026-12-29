@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+from adapters.process import SubprocessRunner
 from bootstrap.model import (
     BootstrapError,
     BootstrapPolicy,
@@ -15,6 +16,7 @@ from bootstrap.model import (
     InitStage,
     IssueInfo,
     PermissionReport,
+    PortErrorKind,
     PullRequestInfo,
     PullRequestState,
     RulesetSummary,
@@ -226,7 +228,7 @@ class BootstrapModelTest(unittest.TestCase):
             "enforcement": "active",
             "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
         }
-        target_json = json.dumps(target)
+        target_json = target
         same_from_api = dict(target)
         same_from_api.update({
             "id": 42,
@@ -243,11 +245,14 @@ class BootstrapModelTest(unittest.TestCase):
         self.assertEqual(42, policy.match_ruleset_id("protect-main-develop", summaries))
         self.assertIsNone(policy.match_ruleset_id("restrict-branch-creation", summaries))
 
-    def test_lifecycle_argv_is_list_form_without_shell_or_delete_branch(self) -> None:
+    def test_lifecycle_request_argv_is_list_form_without_shell_or_delete_branch(self) -> None:
         policy = self.policy()
         checkout = Path("/tmp/checkout dir")
         root = Path("/tmp/repo root")
-        argv = policy.lifecycle_argv(checkout, ".github/sagittarius/lifecycle.py", 17, "o/r", root, "python3")
+        request = policy.lifecycle_request(
+            checkout, ".github/sagittarius/lifecycle.py", 17, "o/r", root, "python3"
+        )
+        argv = SubprocessRunner().lifecycle_argv(request)
         self.assertEqual("python3", argv[0])
         self.assertEqual(str(checkout / ".github/sagittarius/lifecycle.py"), argv[1])
         self.assertEqual(["--pr", "17", "--repo", "o/r", "--root", str(root)], argv[2:])
@@ -256,7 +261,12 @@ class BootstrapModelTest(unittest.TestCase):
 
     def test_classify_port_error_gives_workflow_and_ruleset_permission_remedies(self) -> None:
         policy = self.policy()
-        push_err = BootstrapPortError("git push", "remote: HTTP 403: refusing to allow an OAuth App to create or update workflow `.github/workflows/x.yml` without `workflow` scope")
+        push_err = BootstrapPortError(
+            "git push",
+            "remote: HTTP 403: refusing to allow an OAuth App to create or update workflow without scope",
+            status_code=403,
+            kind=PortErrorKind.PERMISSION_DENIED,
+        )
         push_bootstrap_err = policy.classify_port_error(InitStage.PUSH, push_err)
         self.assertIn("workflow", push_bootstrap_err.remedy)
         self.assertIn("403", str(push_bootstrap_err) + push_bootstrap_err.remedy)

@@ -10,7 +10,9 @@ from pythonlint.repository import CommandResult, CommandRunner
 
 PLUGIN_CLI_PATH = Path(__file__).resolve().parents[1] / "cli.py"
 
-ALLOWED_LOCAL_GIT_SUBCOMMANDS = frozenset({"rev-parse", "show-ref"})
+ALLOWED_LOCAL_GIT_SUBCOMMANDS = frozenset({"rev-parse", "show-ref", "cat-file"})
+REV_PARSE_ALLOWED_FLAGS = frozenset({"--show-toplevel", "--verify", "--quiet"})
+SHOW_REF_ALLOWED_FLAGS = frozenset({"--verify", "--quiet"})
 
 INIT_GUIDANCE_TEMPLATE = """## Git Flow 初始化指引（Sagittarius 自动初始化）
 
@@ -48,7 +50,7 @@ class InitGuidePort(Protocol):
 
 
 class ReadOnlyGitRunner:
-    """CommandRunner guard allowing only local read-only `git rev-parse` and `git show-ref`."""
+    """CommandRunner guard allowing only local read-only rev-parse, show-ref, cat-file -e."""
 
     def __init__(self, inner: CommandRunner) -> None:
         self.inner = inner
@@ -60,11 +62,58 @@ class ReadOnlyGitRunner:
         while index < len(args):
             token = args[index]
             if token == "-C" and index + 1 < len(args):
+                value = args[index + 1]
+                if value.startswith("-") or "://" in value or "\x00" in value:
+                    return False
                 index += 2
                 continue
             if token.startswith("-"):
                 return False
-            return token in ALLOWED_LOCAL_GIT_SUBCOMMANDS
+            if token not in ALLOWED_LOCAL_GIT_SUBCOMMANDS:
+                return False
+            return self._allowed_subcommand_args(token, args[index + 1 :])
+        return False
+
+    def _allowed_subcommand_args(self, subcommand: str, rest: list[str]) -> bool:
+        if subcommand == "rev-parse":
+            for token in rest:
+                if token.startswith("-"):
+                    if token not in REV_PARSE_ALLOWED_FLAGS:
+                        return False
+                elif "://" in token or "\x00" in token:
+                    return False
+            return True
+        if subcommand == "show-ref":
+            positional = 0
+            for token in rest:
+                if token.startswith("-"):
+                    if token not in SHOW_REF_ALLOWED_FLAGS:
+                        return False
+                else:
+                    positional += 1
+                    if not token.startswith("refs/heads/") or "://" in token or ".." in token:
+                        return False
+            return True
+        if subcommand == "cat-file":
+            options: list[str] = []
+            objects: list[str] = []
+            after_dashdash = False
+            for token in rest:
+                if not after_dashdash and token == "--":
+                    after_dashdash = True
+                elif not after_dashdash and token.startswith("-"):
+                    options.append(token)
+                else:
+                    objects.append(token)
+            if options != ["-e"] or len(objects) != 1:
+                return False
+            spec = objects[0]
+            if "://" in spec or "\x00" in spec or ":" not in spec:
+                return False
+            ref, _, rel_path = spec.partition(":")
+            if not ref or ref.startswith("-") or rel_path.startswith("-") or ".." in Path(rel_path).parts:
+                return False
+            return True
         return False
 
     def run(

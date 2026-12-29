@@ -45,6 +45,33 @@ class GitWorkspace(WorkspaceGateway):
             return []
         return sorted({entry for entry in raw.split("\0") if entry})
 
+    def unstaged_changed_paths(self, root: Path) -> list[str]:
+        raw = self.git_stdout(root, "diff", "--name-only", "--diff-filter=ACMR", "-z", "--", "*.py")
+        if raw is None:
+            return []
+        return sorted({entry for entry in raw.split("\0") if entry})
+
+    def pathspec_tracked_paths(
+        self, root: Path, directory: Path, pathspecs: list[str]
+    ) -> list[str]:
+        del root
+        if not pathspecs:
+            return []
+        raw = self.git_stdout(
+            directory,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--full-name",
+            "--",
+            *pathspecs,
+        )
+        if raw is None:
+            return []
+        return sorted(
+            {entry for entry in raw.split("\0") if entry and entry.endswith(".py")}
+        )
+
     def read_sources(self, root: Path, rel_paths: list[str], staged: bool) -> dict[str, str]:
         if not rel_paths:
             return {}

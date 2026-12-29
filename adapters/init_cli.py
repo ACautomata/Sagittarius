@@ -8,6 +8,7 @@ from pathlib import Path
 
 from adapters.ci_assets import CiAssetCatalog
 from adapters.config import GitFlowConfigLoader
+from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
 from adapters.init_github import GhInitGateway
@@ -64,7 +65,7 @@ class InitCli:
         self, cwd: Path, progress: ProgressCallback | None = None
     ) -> InitializeRepository:
         runner = SubprocessRunner()
-        git = LocalInitGit(runner)
+        git = LocalInitGit(runner, reader=LocalGitFlowGateway(runner))
         github = GhInitGateway(runner, cwd=cwd)
         files = LocalRepoFiles()
         catalog = CiAssetCatalog()

@@ -4,16 +4,36 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from bootstrap.model import (
     CheckResult,
     IssueInfo,
+    LifecycleRequest,
     PermissionReport,
     PullRequestInfo,
     RulesetDetails,
     RulesetSummary,
 )
+
+
+class ProcessResult(Protocol):
+    """Structured process result fields consumed by bootstrap (satisfied structurally)."""
+
+    @property
+    def returncode(self) -> int: ...
+
+    @property
+    def stdout(self) -> bytes: ...
+
+    @property
+    def stderr(self) -> bytes: ...
+
+
+class ProcessRunner(Protocol):
+    """Executes a structured lifecycle request outside the inner model."""
+
+    def run_lifecycle(self, request: LifecycleRequest) -> ProcessResult: ...
 
 
 class FlowGuard(Protocol):
@@ -42,6 +62,8 @@ class GitPort(Protocol):
     def current_branch(self, root: Path) -> str | None: ...
 
     def local_branch_exists(self, root: Path, branch: str) -> bool: ...
+
+    def ref_file_exists(self, root: Path, ref: str, rel_path: str) -> bool: ...
 
     def fetch_origin(self, root: Path) -> None: ...
 
@@ -77,17 +99,21 @@ class GitHubPort(Protocol):
 
     def default_branch(self, repo: str) -> tuple[str, str]: ...
 
+    def default_branch_file_exists(self, repo: str, branch: str, rel_path: str) -> bool: ...
+
     def remote_branch_sha(self, repo: str, branch: str) -> str | None: ...
 
     def create_remote_ref(self, repo: str, ref: str, sha: str) -> None: ...
 
-    def find_init_issue(self, repo: str, marker: str) -> IssueInfo | None: ...
+    def issue_candidates(self, repo: str, marker: str) -> list[IssueInfo]: ...
 
     def create_issue(self, repo: str, title: str, body: str) -> IssueInfo: ...
 
     def issue_info(self, repo: str, number: int) -> IssueInfo: ...
 
-    def find_pull_request(self, repo: str, head: str, base: str) -> PullRequestInfo | None: ...
+    def pull_request_candidates(
+        self, repo: str, head: str, base: str
+    ) -> list[PullRequestInfo]: ...
 
     def create_pull_request(
         self, repo: str, head: str, base: str, title: str, body: str
@@ -114,14 +140,16 @@ class GitHubPort(Protocol):
 
     def get_ruleset(self, repo: str, ruleset_id: int) -> RulesetDetails: ...
 
-    def create_ruleset(self, repo: str, body_json: str) -> None: ...
+    def create_ruleset(self, repo: str, body: Mapping[str, Any]) -> None: ...
 
-    def update_ruleset(self, repo: str, ruleset_id: int, body_json: str) -> None: ...
+    def update_ruleset(self, repo: str, ruleset_id: int, body: Mapping[str, Any]) -> None: ...
 
 
 class AssetCatalogPort(Protocol):
-    """Supplies CI workflow/runner target files and ruleset request templates."""
+    """Supplies CI workflow/runner target files and parsed ruleset request mappings."""
 
     def target_files(self) -> dict[str, str]: ...
 
-    def rulesets(self) -> dict[str, str]: ...
+    def rulesets(self, main_branch: str = "main") -> dict[str, str]: ...
+
+    def ruleset_mappings(self, main_branch: str = "main") -> dict[str, dict[str, Any]]: ...

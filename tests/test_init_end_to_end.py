@@ -21,9 +21,10 @@ from adapters.init_git import LocalInitGit
 from adapters.init_github import GhInitGateway
 from adapters.init_guard import GitFlowGuard
 from adapters.pretooluse import PreToolUseGate
+from adapters.pr_lookup import GhPrLookup
 from adapters.process import SubprocessRunner
 from adapters.workspace import GitWorkspace
-from bootstrap.model import BootstrapError, InitOptions, InitStage, InitSummary
+from bootstrap.model import BootstrapError, InitOptions, InitStage, InitSummary, LifecycleRequest
 from bootstrap.use_case import InitializeRepository
 from gitflow.model import GitFlowRules
 from pythonlint.repository import CommandResult, CommandRunner
@@ -240,7 +241,7 @@ class E2ERepoSandbox:
 
     def build_use_case(self, checking_runner: PreToolUseCheckingRunner | None = None) -> InitializeRepository:
         inner: CommandRunner = checking_runner if checking_runner is not None else SubprocessRunner()
-        git = LocalInitGit(inner)
+        git = LocalInitGit(inner, reader=LocalGitFlowGateway(inner))
         github = GhInitGateway(inner, cwd=self.root)
         guard = GitFlowGuard(GitFlowRules(GitFlowConfigLoader().load()))
         return InitializeRepository(
@@ -262,6 +263,9 @@ class PreToolUseCheckingRunner:
             self.write_commands.append((list(args), str(cwd)))
             self.check_gate(args, cwd)
         return self.inner.run(args, cwd=cwd, input_bytes=input_bytes)
+
+    def run_lifecycle(self, request: LifecycleRequest) -> CommandResult:
+        return self.inner.run_lifecycle(request)
 
     def is_write_command(self, args: list[str]) -> bool:
         if not args:
@@ -290,6 +294,7 @@ class PreToolUseCheckingRunner:
             GitWorkspace(runner, LocalFileStore()),
             GitFlowConfigLoader().load(),
             PythonRulesLoader().load(),
+            pr_lookup=GhPrLookup(env=self.env, cwd=cwd),
         )
         reasons = gate.evaluate(command_str, cwd)
         if reasons:
@@ -453,6 +458,29 @@ class InitEndToEndTest(unittest.TestCase):
             self.assertEqual(1, len(final_state["pulls"]))
             self.assertEqual("CLOSED", final_state["issues"]["1"]["state"])
             self.assertFalse(sandbox.bare_has_branch("feature/issue-1-init"))
+
+
+    def test_fresh_local_clone_with_remote_workflows_does_not_recreate_init_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            runner = PreToolUseCheckingRunner(SubprocessRunner(), sandbox.env)
+            self.run_use_case(sandbox, runner)
+            # Put both workflows on remote default branch (e.g. develop merged to main),
+            # then drop local develop ref to simulate a fresh local clone missing develop.
+            sandbox.git_at(sandbox.root, "push", "origin", "origin/develop:refs/heads/main")
+            sandbox.git_at(sandbox.root, "update-ref", "-d", "refs/heads/develop")
+            self.assertNotIn("refs/heads/develop", sandbox.git_at(sandbox.root, "show-ref"))
+            sandbox.clear_gh_log()
+
+            summary = self.run_use_case(sandbox, runner)
+            self.assertFalse(summary.merged_now)
+            gh_log = sandbox.read_gh_log()
+            self.assertFalse(any(item["args"][:2] == ["issue", "create"] for item in gh_log))
+            self.assertFalse(any(item["args"][:2] == ["pr", "create"] for item in gh_log))
+            self.assertEqual(
+                sandbox.bare_rev("refs/heads/develop"),
+                sandbox.git_at(sandbox.root, "rev-parse", "refs/heads/develop"),
+            )
 
 
 if __name__ == "__main__":

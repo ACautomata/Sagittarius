@@ -19,6 +19,8 @@ GIT_GLOBAL_FLAGS = frozenset({
     "--no-optional-locks",
 })
 COMMIT_VALUE_LONG_FLAGS = frozenset({
+    "--message",
+    "--file",
     "--template",
     "--reuse-message",
     "--reedit-message",
@@ -27,8 +29,36 @@ COMMIT_VALUE_LONG_FLAGS = frozenset({
     "--trailer",
     "--author",
     "--date",
+    "--cleanup",
+    "--unified",
+    "--inter-hunk-context",
     "--pathspec-from-file",
 })
+COMMIT_SHORT_VALUE_FLAGS = frozenset({"m", "F", "t", "C", "c"})
+BRANCH_QUERY_LONG_FLAGS = frozenset({
+    "--delete",
+    "--move",
+    "--copy",
+    "--list",
+    "--show-current",
+    "--all",
+    "--remotes",
+    "--verbose",
+    "--merged",
+    "--no-merged",
+    "--contains",
+    "--no-contains",
+    "--edit-description",
+    "--unset-upstream",
+})
+BRANCH_VALUE_LONG_FLAGS = frozenset({
+    "--format",
+    "--sort",
+    "--points-at",
+    "--abbrev",
+    "--set-upstream-to",
+})
+BRANCH_QUERY_SHORT_CHARS = frozenset({"d", "D", "m", "M", "c", "C", "l", "a", "r", "v"})
 PUSH_VALUE_LONG_FLAGS = frozenset({
     "--push-option",
     "--receive-pack",
@@ -43,6 +73,13 @@ class PushOptions:
     is_delete: bool
     all_refs: bool = False
     tags_only: bool = False
+    mirror: bool = False
+
+
+@dataclass(frozen=True)
+class CommitOptions:
+    all_tracked: bool
+    pathspecs: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -50,6 +87,7 @@ class GhInvocation:
     action: str
     args: tuple[str, ...]
     directory: Path
+    repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +103,7 @@ class PrMergeOptions:
     method: str
     delete_branch: bool
     target: str | None
+    repo: str | None = None
 
 
 PR_MERGE_VALUE_FLAGS = frozenset({
@@ -75,6 +114,8 @@ PR_MERGE_VALUE_FLAGS = frozenset({
     "-F",
     "--body-file",
     "--match-head-commit",
+    "--repo",
+    "-R",
 })
 
 
@@ -245,6 +286,7 @@ class GitArgvParser:
         is_delete = False
         all_refs = False
         tags_only = False
+        mirror = False
         i = 0
         n = len(args)
         after_dashdash = False
@@ -262,8 +304,20 @@ class GitArgvParser:
                 is_delete = True
                 i += 1
                 continue
-            if arg == "--all":
+            if arg in ("--all", "--branches"):
                 all_refs = True
+                i += 1
+                continue
+            if arg == "--no-all":
+                all_refs = False
+                i += 1
+                continue
+            if arg == "--mirror":
+                mirror = True
+                i += 1
+                continue
+            if arg == "--no-mirror":
+                mirror = False
                 i += 1
                 continue
             if arg == "--tags":
@@ -282,7 +336,48 @@ class GitArgvParser:
                 is_delete = True
             i = self.skip_push_short_cluster(arg, i, n)
         refspecs = tuple(positionals[1:]) if len(positionals) > 1 else ()
-        return PushOptions(refspecs, is_delete, all_refs, tags_only)
+        return PushOptions(refspecs, is_delete, all_refs, tags_only, mirror)
+
+    def commit_options(self, args: tuple[str, ...]) -> CommitOptions:
+        all_tracked = False
+        pathspecs: list[str] = []
+        after_dashdash = False
+        i = 0
+        n = len(args)
+        while i < n:
+            arg = args[i]
+            if not after_dashdash and arg == "--":
+                after_dashdash = True
+                i += 1
+                continue
+            if after_dashdash or not arg.startswith("-") or arg == "-":
+                pathspecs.append(arg)
+                i += 1
+                continue
+            if arg in ("-a", "--all"):
+                all_tracked = True
+                i += 1
+                continue
+            if arg.startswith("--"):
+                name = arg.split("=", 1)[0]
+                if "=" not in arg and name in COMMIT_VALUE_LONG_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+                continue
+            step = 1
+            j = 1
+            while j < len(arg):
+                flag = arg[j]
+                if flag == "a":
+                    all_tracked = True
+                if flag in COMMIT_SHORT_VALUE_FLAGS:
+                    if j + 1 >= len(arg) and i + 1 < n:
+                        step = 2
+                    break
+                j += 1
+            i += step
+        return CommitOptions(all_tracked, tuple(pathspecs))
 
     def skip_push_short_cluster(self, arg: str, index: int, n: int) -> int:
         cluster = arg[1:]
@@ -293,6 +388,135 @@ class GitArgvParser:
                 return index + 1
             return min(index + 2, n)
         return index + 1
+
+    def new_branch_name(self, subcommand: str, args: tuple[str, ...]) -> str | None:
+        if subcommand == "switch":
+            return self.switch_branch_name(args)
+        if subcommand == "checkout":
+            return self.checkout_branch_name(args)
+        if subcommand == "branch":
+            return self.plain_branch_create_name(args)
+        return None
+
+    def switch_branch_name(self, args: tuple[str, ...]) -> str | None:
+        n = len(args)
+        i = 0
+        while i < n:
+            arg = args[i]
+            if arg == "--":
+                return None
+            if arg in ("-c", "--create", "-C", "--force-create"):
+                if i + 1 < n and args[i + 1] and not args[i + 1].startswith("-"):
+                    return args[i + 1]
+                return None
+            if arg.startswith("--create=") or arg.startswith("--force-create="):
+                return arg.split("=", 1)[1] or None
+            if arg == "--orphan":
+                i += 2
+                continue
+            if arg.startswith("--"):
+                i += 1
+                continue
+            if arg.startswith("-") and arg != "-":
+                value, step, is_create = self.cluster_create_flag_value(
+                    arg, ("c", "C"), args, i, n
+                )
+                if is_create:
+                    return value
+                i += step
+                continue
+            i += 1
+        return None
+
+    def checkout_branch_name(self, args: tuple[str, ...]) -> str | None:
+        n = len(args)
+        i = 0
+        while i < n:
+            arg = args[i]
+            if arg == "--":
+                return None
+            if arg in ("-b", "-B", "--branch"):
+                if i + 1 < n and args[i + 1] and not args[i + 1].startswith("-"):
+                    return args[i + 1]
+                return None
+            if arg.startswith("--branch="):
+                return arg.split("=", 1)[1] or None
+            if arg in ("--pathspec-from-file", "--conflict"):
+                i += 2
+                continue
+            if arg.startswith("--"):
+                i += 1
+                continue
+            if arg.startswith("-") and arg != "-":
+                value, step, is_create = self.cluster_create_flag_value(
+                    arg, ("b", "B"), args, i, n
+                )
+                if is_create:
+                    return value
+                i += step
+                continue
+            i += 1
+        return None
+
+    def cluster_create_flag_value(
+        self,
+        arg: str,
+        flags: tuple[str, ...],
+        args: tuple[str, ...],
+        index: int,
+        n: int,
+    ) -> tuple[str | None, int, bool]:
+        for pos in range(1, len(arg)):
+            if arg[pos] in flags:
+                rest = arg[pos + 1 :]
+                if rest.startswith("="):
+                    rest = rest[1:]
+                if rest:
+                    return rest, 1, True
+                if (
+                    index + 1 < n
+                    and args[index + 1]
+                    and not args[index + 1].startswith("-")
+                ):
+                    return args[index + 1], 2, True
+                return None, 1, True
+        return None, 1, False
+
+    def plain_branch_create_name(self, args: tuple[str, ...]) -> str | None:
+        positionals: list[str] = []
+        after_dashdash = False
+        i = 0
+        n = len(args)
+        while i < n:
+            arg = args[i]
+            if not after_dashdash and arg == "--":
+                after_dashdash = True
+                i += 1
+                continue
+            if after_dashdash or not arg.startswith("-") or arg == "-":
+                positionals.append(arg)
+                i += 1
+                continue
+            if arg.startswith("--"):
+                name = arg.split("=", 1)[0]
+                if name in BRANCH_QUERY_LONG_FLAGS:
+                    return None
+                if "=" not in arg and name in BRANCH_VALUE_LONG_FLAGS and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if arg == "-u":
+                i += 2
+                continue
+            if arg.startswith("-u") and len(arg) > 2:
+                i += 1
+                continue
+            cluster = arg[1:]
+            if any(ch in BRANCH_QUERY_SHORT_CHARS for ch in cluster):
+                return None
+            i += 1
+        return positionals[0] if positionals else None
 
     def branch_delete_targets(self, args: tuple[str, ...]) -> list[str]:
         deleting = False
@@ -315,14 +539,21 @@ class GitArgvParser:
     def gh_invocation(self, argv: list[str], cwd: Path) -> GhInvocation | None:
         if "--help" in argv or "-h" in argv:
             return None
+        repo: str | None = None
         i = 1
         n = len(argv)
         while i < n:
             token = argv[i]
             if token in ("-R", "--repo") and i + 1 < n:
+                repo = argv[i + 1]
                 i += 2
                 continue
-            if token.startswith("--repo=") or (token.startswith("-R") and len(token) > 2):
+            if token.startswith("--repo="):
+                repo = token.split("=", 1)[1]
+                i += 1
+                continue
+            if token.startswith("-R") and len(token) > 2:
+                repo = token[2:]
                 i += 1
                 continue
             if token.startswith("-"):
@@ -338,13 +569,22 @@ class GitArgvParser:
         while i < n:
             token = argv[i]
             if token in ("-R", "--repo") and i + 1 < n:
+                repo = argv[i + 1]
                 i += 2
+                continue
+            if token.startswith("--repo="):
+                repo = token.split("=", 1)[1]
+                i += 1
+                continue
+            if token.startswith("-R") and len(token) > 2:
+                repo = token[2:]
+                i += 1
                 continue
             if token.startswith("-"):
                 i += 1
                 continue
             if token in ("create", "merge"):
-                return GhInvocation(token, tuple(argv[i + 1 :]), cwd.resolve())
+                return GhInvocation(token, tuple(argv[i + 1 :]), cwd.resolve(), repo)
             return None
         return None
 
@@ -396,6 +636,7 @@ class GitArgvParser:
         method = ""
         delete_branch = False
         target: str | None = None
+        repo: str | None = None
         i = 0
         n = len(args)
         while i < n:
@@ -416,6 +657,18 @@ class GitArgvParser:
                 delete_branch = True
                 i += 1
                 continue
+            if arg in ("--repo", "-R") and i + 1 < n:
+                repo = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--repo="):
+                repo = arg.split("=", 1)[1]
+                i += 1
+                continue
+            if arg.startswith("-R") and len(arg) > 2 and not arg.startswith("--"):
+                repo = arg[2:]
+                i += 1
+                continue
             if arg in PR_MERGE_VALUE_FLAGS and i + 1 < n:
                 i += 2
                 continue
@@ -425,4 +678,4 @@ class GitArgvParser:
             if target is None:
                 target = arg
             i += 1
-        return PrMergeOptions(method, delete_branch, target)
+        return PrMergeOptions(method, delete_branch, target, repo)

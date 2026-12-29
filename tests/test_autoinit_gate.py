@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from adapters.ci_assets import CiAssetCatalog
+from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
 from adapters.process import SubprocessRunner
@@ -76,7 +77,10 @@ class AutoInitGateSynergyTest(unittest.TestCase):
             sandbox = E2ERepoSandbox(Path(tmp), "main")
             # Confirm repository starts uninitialized by local probe standards.
             self.assertFalse(sandbox.bare_has_branch("develop"))
-            probe = LocalInitProbe(LocalInitGit(SubprocessRunner()), LocalRepoFiles())
+            probe = LocalInitProbe(
+                LocalInitGit(SubprocessRunner(), reader=LocalGitFlowGateway(SubprocessRunner())),
+                LocalRepoFiles(),
+            )
             snapshot = probe.inspect(sandbox.root)
             self.assertTrue(snapshot.is_git_repo)
             self.assertFalse(snapshot.is_ready)
@@ -116,6 +120,20 @@ class AutoInitGateSynergyTest(unittest.TestCase):
                 sandbox,
                 'gh pr create --base develop --head feature/issue-1-init --title "ci: init" --body "Closes #1"',
             )
+            doc = sandbox.read_state()
+            doc["pulls"]["1"] = {
+                "number": 1,
+                "state": "OPEN",
+                "url": "https://github.com/acme/demo/pull/1",
+                "title": "ci: init",
+                "body": "Closes #1",
+                "mergedAt": None,
+                "headRefName": "feature/issue-1-init",
+                "baseRefName": "develop",
+                "headRefOid": "",
+                "isCrossRepository": False,
+            }
+            sandbox.write_state(doc)
             self.assert_allowed(sandbox, "gh pr merge 1 --squash")
             self.assert_allowed(sandbox, "gh pr merge --squash")
 
@@ -166,6 +184,20 @@ class AutoInitGateSynergyTest(unittest.TestCase):
                 'gh pr create --base main --head feature/issue-9-bypass --body "Closes #1"',
             )
             self.assert_denied(sandbox, "git push --delete origin feature/issue-9-bypass")
+            doc = sandbox.read_state()
+            doc["pulls"]["1"] = {
+                "number": 1,
+                "state": "OPEN",
+                "url": "https://github.com/acme/demo/pull/1",
+                "title": "ci: init",
+                "body": "Closes #1",
+                "mergedAt": None,
+                "headRefName": "feature/issue-1-init",
+                "baseRefName": "develop",
+                "headRefOid": "",
+                "isCrossRepository": False,
+            }
+            sandbox.write_state(doc)
             self.assert_denied(sandbox, "gh pr merge 1 --squash --delete-branch")
 
             self.assertEqual(

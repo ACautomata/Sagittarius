@@ -1,10 +1,11 @@
-"""Subprocess implementation of the CommandRunner port."""
+"""Subprocess implementation of the CommandRunner and bootstrap ProcessRunner ports."""
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
 
+from bootstrap.model import LifecycleRequest
 from pythonlint.repository import CommandResult, CommandRunner
 
 
@@ -27,3 +28,20 @@ class SubprocessRunner(CommandRunner):
             stdout=proc.stdout or b"",
             stderr=proc.stderr or b"",
         )
+
+    def lifecycle_argv(self, request: LifecycleRequest) -> list[str]:
+        """Builds the lifecycle CLI argv array from a structured inner request."""
+        script = request.checkout / request.script_rel
+        return [
+            request.python_executable,
+            str(script),
+            "--pr",
+            str(request.pr_number),
+            "--repo",
+            request.repo,
+            "--root",
+            str(request.root),
+        ]
+
+    def run_lifecycle(self, request: LifecycleRequest) -> CommandResult:
+        return self.run(self.lifecycle_argv(request), cwd=request.root)

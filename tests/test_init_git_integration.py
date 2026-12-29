@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from adapters.ci_assets import CiAssetCatalog
+from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
 from adapters.process import SubprocessRunner
@@ -81,7 +82,8 @@ class RealGitFixture:
 
 class LocalInitGitIntegrationTest(unittest.TestCase):
     def make_git_ops(self) -> LocalInitGit:
-        return LocalInitGit(SubprocessRunner())
+        runner = SubprocessRunner()
+        return LocalInitGit(runner, reader=LocalGitFlowGateway(runner))
 
     def test_feature_worktree_assets_commit_push_and_dirty_root_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

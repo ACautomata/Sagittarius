@@ -35,6 +35,33 @@ class RuleAssetSource(Protocol):
     def python_rules(self) -> str: ...
 
 
+class SessionContextResult(Protocol):
+    """Structured result exposing composed context text."""
+
+    @property
+    def context(self) -> str: ...
+
+
+class SessionContextInjector(Protocol):
+    """Narrow port for SessionStart rule injection orchestration."""
+
+    def run(self, extra_sections: Iterable[str] = ()) -> SessionContextResult: ...
+
+
+class PythonContextInjector(Protocol):
+    """Narrow port for PostToolUse python.md injection evaluation."""
+
+    def evaluate_payload(self, payload: Mapping[str, Any]) -> str | None: ...
+
+
+class HookContextCodec(Protocol):
+    """Narrow codec port for hook payload decoding and context payload encoding."""
+
+    def decode(self, raw: str) -> dict[str, Any] | None: ...
+
+    def context_payload(self, event_name: str, context: str) -> str: ...
+
+
 class BundledRuleAssets:
     """Reads rule markdown bundled under the plugin's own assets/rules directory."""
 

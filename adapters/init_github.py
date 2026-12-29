@@ -16,6 +16,7 @@ from bootstrap.model import (
     CheckState,
     IssueInfo,
     PermissionReport,
+    PortErrorKind,
     PullRequestInfo,
     PullRequestState,
     RulesetDetails,
@@ -95,13 +96,23 @@ class GhInitGateway:
         result = self._gh(["api", f"repos/{repo}/git/ref/heads/{encoded}"])
         if result.returncode != 0:
             err = self._port_error("gh api git ref", result)
-            if err.status_code == 404 or "404" in err.detail or "Not Found" in err.detail:
+            if err.kind == PortErrorKind.NOT_FOUND or err.status_code == 404:
                 return None
             raise err
         body = self._json_object(result.stdout.decode("utf-8", errors="replace"), "gh api git ref")
         obj = body.get("object") or {}
         sha = str(obj.get("sha") or "").strip()
         return sha or None
+
+    def default_branch_file_exists(self, repo: str, branch: str, rel_path: str) -> bool:
+        endpoint = f"repos/{repo}/contents/{quote(rel_path, safe='/')}?ref={quote(branch, safe='')}"
+        result = self._gh(["api", endpoint])
+        if result.returncode == 0:
+            return True
+        err = self._port_error("gh api contents", result)
+        if err.kind == PortErrorKind.NOT_FOUND or err.status_code == 404:
+            return False
+        raise err
 
     def create_remote_ref(self, repo: str, ref: str, sha: str) -> None:
         payload = json.dumps({"ref": ref, "sha": sha}).encode("utf-8")
@@ -110,24 +121,27 @@ class GhInitGateway:
         )
         if result.returncode != 0:
             err = self._port_error("gh api create ref", result)
-            if "Reference already exists" in err.detail or err.status_code == 422:
+            if err.kind == PortErrorKind.CONFLICT or err.status_code in (409, 422):
                 branch = ref.removeprefix("refs/heads/")
                 if self.remote_branch_sha(repo, branch):
                     return
             raise err
 
-    def find_init_issue(self, repo: str, marker: str) -> IssueInfo | None:
+    def issue_candidates(self, repo: str, marker: str) -> list[IssueInfo]:
         raw = self._run_ok(
             ["issue", "list", "--repo", repo, "--state", "all", "--limit", "200", "--json", ISSUE_LIST_FIELDS],
             "gh issue list",
         )
         items = self._json_list(raw, "gh issue list")
-        matches = [it for it in items if marker in str(it.get("body") or "")]
-        if not matches:
-            return None
-        matches.sort(key=lambda it: (0 if str(it.get("state", "")).upper() == "OPEN" else 1, -int(it["number"])))
-        best = matches[0]
-        return IssueInfo(number=int(best["number"]), state=str(best.get("state", "OPEN")).upper(), url=str(best.get("url") or ""))
+        return [
+            IssueInfo(
+                number=int(it["number"]),
+                state=str(it.get("state", "OPEN")).upper(),
+                url=str(it.get("url") or ""),
+            )
+            for it in items
+            if marker in str(it.get("body") or "")
+        ]
 
     def create_issue(self, repo: str, title: str, body: str) -> IssueInfo:
         out = self._run_ok(
@@ -156,22 +170,17 @@ class GhInitGateway:
             url=str(data.get("url") or ""),
         )
 
-    def find_pull_request(self, repo: str, head: str, base: str) -> PullRequestInfo | None:
+    def pull_request_candidates(self, repo: str, head: str, base: str) -> list[PullRequestInfo]:
         raw = self._run_ok(
             ["pr", "list", "--repo", repo, "--head", head, "--state", "all", "--limit", "100", "--json", PR_LIST_FIELDS],
             "gh pr list",
         )
         items = self._json_list(raw, "gh pr list")
-        matches = [
-            it for it in items
+        return [
+            self._pr_from_mapping(it, head, base)
+            for it in items
             if str(it.get("headRefName") or head) == head and str(it.get("baseRefName") or base) == base
         ]
-        if not matches:
-            return None
-        rank = {PullRequestState.OPEN: 0, PullRequestState.MERGED: 1, PullRequestState.CLOSED: 2}
-        converted = [self._pr_from_mapping(it, head, base) for it in matches]
-        converted.sort(key=lambda pr: (rank.get(pr.state, 3), -pr.number))
-        return converted[0]
 
     def create_pull_request(
         self, repo: str, head: str, base: str, title: str, body: str
@@ -193,9 +202,9 @@ class GhInitGateway:
             return PullRequestInfo(
                 number=int(match.group(1)), state=PullRequestState.OPEN, head=head, base=base, url=url
             )
-        found = self.find_pull_request(repo, head, base)
-        if found is not None:
-            return found
+        candidates = self.pull_request_candidates(repo, head, base)
+        if candidates:
+            return max(candidates, key=lambda item: item.number)
         raise BootstrapPortError("gh pr create", f"cannot parse PR URL from output: {out!r}")
 
     def pull_request_info(self, repo: str, number: int) -> PullRequestInfo:
@@ -264,18 +273,20 @@ class GhInitGateway:
         body = self._api_get(f"repos/{repo}/rulesets/{ruleset_id}", "gh api get ruleset")
         return RulesetDetails(ruleset_id=int(body["id"]), name=str(body["name"]), body=body)
 
-    def create_ruleset(self, repo: str, body_json: str) -> None:
+    def create_ruleset(self, repo: str, body: Mapping[str, Any]) -> None:
+        payload = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
         self._run_ok(
             ["api", "-X", "POST", f"repos/{repo}/rulesets", "--input", "-"],
             "gh api create ruleset",
-            input_bytes=body_json.encode("utf-8"),
+            input_bytes=payload,
         )
 
-    def update_ruleset(self, repo: str, ruleset_id: int, body_json: str) -> None:
+    def update_ruleset(self, repo: str, ruleset_id: int, body: Mapping[str, Any]) -> None:
+        payload = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
         self._run_ok(
             ["api", "-X", "PUT", f"repos/{repo}/rulesets/{ruleset_id}", "--input", "-"],
             "gh api update ruleset",
-            input_bytes=body_json.encode("utf-8"),
+            input_bytes=payload,
         )
 
     def _pr_from_mapping(self, data: Mapping[str, Any], head: str, base: str) -> PullRequestInfo:
@@ -346,7 +357,24 @@ class GhInitGateway:
         )
         match = HTTP_STATUS_RE.search(detail)
         status_code = int(match.group(1)) if match else None
-        return BootstrapPortError(operation, detail or f"exit code {result.returncode}", status_code)
+        kind = self._classify_failure_kind(detail, status_code)
+        return BootstrapPortError(
+            operation, detail or f"exit code {result.returncode}", status_code, kind=kind
+        )
+
+    def _classify_failure_kind(self, detail: str, status_code: int | None) -> PortErrorKind:
+        low = detail.lower()
+        if status_code == 429 or "rate limit" in low:
+            return PortErrorKind.RATE_LIMIT
+        if status_code == 401 or "not logged in" in low or "bad credentials" in low or "gh auth login" in low:
+            return PortErrorKind.AUTH_REQUIRED
+        if status_code == 403 or "permission denied" in low or "resource not accessible" in low:
+            return PortErrorKind.PERMISSION_DENIED
+        if status_code == 404 or "not found" in low:
+            return PortErrorKind.NOT_FOUND
+        if status_code in (409, 422) or "already exists" in low:
+            return PortErrorKind.CONFLICT
+        return PortErrorKind.from_status(status_code)
 
     def _split_headers(self, raw: str) -> tuple[list[tuple[str, str]], str]:
         stripped = raw.lstrip()

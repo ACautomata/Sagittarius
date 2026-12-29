@@ -11,6 +11,7 @@ from adapters.config import SettingsRulesLoader
 from adapters.init_cli import InitCli
 from adapters.settings_file import UserSettingsFileStore
 from bootstrap.model import (
+    PERMISSION_GUIDANCE,
     BootstrapError,
     BootstrapPortError,
     BootstrapUsageError,
@@ -163,11 +164,8 @@ class SetupCli:
             f"阶段 1：用户 settings 同步已完成（保留不回滚）：{settings_path}\n"
             f"阶段 2：仓库初始化失败（退出码 {code}）：\n"
             f"{detail}\n"
-            "权限与修复参考：建 issue/分支/PR/squash 合并需仓库写权限（classic token `repo` scope，"
-            "fine-grained token 需 Contents/Issues/Pull requests 写权限）；推送 `.github/workflows/` "
-            "需 `workflow` scope（或 Workflows 写权限）；配置 rulesets 与 `delete_branch_on_merge` "
-            "需 admin/maintain 角色或 fine-grained `Administration: Read and write` 权限；"
-            "未登录或登录过期请先运行 `gh auth login`。修复后可安全重跑 setup 或 init（幂等）。"
+            "修复后可安全重跑 setup 或 init（幂等）。\n"
+            f"{PERMISSION_GUIDANCE}"
         )
         print(report, file=sys.stderr)
         print(report, flush=True)

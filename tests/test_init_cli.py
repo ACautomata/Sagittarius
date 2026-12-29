@@ -148,6 +148,45 @@ class InitCliTest(unittest.TestCase):
             self.assertTrue(sandbox.bare_has_branch("develop"))
             self.assertEqual(master_sha, sandbox.bare_rev("refs/heads/master"))
             self.assertEqual("develop", sandbox.read_state()["pulls"]["1"]["baseRefName"])
+            rulesets = sandbox.read_state()["rulesets"]
+            by_name = {item["name"]: item for item in rulesets.values()}
+            protect = by_name["protect-main-develop"]
+            self.assertEqual(
+                ["refs/heads/master", "refs/heads/develop"],
+                protect["conditions"]["ref_name"]["include"],
+            )
+            restrict = by_name["restrict-branch-creation"]
+            excludes = restrict["conditions"]["ref_name"]["exclude"]
+            self.assertIn("refs/heads/master", excludes)
+            self.assertIn("refs/heads/develop", excludes)
+            self.assertNotIn("refs/heads/main", excludes)
+            self.assertFalse(any("worktree" in item for item in excludes))
+            for workflow_rel in (
+                ".github/workflows/git-flow-lint.yml",
+                ".github/workflows/issue-branch-lifecycle.yml",
+            ):
+                proc_wf = subprocess.run(
+                    ["git", "--git-dir", str(sandbox.bare), "show", f"develop:{workflow_rel}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("branches: [master, develop]", proc_wf.stdout)
+            # Master without confirmation still never creates main and rulesets stay master-based.
+            self.assertFalse(sandbox.bare_has_branch("main"))
+
+            default_sandbox = E2ERepoSandbox(Path(tmp) / "default-main", "main")
+            self.assertEqual(0, self.run_cli(default_sandbox, ["--root", str(default_sandbox.root)]).returncode)
+            default_rules = default_sandbox.read_state()["rulesets"]
+            default_by_name = {item["name"]: item for item in default_rules.values()}
+            self.assertEqual(
+                ["refs/heads/main", "refs/heads/develop"],
+                default_by_name["protect-main-develop"]["conditions"]["ref_name"]["include"],
+            )
+            self.assertIn(
+                "refs/heads/main",
+                default_by_name["restrict-branch-creation"]["conditions"]["ref_name"]["exclude"],
+            )
 
     def test_cli_check_failure_returns_exit_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

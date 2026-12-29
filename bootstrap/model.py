@@ -7,9 +7,9 @@ No subprocess, filesystem writes, network calls, or outer adapter imports.
 
 from __future__ import annotations
 
-import json
+import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -44,6 +44,21 @@ READONLY_RULESET_KEYS = frozenset({
     "source",
     "source_type",
 })
+SAFE_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+PERMISSION_GUIDANCE = (
+    "所需 GitHub 权限说明：\n"
+    "1) 建 issue、建分支、开 PR、合并 PR：需要仓库写权限（classic token `repo` scope；"
+    "fine-grained token 需 `Contents: Read and write`、`Issues: Read and write`、"
+    "`Pull requests: Read and write`）。\n"
+    "2) 推送 `.github/workflows/` 文件：需要 `workflow` scope（classic token 勾选 `workflow`）"
+    "或 fine-grained token 的 Workflows 写权限；缺 workflow scope 推送会报 HTTP 403，补齐后重跑 init 即可。\n"
+    "3) 配置 `rulesets` 与修改 `delete_branch_on_merge`：需要仓库 admin/maintain 角色，"
+    "或 fine-grained token 的 `Administration: Read and write` 权限。\n"
+    "4) 未登录或 token 过期请先执行 `gh auth login`（或设置 `GH_TOKEN`）。"
+    "注意 fine-grained token 通常不返回 `X-OAuth-Scopes` header，属正常现象，"
+    "init 结合 `gh api` 的 permissions 字段与实际 API 响应判断权限。"
+)
 
 
 class InitStage(StrEnum):
@@ -111,14 +126,65 @@ class BootstrapUsageError(BootstrapError):
     """Invalid arguments or non-git target directory (CLI exit code 2)."""
 
 
+class PortErrorKind(StrEnum):
+    """Typed failure category produced by outer port adapters (never parsed from stderr in model)."""
+
+    NOT_FOUND = "not_found"
+    PERMISSION_DENIED = "permission_denied"
+    AUTH_REQUIRED = "auth_required"
+    CONFLICT = "conflict"
+    RATE_LIMIT = "rate_limit"
+    OTHER = "other"
+
+    @classmethod
+    def from_status(cls, status_code: int | None) -> PortErrorKind:
+        return {
+            401: cls.AUTH_REQUIRED,
+            403: cls.PERMISSION_DENIED,
+            404: cls.NOT_FOUND,
+            409: cls.CONFLICT,
+            422: cls.CONFLICT,
+            429: cls.RATE_LIMIT,
+        }.get(status_code or 0, cls.OTHER)
+
+
 class BootstrapPortError(Exception):
     """Raised by outer git/gh/files/runner adapters when a port operation fails."""
 
-    def __init__(self, operation: str, detail: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        operation: str,
+        detail: str,
+        status_code: int | None = None,
+        kind: PortErrorKind | None = None,
+    ) -> None:
         super().__init__(f"{operation} failed: {detail}")
         self.operation = operation
         self.detail = detail
         self.status_code = status_code
+        self.kind = kind if kind is not None else PortErrorKind.from_status(status_code)
+
+
+@dataclass(frozen=True)
+class LifecycleRequest:
+    """Structured request for the local lifecycle run; outer adapter builds CLI argv."""
+
+    checkout: Path
+    script_rel: str
+    pr_number: int
+    repo: str
+    root: Path
+    python_executable: str = "python3"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.pr_number, bool) or self.pr_number < 1:
+            raise ValueError(f"PR number must be positive, got {self.pr_number}")
+        pure = PurePosixPath(self.script_rel)
+        if pure.is_absolute() or ".." in pure.parts:
+            raise ValueError(f"invalid lifecycle script relative path: {self.script_rel!r}")
+        script = self.checkout / self.script_rel
+        if script.resolve() == self.checkout.resolve():
+            raise ValueError(f"lifecycle script cannot be the checkout directory: {self.script_rel!r}")
 
 
 @dataclass(frozen=True)
@@ -184,6 +250,10 @@ class PullRequestInfo:
     def is_merged(self) -> bool:
         return self.state == PullRequestState.MERGED
 
+    def mark_merged(self) -> PullRequestInfo:
+        """Domain transition to MERGED preserving identity and fields."""
+        return replace(self, state=PullRequestState.MERGED)
+
 
 @dataclass(frozen=True)
 class CheckResult:
@@ -217,6 +287,8 @@ class InitStep:
 
 @dataclass(frozen=True)
 class LocalInitSnapshot:
+    """Local init facts: workflow flags mean present in worktree OR local develop tree."""
+
     is_git_repo: bool
     has_develop: bool
     has_lint_workflow: bool
@@ -350,19 +422,7 @@ class BootstrapPolicy:
         )
 
     def permission_guidance(self) -> str:
-        return (
-            "所需 GitHub 权限说明：\n"
-            "1) 建 issue、建分支、开 PR、合并 PR：需要仓库写权限（classic token `repo` scope；"
-            "fine-grained token 需 `Contents: Read and write`、`Issues: Read and write`、"
-            "`Pull requests: Read and write`）。\n"
-            "2) 推送 `.github/workflows/` 文件：需要 `workflow` scope（classic token 勾选 `workflow`）"
-            "或 fine-grained token 的 Workflows 写权限；缺 workflow scope 推送会报 HTTP 403，补齐后重跑 init 即可。\n"
-            "3) 配置 `rulesets` 与修改 `delete_branch_on_merge`：需要仓库 admin/maintain 角色，"
-            "或 fine-grained token 的 `Administration: Read and write` 权限。\n"
-            "4) 未登录或 token 过期请先执行 `gh auth login`（或设置 `GH_TOKEN`）。"
-            "注意 fine-grained token 通常不返回 `X-OAuth-Scopes` header，属正常现象，"
-            "init 结合 `gh api` 的 permissions 字段与实际 API 响应判断权限。"
-        )
+        return PERMISSION_GUIDANCE
 
     def verify_permissions(self, report: PermissionReport) -> None:
         if not report.push:
@@ -413,6 +473,54 @@ class BootstrapPolicy:
 
     def needs_develop_ref(self, develop_sha: str | None) -> bool:
         return develop_sha is None or not develop_sha.strip()
+
+    def already_initialized_on_remote(
+        self,
+        develop_created: bool,
+        has_lint_on_default: bool,
+        has_lifecycle_on_default: bool,
+    ) -> bool:
+        """Full remote facts show init already completed (avoid duplicate init issue)."""
+        return (not develop_created) and has_lint_on_default and has_lifecycle_on_default
+
+    def select_issue(self, candidates: Sequence[IssueInfo]) -> IssueInfo | None:
+        """Prefer an OPEN marker issue, then the newest (highest number)."""
+        if not candidates:
+            return None
+        return min(candidates, key=lambda item: (0 if item.state.upper() == "OPEN" else 1, -item.number))
+
+    def select_pull_request(self, candidates: Sequence[PullRequestInfo]) -> PullRequestInfo | None:
+        """Prefer OPEN, then MERGED, then CLOSED; break ties by newest number."""
+        if not candidates:
+            return None
+        rank = {
+            PullRequestState.OPEN: 0,
+            PullRequestState.MERGED: 1,
+            PullRequestState.CLOSED: 2,
+        }
+        return min(candidates, key=lambda pr: (rank.get(pr.state, 3), -pr.number))
+
+    def target_assets(self, files: Mapping[str, str], main_role_branch: str) -> dict[str, str]:
+        """Render init target files, mapping main-role branch lines when role is not `main`."""
+        result = dict(files)
+        if main_role_branch == "main":
+            return result
+        if not SAFE_BRANCH_NAME_RE.fullmatch(main_role_branch):
+            raise ValueError(f"invalid main role branch name: {main_role_branch!r}")
+        for rel in (LINT_WORKFLOW_REL, LIFECYCLE_WORKFLOW_REL):
+            if rel not in result:
+                continue
+            lines = []
+            for line in result[rel].splitlines(keepends=True):
+                stripped = line.strip()
+                if stripped == "branches: [main, develop]":
+                    indent = line[: len(line) - len(line.lstrip())]
+                    ending = "\n" if line.endswith("\n") else ""
+                    lines.append(f"{indent}branches: [{main_role_branch}, develop]{ending}")
+                else:
+                    lines.append(line)
+            result[rel] = "".join(lines)
+        return result
 
     def check_asset_paths(self, files: Mapping[str, str]) -> None:
         for rel in files:
@@ -526,7 +634,7 @@ class BootstrapPolicy:
             remedy="确认仓库 GitHub Actions 已启用且 workflow 正常排队运行；可增大 `--timeout` 秒数后重跑 init（幂等）。",
         )
 
-    def lifecycle_argv(
+    def lifecycle_request(
         self,
         checkout: Path,
         script_rel: str,
@@ -534,22 +642,15 @@ class BootstrapPolicy:
         repo: str,
         root: Path,
         python_executable: str,
-    ) -> list[str]:
-        if pr_number < 1:
-            raise ValueError(f"PR number must be positive, got {pr_number}")
-        script = checkout / script_rel
-        if script.resolve() == checkout.resolve() or ".." in Path(script_rel).parts:
-            raise ValueError(f"invalid lifecycle script relative path: {script_rel!r}")
-        return [
-            python_executable,
-            str(script),
-            "--pr",
-            str(pr_number),
-            "--repo",
-            repo,
-            "--root",
-            str(root),
-        ]
+    ) -> LifecycleRequest:
+        return LifecycleRequest(
+            checkout=checkout,
+            script_rel=script_rel,
+            pr_number=pr_number,
+            repo=repo,
+            root=root,
+            python_executable=python_executable,
+        )
 
     def match_ruleset_id(self, name: str, summaries: Sequence[RulesetSummary]) -> int | None:
         for item in summaries:
@@ -557,11 +658,12 @@ class BootstrapPolicy:
                 return item.ruleset_id
         return None
 
-    def ruleset_needs_update(self, existing_body: Mapping[str, Any], target_json: str) -> bool:
-        target = json.loads(target_json)
-        if not isinstance(target, dict) or not isinstance(existing_body, Mapping):
+    def ruleset_needs_update(
+        self, existing_body: Mapping[str, Any], target_body: Mapping[str, Any]
+    ) -> bool:
+        if not isinstance(target_body, Mapping) or not isinstance(existing_body, Mapping):
             return True
-        return self._strip_metadata(dict(existing_body)) != self._strip_metadata(dict(target))
+        return self._strip_metadata(dict(existing_body)) != self._strip_metadata(dict(target_body))
 
     def _strip_metadata(self, value: Any) -> Any:
         if isinstance(value, Mapping):
@@ -576,19 +678,19 @@ class BootstrapPolicy:
 
     def classify_port_error(self, stage: InitStage, error: BootstrapPortError) -> BootstrapError:
         text = f"{error.operation}: {error.detail}".strip()
-        low = text.lower()
+        kind = error.kind
         guidance_parts: list[str] = []
-        if stage == InitStage.PUSH and ("workflow" in low or "403" in low):
+        if stage == InitStage.PUSH and kind == PortErrorKind.PERMISSION_DENIED:
             guidance_parts.append(
                 "推送 `.github/workflows/` 变更失败：若是 classic token 请补 `workflow` scope，"
                 "fine-grained token 请确认 Workflows/Contents 写权限；"
             )
-        if stage in (InitStage.RULESETS, InitStage.SETTINGS) or "ruleset" in low or "administration" in low:
+        if stage in (InitStage.RULESETS, InitStage.SETTINGS):
             guidance_parts.append(
                 "仓库 rulesets 与 `delete_branch_on_merge` 配置需要 admin/maintain 权限，"
                 "或 fine-grained token 的 `Administration: Read and write` 权限（HTTP 403/404 时尤其检查此项）；"
             )
-        if stage == InitStage.PREFLIGHT and "auth" in low:
+        if kind == PortErrorKind.AUTH_REQUIRED:
             guidance_parts.append("请先运行 `gh auth login` 完成 GitHub CLI 登录并确认账号有目标仓库访问权；")
         full_guidance = self.permission_guidance() if guidance_parts else ""
         remedy = "".join(guidance_parts)

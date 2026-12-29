@@ -27,6 +27,13 @@ Sagittarius 在插件内置配置（`config/gitflow.toml`）中统一执行分�
 - `hotfix/<major>.<minor>.<patch>`：三段数字版本号（不带 `v` 前缀）。
 - `support/<major>.x`：`support/<数字>.x`。
 
+PreToolUse hook 也会拦截**新建本地分支时的命名违规**（`GF102`/`GF103`）：覆盖 `git switch -c/-C/--create/--force-create`、`git checkout -b/-B/--branch`（含 `-bname`/`--branch=name`/短 flag 簇形式）与非删除/重命名/复制/列表模式下的 `git branch <name>`。允许标准 `main`/`develop` 名字和本地 `worktree-*`/`worktree/*` 豁免名（在 `main`/`develop` 上直提仍被拦截），拒绝 `random-topic` 等不合规名；删除（`-d/-D/--delete`）、移动（`-m/-M`）、复制（子命令后的 `-c/-C`）、列表查询 flags 与 `git checkout <branch>` / `git checkout -- <path>` 不按新建分支处理。
+
+### PreToolUse 推送与提交预检口径
+
+- **推送**：`git push --mirror` 在 git 仓库中一律拒绝（会同步所有 refs 含删除，无法安全预检），请改用显式合规分支 refspec（如 `git push origin <branch>` 或 `HEAD:refs/heads/feature/issue-<N>-<slug>`）。`git push --all` / `--branches` 会用只读本地 `git for-each-ref refs/heads`（零联网）枚举所有本地分支逐一执行 `check_push` 预检：只要本地存在 `main`/`develop` 等受保护分支会被一起推送就拒绝，并提示只推当前合规分支 `git push origin <branch>`；若全是合规普通分支则按正常分支与未推送 commit message 规则判定。普通显式 refspec、`--tags` / `refs/tags/...` 推送保持既有行为。
+- **Python AST 提交检查**：`git commit` 检查本次提交实际写入的 `.py` 内容并输出 `path:line: PYxxx`——普通 commit 查 index 暂存 blob；`-a`/`--all`（含 `-am` 簇）查将被提交的 tracked `.py` 工作树内容；pathspec commit（`git commit <path> -m ...`、`git commit -- <path>`、目录/glob）只查 `git ls-files --cached --full-name` 匹配到的 tracked/staged `.py` 工作树内容（相对提交所在目录解析）。因此无关的未暂存脏文件、未列进 pathspec 的脏文件和未被 git pathspec commit 提交的 untracked 文件不会误拦干净的 pathspec commit；`-m`/`-F`/`--author` 等参数值不会被当成 pathspec。
+
 ## 短期分支只能跟随 issue 删除（禁止手动删除）
 
 `feature/*`、`release/*`、`hotfix/*` 是短期分支，只能由 `issue-branch-lifecycle` GitHub Actions workflow 在所有关联 issue 关闭且没有 open PR 后自动删除：
@@ -55,6 +62,8 @@ Sagittarius 在插件内置配置（`config/gitflow.toml`）中统一执行分�
 
 5. 检查通过后 **squash merge**（显式 `--squash`，不加 `--delete-branch`）：`gh pr merge <PR号> --squash`。
 6. 合并到非默认分支 `develop` 时 GitHub 不会总是自动关闭 issue，生命周期 workflow 会按 `Closes #N` 补关 issue 并清理远端分支；本地可随后执行 `git branch -D feature/issue-42-login` 清理本地引用。
+
+`gh pr merge` 预检口径：不带目标或目标等于当前分支时直接按当前本地分支规则判定，不调用 `gh`；带显式目标（PR 号、URL 或非当前分支名）且在 GitHub remote 仓库时，PreToolUse 会执行一次只读 `gh pr view <target> --json headRefName,baseRefName`（自动带上 `--repo`/`-R` 指定的仓库，10 秒超时），按真实 `headRefName`/`baseRefName` 判定合并方式（feature/release/hotfix 须 `--squash`，`main`→`develop` 同步 PR 须 `--merge`）与 `--delete-branch` 禁删规则。查询失败、`gh` 不可用或超时时会**fail-closed 拒绝**并给出认证/重试指引（绝不回退用当前分支冒充目标 PR）；非 GitHub remote 跳过远端 PR 检查且零 `gh` 调用，`gh pr create` 和普通 git 命令也不调用 `gh`。
 
 ### Release（`develop` → `main`）
 

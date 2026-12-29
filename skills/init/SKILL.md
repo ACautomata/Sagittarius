@@ -35,14 +35,15 @@ disable-model-invocation: true
 ## 默认分支为 `master` 时的确认规则（不擅自改名）
 
 - 命令发现远端默认分支为 `master` 且未带 `--confirm-master` 时，会以退出码 1 结束并在 stderr 给出 `--confirm-master` 提示；它**绝不**把 `master` 改名为 `main`，也**绝不**强建远端 `main`。
-- 遇到这个提示时，先停下来**向用户说明并征得用户确认**：确认后将以 `master` 扮演 main 角色（从 `master` 的最新 commit SHA 创建 `develop`，feature PR 仍然合入 `develop`）。
+- 遇到这个提示时，先停下来**向用户说明并征得用户确认**：确认后将以 `master` 扮演 main 角色——`develop` 从 `master` 的最新 commit SHA 创建，`feature` PR 仍然合入 `develop`；目标仓库的 `protect-main-develop` ruleset `include` 变为 `["refs/heads/master", "refs/heads/develop"]`，`restrict-branch-creation` ruleset 的 exclude 中精确 `"refs/heads/main"` 项替换为 `"refs/heads/master"`（不动 `develop`、不放行 `worktree-*`），两个 workflow 的 `branches: [main, develop]` 触发列表映射为 `branches: [master, develop]`。
+- 映射范围边界：以上只改写入目标仓库的 ruleset/workflow 资产与远端初始化基分支；插件全局 `config/gitflow.toml` 与本地 PreToolUse 保护分支名配置保持 `["main", "develop"]` 不变（统一配置原则，不向目标仓库写自定义 `gitflow.toml`），也绝不重命名或强建远端 `main`。普通 `main` 仓库生成的资产与原模板完全一致（默认 `main` 输出字节不变）。
 - 只有用户明确表示确认后，你才重新运行带 `--confirm-master` 的命令；不要替用户擅自确认。
 
 ## 它会做什么（严格走 Git Flow，全程幂等可重入）
 
 1. 校验 git 仓库、GitHub remote、`gh auth status` 登录与仓库写权限；权限不足或 API 报错不会静默跳过，会给出具体所需权限说明（issue/分支/PR/合并需 `repo` 写权限，推送 workflow 需 `workflow` scope，rulesets 与 `delete_branch_on_merge` 需 admin/maintain 或 fine-grained `Administration` 写权限）。
 2. 确认默认分支并确保远端 `develop` 存在（缺失时通过 GitHub `git/refs` API 从默认分支 commit SHA 建 ref，不直推 commit）。
-3. 创建或复用带固定标记 `<!-- sagittarius-init -->` 的初始化 issue（编号 `N`）。
+3. 若远端默认分支上已经存在两个标准 workflow 文件（仅 init 用例通过只读 `gh api .../contents/<path>?ref=<default>` 判断 200/404），视为远端已完成初始化：跳过重复建 issue/分支/PR，只幂等收敛本地 `develop`、`delete_branch_on_merge=false` 与 rulesets。否则创建或复用带固定标记 `<!-- sagittarius-init -->` 的初始化 issue（编号 `N`）。
 4. 从最新 `origin/develop` 在临时 worktree 创建或复用 `feature/issue-<N>-init` 分支，不弄脏或切换用户当前工作区分支。
 5. 只写入 7 个 CI 资产文件：`.github/workflows/git-flow-lint.yml`、`.github/workflows/issue-branch-lifecycle.yml` 以及 `.github/sagittarius/` 下 4 个 runner 脚本与 `gitflow.toml` 副本。**绝不写** `Makefile`、`.githooks/`、根 `gitflow.toml`、`python-rules.toml`、`AGENTS.md`、`scripts/`、`.claude/settings.json` 或根 `CLAUDE.md`。
 6. Conventional Commit 提交并正常 push，向 `develop` 开 PR（`gh pr create --base develop ...`，正文含 `Closes #N`）；已有 open PR 时复用。
