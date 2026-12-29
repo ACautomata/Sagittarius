@@ -132,12 +132,13 @@ class SettingsBoundaryTest(unittest.TestCase):
             DiagnoseSettings(store, rules).execute()
             self.assertEqual(0, store.write_calls)
 
-    def test_settings_writer_only_referenced_from_explicit_sync_cli_path(self) -> None:
+    def test_settings_writer_only_referenced_from_explicit_sync_and_setup_cli_paths(self) -> None:
         allowed_files = {
             PLUGIN_ROOT / "adapters" / "settings_file.py",
             PLUGIN_ROOT / "adapters" / "settings_cli.py",
+            PLUGIN_ROOT / "adapters" / "setup_cli.py",
         }
-        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings")
+        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap")
         for folder in scan_roots:
             for py_file in (PLUGIN_ROOT / folder).rglob("*.py"):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -163,6 +164,34 @@ class SettingsBoundaryTest(unittest.TestCase):
                     self.assertNotIn("write", {
                         n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)
                     })
+
+    def test_bootstrap_init_and_all_hooks_never_reference_user_settings_writer(self) -> None:
+        targets = list((PLUGIN_ROOT / "bootstrap").rglob("*.py"))
+        targets.extend((PLUGIN_ROOT / "adapters").glob("init_*.py"))
+        for name in ("pretooluse.py", "sessionstart.py", "posttooluse.py"):
+            targets.append(PLUGIN_ROOT / "adapters" / name)
+        targets.extend((PLUGIN_ROOT / "hooks").rglob("*.py"))
+
+        self.assertTrue(any(p.name == "use_case.py" for p in targets))
+        self.assertTrue(any(p.name == "init_cli.py" for p in targets))
+        self.assertTrue(any(p.parent.name == "hooks" for p in targets))
+
+        for py_file in targets:
+            self.assertTrue(py_file.is_file(), str(py_file))
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            referenced_names = {
+                node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+            } | {
+                node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+            }
+            self.assertNotIn("UserSettingsFileStore", referenced_names, str(py_file))
+            self.assertNotIn("SyncSettings", referenced_names, str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn("settings_file", alias.name, str(py_file))
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn("settings_file", node.module, str(py_file))
 
     def test_sync_skill_frontmatter_and_explicit_only_safe_invocation(self) -> None:
         text = (PLUGIN_ROOT / "skills" / "sync" / "SKILL.md").read_text(encoding="utf-8")

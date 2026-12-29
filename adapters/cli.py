@@ -13,6 +13,7 @@ from adapters.gitflow_cli import GitFlowCli
 from adapters.init_cli import InitCli
 from adapters.process import SubprocessRunner
 from adapters.settings_cli import SettingsCli
+from adapters.setup_cli import SetupCli
 from adapters.workspace import GitWorkspace
 from pythonlint.use_case import LintWorkspace
 
@@ -50,10 +51,19 @@ def main(argv: list[str] | None = None) -> int:
     init_cli.configure_parser(
         subparsers.add_parser("init", help="Initialize Git Flow develop branch, CI assets, PR, and rulesets")
     )
+    setup_cli = SetupCli()
+    setup_cli.configure_parser(
+        subparsers.add_parser(
+            "setup",
+            help="One-click explicit sync of user settings.json followed by repository Git Flow init",
+        )
+    )
     args = parser.parse_args(argv)
 
     if args.command == "init":
         return init_cli.execute(args)
+    if args.command == "setup":
+        return setup_cli.execute(args)
     if args.command == "sync":
         return settings_cli.execute_sync(args)
     if args.command == "doctor":
