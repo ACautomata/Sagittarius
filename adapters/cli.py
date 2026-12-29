@@ -10,6 +10,7 @@ from pathlib import Path
 from adapters.config import PythonRulesLoader
 from adapters.files import LocalFileStore
 from adapters.gitflow_cli import GitFlowCli
+from adapters.init_cli import InitCli
 from adapters.process import SubprocessRunner
 from adapters.settings_cli import SettingsCli
 from adapters.workspace import GitWorkspace
@@ -45,8 +46,14 @@ def main(argv: list[str] | None = None) -> int:
     settings_cli.configure_doctor_parser(
         subparsers.add_parser("doctor", help="Read-only settings sync and repo git-flow readiness diagnosis")
     )
+    init_cli = InitCli()
+    init_cli.configure_parser(
+        subparsers.add_parser("init", help="Initialize Git Flow develop branch, CI assets, PR, and rulesets")
+    )
     args = parser.parse_args(argv)
 
+    if args.command == "init":
+        return init_cli.execute(args)
     if args.command == "sync":
         return settings_cli.execute_sync(args)
     if args.command == "doctor":
