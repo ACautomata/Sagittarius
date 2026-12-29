@@ -1,31 +1,297 @@
 # Sagittarius
 
-Sagittarius is a self-contained Claude Code plugin that enforces a unified set of development standards across repositories: Git Flow branch and commit discipline, Conventional Commits, Python object-oriented composition rules checked deterministically through Python's AST, and explicit user-controlled synchronization of auto-mode permission rules.
+Sagittarius is a **self-contained** Claude Code plugin that brings consistent Git Flow discipline, Conventional Commits, Python OOP/composition AST linting, cross-language architecture rules, and user-controlled native permission rules to your repositories.
 
-Install the plugin from its bundled marketplace (or with `--plugin-dir` during local development):
+- **Zero external dependencies**: it does not declare, install, or invoke any third-party skill plugins or external marketplaces, and **no AI** code review service (or `ANTHROPIC_API_KEY` CI secret for review bots) is required or used.
+- **Clean target workspaces**: Sagittarius never writes `.claude/rules/`, `CLAUDE.md`, `AGENTS.md`, `.claude/settings.json`, `.claude/settings.local.json`, `scripts/`, or `.githooks/` into target repositories.
+- **Rule-config ownership**: hooks and local checks read only the plugin's own bundled configuration; target repositories are never asked to maintain custom rule files.
 
-```text
-/plugin install sagittarius --marketplace ACautomata/Sagittarius
-```
+---
 
-## Commands and Skills
+## Installation
 
-- `/sagittarius:lint` (explicit user invocation only): runs bundled Python OOP checks and/or Git Flow branch, commit, push, and pull request checks against a repository. It supports full working-tree Python checks, `--staged` index blob checks, explicit file lists, and `gitflow` subcommands (`branch`, `target`, `commits`, `message`, `base`, `deletion`, `check`, `pull-request`, `pre-push`, `push`, `merge`). Pass `--root <path>` to target a specific repository or directory.
-- `/sagittarius:gitflow`: Git Flow and Conventional Commits workflow guidance (also loaded automatically by the model for branch, commit, PR, release, hotfix, and worktree tasks), covering branch naming and length, squash vs merge-commit merges, tags, `main` → `develop` sync PRs, issue-driven short-lived branch recycling (`support/*` excluded), issue linking, and local `worktree-*` commit exemption with `feature/issue-<N>-<slug>` remote mapping.
-- `/sagittarius:init`, `/sagittarius:doctor`, and `/sagittarius:sync` have their skill entry points reserved under `skills/` and will be wired in subsequent milestones.
+Plugin name: `sagittarius`. Bundled marketplace name: `sagittarius` (declared in `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`). No `commands/` directory or legacy command files are needed — every entry point is a skill under `skills/`.
 
-## Rules and Architecture
+### Option A: Local development with `--plugin-dir`
 
-- Inner business packages use single-word package names (`pythonlint`, `gitflow`, later `settings` and `bootstrap`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports). Outer technology adapters live in `adapters/`, with `cli.py` at the plugin root as the module entry script.
-- Rule configuration lives exclusively in the plugin's bundled `config/python-rules.toml` and `config/gitflow.toml`. Sagittarius never reads or writes `python-rules.toml` or `gitflow.toml` inside a target repository.
-
-## Development
-
-This repository's own Makefile only delegates to code, tests, and the Claude plugin validator:
+Point `claude` at a local checkout of this repository:
 
 ```bash
-make help    # list targets
-make lint    # self-lint the plugin's Python code with its own AST rules
-make test    # run all unittest suites
-make check   # run lint, tests, and strict plugin/marketplace validation
+claude --plugin-dir /absolute/path/to/Sagittarius
 ```
+
+(Use your `claude` binary path if it is not on `PATH`, for example `/opt/homebrew/bin/claude --plugin-dir ...`.)
+
+### Option B: Install from the bundled marketplace
+
+From inside Claude Code, register the local checkout (or a git URL / `owner/repo` shorthand of your fork) as a marketplace and install the plugin:
+
+```text
+/plugin marketplace add /absolute/path/to/Sagittarius
+/plugin install sagittarius@sagittarius
+```
+
+For a GitHub-hosted copy you can instead use `/plugin marketplace add <owner>/<repo>` before `/plugin install sagittarius@sagittarius`.
+
+### Installation scope vs. settings sync (always decoupled)
+
+Whether you install Sagittarius at **user**, **project**, or **local** scope, or via **`--plugin-dir`**, permission rules are **never** written automatically on install, on session start, or by any hook.
+
+- Native `autoMode` (`soft_deny` / `hard_deny`) and `permissions.deny` are only effective in the **user-level settings file**: `$CLAUDE_CONFIG_DIR/settings.json` (defaulting to `~/.claude/settings.json` when `CLAUDE_CONFIG_DIR` is unset).
+- They are always synced or removed exclusively when **you explicitly run `/sagittarius:sync`** (or the explicit one-click `/sagittarius:setup`). Hooks, `doctor`, `lint`, and automatic repository `init` never write any `settings.json`.
+
+---
+
+## The six entry points
+
+Four user commands plus the explicit one-click setup are marked `disable-model-invocation: true` in their `SKILL.md` frontmatter, so the model never invokes them behind your back. Only `gitflow` is model-invocable.
+
+| Entry point | `disable-model-invocation` | Who triggers it | What it does |
+| --- | --- | --- | --- |
+| `/sagittarius:gitflow` | No | User manually, or model auto-loads on branch/commit/PR/release/hotfix/worktree tasks | Loads Git Flow & Conventional Commits workflow guidance |
+| `/sagittarius:init` | Yes | User explicitly only | Initializes / converges a GitHub repo to Git Flow via a compliant PR |
+| `/sagittarius:lint` | Yes | User explicitly only | Runs bundled Python AST checks and/or Git Flow checks |
+| `/sagittarius:doctor` | Yes | User explicitly only | Read-only diagnosis of settings sync and local repo readiness |
+| `/sagittarius:sync` | Yes | User explicitly only | Syncs or removes plugin rules in user `settings.json` |
+| `/sagittarius:setup` | Yes | User explicitly only | One-click: explicit settings sync **then** repository `init` |
+
+All slash commands run through the plugin CLI (`python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" <subcommand>`). Do not paste unquoted `$ARGUMENTS` into a shell.
+
+### 1. `/sagittarius:gitflow`
+
+- **Usage**: type `/sagittarius:gitflow` to read the workflow rules on demand, or just ask Claude to create branches, commit, push, open/merge PRs, cut a release, apply a hotfix, or work in a worktree — the skill loads automatically when those tasks arise.
+- **Covers**: branch naming (`feature/<kebab-case>`, `release/<x.y.z>`, `hotfix/<x.y.z>`, `support/<major>.x`), max branch length 72, protected `main`/`develop`, squash vs. merge-commit merges, tags, `main` → `develop` sync PRs, issue linking (`Closes`/`Fixes`/`Resolves #N` or issue URL), issue-bound short-lived branch lifecycle (`support/*` excluded), and local `worktree-*` commit exemption with remote mapping.
+
+### 2. `/sagittarius:init`
+
+Explicit user command (and the command an authorized auto-init flow runs via `cli.py init`). Parameters: `--root <repo-path>` (default: current git repository root of `cwd`), `--timeout <seconds>` (default `600`, must be `>= 1`) for waiting on the required `git-flow` status check, and `--confirm-master` (only after you confirm `master` mapping). It is **idempotent and reentrant**: re-running after an interruption reuses the existing marker issue, branch, and open PR rather than creating duplicates.
+
+**What it requires up front**:
+- A git repository with a **GitHub** remote and an authenticated `gh` CLI (`gh auth status` passing).
+- Token permissions: push/branch/PR/issue write (`repo` scope on classic tokens, or fine-grained `Contents` + `Issues` + `Pull requests` read/write), **`workflow`** scope/permission to push `.github/workflows/` files, and **admin/maintain** (fine-grained `Administration` write) permission to create/update repository rulesets and set `delete_branch_on_merge=false`.
+
+**The 9-step PR closed loop** (strictly inside Git Flow — init never pushes commits straight to `main`/`develop`):
+1. Validate git repository, GitHub remote, `gh` login, and repository push permissions; fail loudly with specific permission instructions instead of skipping silently.
+2. Resolve the default branch (`main`, or `master` only after confirmation without renaming it) and ensure remote `develop` exists — creating the ref from the default branch's commit SHA via the GitHub `git/refs` API if missing (never pushing commits directly to create it).
+3. Create or reuse the initialization issue carrying the fixed marker `<!-- sagittarius-init -->` to obtain issue number `N`.
+4. From the latest `origin/develop`, create or reuse branch `feature/issue-<N>-init` inside a temporary worktree so your current branch and uncommitted changes are left untouched.
+5. Write **only the 7 CI asset files** (listed under *Auto-initialization* below) — never `Makefile`, root `gitflow.toml`/`python-rules.toml`, `AGENTS.md`, `scripts/`, or `.claude` settings.
+6. Commit with a Conventional Commit, push `feature/issue-<N>-init`, and open `gh pr create --base develop` with body containing `Closes #N` (reusing an existing open PR when present).
+7. Wait for the required `git-flow` status check to pass, then merge with `gh pr merge --squash`. Never passes `--delete-branch`, `--admin`, or `--force`, and never runs `git push --delete`.
+8. Sync the local `develop` ref and run the bundled lifecycle script once locally (`python3 .github/sagittarius/lifecycle.py --pr <N> --repo <owner/repo> --root <repo>`) to close the linked issue and clean up the merged short-lived remote branch (covering cases where the workflow is not yet on the default branch). The local feature branch ref is kept to avoid tripping branch/worktree protections; remote short-lived branches are reclaimed by lifecycle automation.
+9. Idempotently set `delete_branch_on_merge=false` via `gh api` and create/update the two branch rulesets (`protect-main-develop` and `restrict-branch-creation`) by name, then sync local `develop` and clean up temporary worktrees without switching your checked-out branch.
+
+**Exit codes** (for both the skill wrapper's `cli.py init` call and direct CLI invocation):
+- `0` — success, including idempotent convergence when already initialized. Stdout prints stage progress (`[init:<stage>]`) and a summary of `develop`/issue/branch+PR/checks+squash merge/lifecycle/rulesets+local `develop`.
+- `1` — permission, non-GitHub remote, `gh` API, required check `git-flow` failure/timeout, ruleset 403, or pending `master` confirmation. Stderr reports the failing stage and remediation; re-running is safe.
+- `2` — invalid arguments (e.g. `--timeout 0` or negative) or `--root` pointing to a non-existent or non-git directory.
+
+### 3. `/sagittarius:lint`
+
+Explicit user command. Default mode (no arguments) runs **both** Python OOP/composition checks and Git Flow checks. Mode selection via `$ARGUMENTS`:
+- `python` / `pythonlint` (or pure Python lint flags like `--staged` or file paths): runs only `cli.py pythonlint` (working tree by default, `--staged` for index blobs, explicit file lists, `--root <path>`).
+- `gitflow` or git-flow subcommands (`branch`, `target`, `base`, `commits`, `message`, `check`, `pull-request`, `deletion`, `merge`, `push`, `pre-push`): runs only the corresponding `cli.py gitflow ...` checks with `--root <path>` (or `-C <path>`).
+
+**Exit codes**: `0` = all requested checks pass; `1` = rule violations found (printed with rule codes, positions, and concrete fixes); `2` = environment/usage error (non-git repo, detached HEAD without explicit branch, missing commit range refs, unreadable bundled config or file).
+
+Python rule codes include `PY000` (syntax error), `PY101` (module-level free functions/lambdas), `PY201` (inheritance restrictions), `PY301` (>10 instance attributes), `PY302` (untyped dict attribute bags), `PY401` (helper/utility class names), `PY402` (nested/function-local classes), `PY403` (static-only classes), `PY501` (underscore package names), `PY601`–`PY603` (relative / try-block / function-local imports). Git Flow codes include `GF101`–`GF106` (branch naming, length, flow, base commits, protected branch push), `GF201`–`GF205` (Conventional Commits), `GF301` (manual short-lived branch deletion), `GF401` (missing issue link), `GF402` (merge method), and `GF501` (`worktree-*` pushed to same-name remote or used as PR head).
+
+### 4. `/sagittarius:doctor`
+
+Explicit, strictly **read-only** diagnostic. Never writes `settings.json`, never edits repo files or branches, and makes no network write calls. Optional parameter: `--root <path>` (defaults to cwd) for the local repository check.
+
+It reports:
+1. Whether user settings exist and whether `autoMode.soft_deny`, `autoMode.hard_deny`, and `permissions.deny` are fully synced, how many entries are missing, and how many legacy whitelist entries would be cleaned up. If changes are needed it **recommends** `/sagittarius:sync` to you without running it.
+2. Local repository git-flow readiness: whether it is a git repo, current branch (or `detached`), local `develop` branch presence, and presence of the two standard workflow files (pure local checks, no network).
+
+**Exit codes**: `0` always for completed diagnostics (including not synced, missing settings, or not-ready repo — and `0` with an explanatory message if settings JSON is malformed); `2` for invalid CLI arguments such as unknown options.
+
+### 5. `/sagittarius:sync`
+
+Explicit user command and the **only** standalone entry point that writes user settings. Target is always `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`), never project-level `.claude/settings.json` or `.claude/settings.local.json`. It accepts exactly two forms (arguments are compared as strings by the skill, never blindly interpolated into shell):
+- `/sagittarius:sync` (no arguments): merges the 7 `soft_deny` + 2 `hard_deny` + 13 `permissions.deny` rules and performs the exact 17-entry legacy cleanup.
+- `/sagittarius:sync remove`: exact-removes the plugin's current 7+2+13 rules without touching `"$defaults"` or custom entries (see *Native permission rules sync* for details).
+
+**Exit codes**: `0` = success (idempotent; stdout reports counts and `changed=True/False` without dumping sensitive settings contents); `1` = validation/write error (malformed JSON, wrong field types — file left untouched on pre-write failure); `2` = unsupported arguments (anything other than empty or the single word `remove`).
+
+### 6. `/sagittarius:setup` (lazy one-click)
+
+`/sagittarius:setup` is the convenience one-shot configuration entry point for users who want both global permission rules and the current repository initialized in a single command.
+
+- **Explicit-only (`disable-model-invocation: true`)**: only **you** can invoke `/sagittarius:setup`. The model is forbidden from calling it automatically — in particular, automatic initialization on SessionStart **only ever runs `init`**, never `setup` or `sync`, and therefore never writes your `settings.json`.
+- **What it runs (in order, reusing existing use cases)**:
+  - Stage 1: the exact same explicit user-level settings sync as `/sagittarius:sync` with no arguments (7 `soft_deny` + 2 `hard_deny` + 13 `permissions.deny`, `"$defaults"` semantics, 17-entry exact legacy cleanup, atomic write with symlink/permission preservation) into `$CLAUDE_CONFIG_DIR/settings.json`.
+  - Stage 2: the exact same repository `bootstrap` initialization use case as `/sagittarius:init` on the current repository (supports `--root <path>` to select the target repository directory).
+  - CLI form behind the skill: `python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" setup [--root <repo-path>]` (see `cli.py setup --help` for exact flags).
+- **Two-phase result and failure semantics**:
+  - **Stage 1 fails** (e.g. user settings JSON is corrupt or invalid, or sync argument handling fails): it **stops immediately** and does **not** run repository initialization. Stage 1 writes fail before clobbering a malformed settings file.
+  - **Stage 1 succeeds, Stage 2 fails** (e.g. non-GitHub remote, `gh` not logged in, insufficient `repo`/`workflow`/`admin` permissions, check failure or timeout): Stage 1's verified settings write is **kept (never rolled back)**, Stage 2's failure stage, reason, and required permissions are reported honestly, and the command **exits with a non-zero exit code** — never pretending everything succeeded. After fixing `gh` auth/permissions you can re-run `/sagittarius:setup` or `/sagittarius:init` idempotently.
+  - **Both stages succeed**: exits `0` and reports both the settings sync summary and the repository init summary.
+
+---
+
+## Automatic initialization: behavior and trigger boundary
+
+### How Sagittarius decides a repo is uninitialized
+
+`SessionStart` runs a **pure local, read-only probe**:
+1. Resolve git toplevel with local `git rev-parse --show-toplevel` (no network).
+2. Check whether the **local** branch `develop` exists (`git show-ref --verify --quiet refs/heads/develop`).
+3. Check whether both standard workflow files exist in the repository root working tree:
+   - `.github/workflows/git-flow-lint.yml`
+   - `.github/workflows/issue-branch-lifecycle.yml`
+
+A repository is considered ready only when local `develop` **and both** workflow files are present. A non-git directory skips initialization guidance entirely (still receiving `architecture.md` and Git Flow guards). The probe never runs `git fetch`, `git ls-remote`, `git push`, or `gh`, makes zero network requests, never reads or writes `settings.json`, and exits non-blockingly (`0`) on internal errors.
+
+### When guidance is injected and when the model may act
+
+- On `SessionStart` (`startup`, `resume`, `clear`, `compact`, and `fork` — so guidance also returns after context compaction), if the local probe finds an uninitialized git repository, Sagittarius appends a compact initialization guidance section to the architecture rules and Git Flow guards. The combined `additionalContext` stays well under Claude Code's 10,000-character limit.
+- **Trigger boundary**: the model must run `init` **Only before** it is about to perform code or branch **write** operations on that repository. **pure Q&A** — read-only questions, explaining code, inspecting files or `git status` — **never** triggers `init`, issue creation, branch creation, or PR creation.
+- **How the model runs it**: via Bash with the plugin's own CLI and the target repository's absolute root path, e.g. `python3 "<CLAUDE_PLUGIN_ROOT>/cli.py" init --root /abs/path/to/repo` (guidance embeds the resolved absolute `cli.py` path directly).
+  - If the default branch is `master` and `init` exits `1` requesting confirmation, the model explains that `master` will serve as the `main`-role branch without renaming anything, asks **you** for confirmation, and only then re-runs with `--confirm-master`.
+  - If `init` fails for missing `gh` login, `workflow` scope, or `admin`/ruleset permissions, the model reports the exact permissions needed to you and stops — **never** switching to pushing directly to `main`/`develop` or bypassing the plugin's git gates.
+
+### The exact 7 files `init` writes into a target repository
+
+- `.github/workflows/git-flow-lint.yml` — CI job `git-flow` linting branch names, PR head→base flow, issue links, and commit messages (it does **not** impose Python OOP lint or `unittest` on non-Python repos).
+- `.github/workflows/issue-branch-lifecycle.yml` — GitHub Actions issue-close / PR-merge branch cleanup and watchdog automation.
+- `.github/sagittarius/flowrules.py` — shared Git Flow rule logic for the cloud runner.
+- `.github/sagittarius/lifecycle.py` — lifecycle runner entry script.
+- `.github/sagittarius/lifecycle_core.py` — lifecycle core logic.
+- `.github/sagittarius/pr_lint.py` — PR lint runner entry script.
+- `.github/sagittarius/gitflow.toml` — self-contained default Git Flow config copy for the cloud runner.
+
+It does **not** write a `Makefile`, root `gitflow.toml`, root `python-rules.toml`, `AGENTS.md`, `scripts/`, `.githooks/`, `CLAUDE.md`, or `.claude/` settings, and does not change `core.hooksPath`. Initialization is **idempotent and reentrant**.
+
+Because `init` itself works on `feature/issue-<N>-init` from `develop`, commits with Conventional Commits, pushes a feature branch, opens a PR into `develop` with `Closes #N`, and squash-merges without `--delete-branch`, it passes Sagittarius's own PreToolUse git gates without being blocked — while bypass attempts (direct commits/pushes on `main` or `develop`, random branch names, worktree pushes to same-name remotes, PRs without `Closes`) remain blocked in an uninitialized repository too.
+
+---
+
+## Unified rule configuration (plugin-only)
+
+- Local hooks, `lint`, and `doctor` always load configuration **only from the plugin's bundled assets**:
+  - `config/gitflow.toml` — Git Flow branch, commit, PR, and lifecycle rules.
+  - `config/python-rules.toml` — Python AST lint rules (`PY101`–`PY603`, allowed framework bases).
+  - `config/settings-rules.json` — the 7 `soft_deny`, 2 `hard_deny`, 13 `permissions.deny`, and 17 legacy whitelist strings.
+- **No custom per-repo overrides**: a `gitflow.toml` or `python-rules.toml` placed at a target repository's root is **not read** and is **not** a supported compatibility mechanism, and Sagittarius never writes those files into target repositories.
+- **Cloud runners are self-contained**: inside target GitHub Actions, the workflows run `python3` directly against `.github/sagittarius/` scripts and load `.github/sagittarius/gitflow.toml` by path relative to the runner script itself. They never depend on your local `CLAUDE_PLUGIN_ROOT` cache path or on a `Makefile` in the target repository.
+
+---
+
+## Runtime directories and rule injection
+
+### `CLAUDE_PLUGIN_ROOT` vs. `CLAUDE_PLUGIN_DATA`
+
+- **`CLAUDE_PLUGIN_ROOT`** (plugin install/cache directory): treated strictly as **read-only** assets — plugin Python code, `cli.py`, `hooks/`, `skills/`, `config/` files, `assets/rules/` markdown, CI workflow templates, and ruleset templates. Sagittarius never writes mutable state into this version-replaced directory.
+- **`CLAUDE_PLUGIN_DATA`** (plugin persistent data directory, typically `~/.claude/plugins/data/<id>/`): holds mutable state — specifically `python-injection.json` (recording which `(session_id, agent_id)` pairs have already received `python.md`) and its advisory lock file `python-injection.lock`. State is never written into the target git repository's working tree.
+
+### What gets injected and when
+
+- **`architecture.md` + Git Flow core guards (SessionStart)**: full cross-language inner/outer separation, rich domain model, and native task-runner rules (language-agnostic — applicable to Python, TypeScript, Go, etc.) plus concise Git Flow guards are injected on `startup`, `resume`, `clear`, `compact`, and `fork`, so `architecture.md` is automatically re-injected after context compaction. Judgment-level guidance comes from this context injection plus optional `autoMode.soft_deny` classifier fallback — the two layers are independent.
+- **`python.md` (PostToolUse)**: injected in full on the **first** `.py` file touch and deduplicated per **`(session_id, agent_id)`** pair in `CLAUDE_PLUGIN_DATA/python-injection.json`. The main agent gets it once per session and **each subagent gets its own first injection** (`agent_id` distinguishes agents). The trigger matcher is currently **`Read|Edit|Write`** only — reading a `.py` file purely via a Bash `cat` command is not part of the documented matcher contract.
+- **Git / `gh` Bash gate (PreToolUse, matcher `Bash`)**: parses shell chains (`&&`, `||`, `;`, pipes, env prefixes, `git -C` / `git -c` global options) and blocks non-compliant `git commit` / `git push` / branch deletion / `gh pr create` / `gh pr merge` calls with actionable `permissionDecision: "deny"` reasons. `git commit` also runs the bundled AST lint against staged `.py` files when present. Internal hook errors fail open non-blockingly, and PreToolUse never writes settings.
+
+---
+
+## Git Flow rules and worktree branch mapping
+
+- Protected branches `main` and `develop`: no direct `git commit` or `git push` — all changes go through topic branches and PRs.
+- Branch conventions: `feature/<kebab-case>` (`develop` → `develop`, max length 72, short-lived), `release/<x.y.z>` (`develop` → `main`, short-lived), `hotfix/<x.y.z>` (`main` → `main`, short-lived), `support/<major>.x` (`main`, long-lived, excluded from automatic short-lived cleanup). PRs require an issue reference (`Closes`/`Fixes`/`Resolves #N`, cross-repo `#N`, or issue URL) and squash merges for `feature`/`release`/`hotfix` (`main` → `develop` sync PRs use merge commits).
+- Short-lived branches are recycled by lifecycle automation after merge/close; manual `git push --delete` of them and `gh pr merge --delete-branch` are denied.
+
+### Worktree branch mapping
+
+1. **Local commits**: local branches named `worktree-*` or `worktree/*` (as created by Claude Code's native worktree isolation) are exempt from the `feature/*` regex and **may commit locally**. Committing directly on `main`/`develop` is still forbidden.
+2. **Push mapping**: pushing `HEAD` or a `worktree-*` branch to a same-name remote branch is **denied** (`GF501`). Push to a compliant remote branch with explicit refspec mapping instead:
+   ```bash
+   git push origin HEAD:refs/heads/feature/issue-<N>-<slug>
+   ```
+3. **Pull requests**: open the PR with `--head feature/issue-<N>-<slug>` (the mapped remote branch) and `--base develop`, with `Closes #N` in the body — using `worktree-*` as PR head is rejected.
+4. **Server-side ruleset stays strict**: `restrict-branch-creation` allows creation of **only** `refs/heads/main`, `refs/heads/develop`, `feature/*`, `release/*`, `hotfix/*`, and `support/*` — `worktree-*` is **not** allowed on the remote. `protect-main-develop` protects `main` and `develop` from deletion and non-fast-forward pushes, requires PRs with review-thread resolution (`required_approving_review_count: 0`) and the `git-flow` status check, and repository `delete_branch_on_merge` is set to `false` so lifecycle automation controls branch reclamation.
+
+---
+
+## Native permission rules synced by `/sagittarius:sync`
+
+`/sagittarius:sync` writes three keys into user `$CLAUDE_CONFIG_DIR/settings.json`:
+
+### `autoMode.soft_deny` — exactly 7 rules
+
+1. `Depend on Ports` — inner business code depends on `typing.Protocol`/`abc.ABC` interfaces injected at composition roots, not concrete adapters (language-neutral).
+2. `Layout` — inner code grouped by business module (with `model`, `use_case`, `repository` inside each package), technology I/O in outer adapters, dependencies pointing inward only (language-neutral).
+3. `Class Shape` — no inheritance for utility reuse or deep hierarchies, one cohesive responsibility per class, no conceptless or state-hiding wrapper classes, small instance attribute counts (language-neutral).
+4. `Model Owns Rules` — domain models own invariants, transitions, and validation; use cases only load, call model methods, persist, and coordinate I/O/transactions (language-neutral).
+5. `Task Logic` — build/test/lint/migrate/release logic lives in typed, linted repository code invoked by native task runner targets (e.g. root `Makefile` targets / `make` or `CMakeLists.txt` / `cmake` CTest), not inline shell recipes or temp scripts (language-neutral).
+6. **`No Scripts Directory`** — forbids creating a standalone `scripts/` directory of loose build/test/lint/release scripts; requires native task runner targets such as **Makefile targets (`make`)** and **CMakeLists targets (`cmake` / CTest)** invoking typed, linted codebase logic.
+7. **`Explicit Imports`** (explicitly Python-scoped) — forbids Python dependency-availability fallbacks: `try/except ImportError` fallback stubs, `importlib.util.find_spec` checks, or `sys.modules` probing. Required packages must be declared in project dependencies and imported explicitly at module top.
+
+### `autoMode.hard_deny` — 2 rules
+
+1. **`Worktree Isolation`** — implementer agents (`implementer`/feature/refactoring/bug-fix/perf roles or task names) must be spawned only with native `isolation="worktree"`; read-only Explore/plan/research/code-review agents need none.
+2. **`File Write Roots`** — file write/edit/create/delete/move operations (tools and shell redirections like `>`, `>>`, `tee`, `sed -i`, `cp`, `mv`, `rm`, `mkdir`) are confined to git repos/metadata, session project roots (`CLAUDE_PROJECT_DIR`), linked git worktrees, and system temp directories.
+
+Unlike `soft_deny`, `hard_deny` rules cannot be overridden by user prompts or allow exceptions. Both `soft_deny` and `hard_deny` preserve `"$defaults"` semantics (below).
+
+### `permissions.deny` — 13 tool names
+
+These bare tool names are appended idempotently so the native permission engine blocks them and hides them from the model's tool list (no `"$defaults"` literal is added to `permissions.deny`):
+1. `EnterPlanMode`
+2. `ExitPlanMode`
+3. `DesignSync`
+4. `NotebookEdit`
+5. `RemoteTrigger`
+6. `ReportFindings`
+7. `ScheduleWakeup`
+8. `AskUserQuestion`
+9. `CronCreate`
+10. `ExitWorktree`
+11. `EnterWorktree`
+12. `CronDelete`
+13. `CronList`
+
+### Merge, cleanup, and write guarantees
+
+- **`"$defaults"` preservation**: for `autoMode.soft_deny` and `autoMode.hard_deny` — when a list does not exist yet it is created with `["$defaults", ...]`; an existing `"$defaults"` literal keeps its position; an existing list without `"$defaults"` is respected as an intentional replacement list (we **do not** force `"$defaults"` back in) and only missing plugin strings are appended.
+- **Exact 17-entry legacy whitelist cleanup**: on default sync, 17 exact legacy strings (6 superseded general `soft_deny` entries and 11 old Python `soft_deny` entries from earlier Ordo setups) are removed using **full-string equality only** — never substring or fuzzy matching. Anything outside the whitelist (your custom rules, other plugins' rules) is untouched, and re-running sync is idempotent (it never deletes the newly written rules).
+- **`remove` mode is exact-string based**: `/sagittarius:sync remove` removes precisely the current 7 `soft_deny` + 2 `hard_deny` + 13 `permissions.deny` strings from those three arrays. It never touches `"$defaults"` or any entry outside the plugin's 7+2+13 (note: if you had independently added a string byte-for-byte identical to a plugin rule, exact-string removal removes that occurrence too). Arrays that become empty remain valid JSON arrays, and other keys in the file are untouched.
+- **Atomic write, symlink, and permission preservation**: writes go to a temporary file in the same directory followed by `os.replace`; if the target is a symlink, the symlink itself is preserved and its resolved target file is updated in place, preserving original file permissions (`chmod` mode bits). All unrelated top-level and nested keys (`env`, `autoMode.environment`, `permissions.allow`, etc.) are preserved. Rules are plain English natural-language strings with no secrets.
+
+---
+
+## Special environment fallbacks
+
+- **Non-GitHub remotes** (e.g. GitLab, Gitea, or a purely local bare remote): local git rules still apply — protected `main`/`develop`, branch naming/length, Conventional Commits, short-lived branch deletion guards, and staged `.py` AST checks on commit. `gh` / issue-link / PR-remote checks are automatically skipped so development works without GitHub or `gh`. Repository `init` (and `setup` Stage 2) specifically target GitHub and will fail cleanly with exit code `1` and an explanation on non-GitHub remotes, without partially inventing GitHub config.
+- **`master` default branch**: Sagittarius never renames `master` to `main` and never force-creates a remote `main`. When remote default is `master` and `--confirm-master` was not passed, `init` exits `1` with a confirmation prompt on stderr. Explain the mapping to the user — `master` plays the `main` role (remote `develop` is branched from `master`'s commit SHA and feature PRs still target `develop`) — and re-run with `--confirm-master` only after explicit user confirmation.
+
+---
+
+## Uninstalling Sagittarius (follow this order)
+
+Run these steps **in order** so the plugin's own CLI is still available for cleanup before you remove the plugin:
+
+1. **Remove plugin permission rules from user settings first**: explicitly run `/sagittarius:sync remove`. Verify it exits `0` — this exact-removes the plugin's 7 `soft_deny` + 2 `hard_deny` + 13 `permissions.deny` entries from `$CLAUDE_CONFIG_DIR/settings.json` while keeping `"$defaults"` and your custom settings. (You can also run `python3 /path/to/Sagittarius/cli.py sync remove` with the same `CLAUDE_CONFIG_DIR`.)
+2. **Uninstall the plugin**: use `/plugin` in Claude Code (or run `/plugin uninstall sagittarius@sagittarius`) to uninstall the plugin and, if desired, remove the marketplace registration via `/plugin marketplace remove sagittarius`.
+3. **Manually delete any legacy personal rule copies if present**: if `~/.claude/rules/python.md` or `~/.claude/rules/architecture.md` exist from earlier manual installation on this machine, delete them yourself (`rm ~/.claude/rules/python.md ~/.claude/rules/architecture.md`) to prevent duplicate rule content. Sagittarius itself **never** deletes files under `~/.claude/rules/` automatically. You can verify with `/sagittarius:doctor` (while still installed) or by inspecting `~/.claude/settings.json` after step 1.
+4. **Clean target repositories on demand (optional, owner action)**: each target repository already received its 2 workflows and `.github/sagittarius/` runner files via a normal merged pull request, and GitHub has the `protect-main-develop` and `restrict-branch-creation` rulesets plus `delete_branch_on_merge=false`. Repository owners may remove those files through a normal PR and adjust/delete the rulesets and repository merge settings in GitHub repository settings whenever they wish — uninstalling the local plugin does not mutate remote repositories.
+
+---
+
+## Architecture, development, and self-checks
+
+Sagittarius dogfoods its own rules: its Python source is organized into inner single-word business packages (`gitflow`, `pythonlint`, `settings`, `bootstrap`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports), with outer adapters in `adapters/` and a thin `cli.py` composition entry script. Its own code passes its own AST linter and its own `architecture.md` layout constraints.
+
+The root `Makefile` recipes contain no inline task logic — every recipe line only invokes Python code, CLI subcommands, or the Claude plugin validator:
+
+```bash
+make help               # list all targets
+make lint               # run plugin AST pythonlint over plugin code and tests
+make gitflow-selfcheck  # deterministic Git Flow CLI checks loading bundled config/gitflow.toml
+make test               # run all unit and integration tests via python -m unittest discover
+make check              # lint + gitflow-selfcheck + test + strict plugin validation
+```
+
+`make check` covers all four verification blocks:
+1. **AST self-check**: `python3 cli.py pythonlint --root .`.
+2. **Git-flow lint self-check** (`gitflow-selfcheck`): loads bundled `config/gitflow.toml` and runs deterministic Git Flow CLI checks (`gitflow branch feature/issue-1-selfcheck`, `gitflow target feature/issue-1-selfcheck develop`, `gitflow message --text "feat: self check"`) that do not depend on your current branch, detached HEAD state, or remote branches.
+3. **Full test suite**: `python3 -m unittest discover -s tests -t . -v`, including isolated end-to-end smoke tests using temporary git repositories, bare remotes, temporary `CLAUDE_CONFIG_DIR`/`HOME`/`CLAUDE_PLUGIN_DATA`, and a local fake `gh` CLI (no real GitHub network calls and never touching your real `~/.claude/settings.json`).
+4. **Strict plugin validation**: `claude plugin validate . --strict` and `claude plugin validate .claude-plugin/plugin.json --strict` (override binary location with `make CLAUDE=/opt/homebrew/bin/claude check` if needed).

@@ -171,8 +171,7 @@ class SessionStartHookTest(unittest.TestCase):
         self.assertIn("Task Runners, Not `scripts/`", context)
         self.assert_guard_phrases(context)
         self.assertLess(len(context), 10_000)
-        self.assertLess(len(context), 7_000)
-        self.assertLess(len(context), 6_000)
+        self.assertLess(len(context), 8_000)
         guard_part = context.replace(architecture, "")
         for banned in ("pstack", "mattpocock", "pr-agent", "AI review"):
             self.assertNotIn(banned.lower(), guard_part.lower())
