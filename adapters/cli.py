@@ -1,4 +1,4 @@
-"""CLI entry point (composition root) for Sagittarius Python lint."""
+"""CLI entry point (composition root) for Sagittarius Python lint and Git Flow rules."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from adapters.config import PythonRulesLoader
 from adapters.files import LocalFileStore
+from adapters.gitflow_cli import GitFlowCli
 from adapters.process import SubprocessRunner
 from adapters.workspace import GitWorkspace
 from pythonlint.use_case import LintWorkspace
@@ -33,7 +34,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="target repository/directory (default: git toplevel of cwd, or cwd when outside git)",
     )
+    GitFlowCli().configure_parser(
+        subparsers.add_parser("gitflow", help="Run Git Flow branch, commit, push, and PR rules")
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "gitflow":
+        return GitFlowCli().execute(args)
 
     if args.command == "pythonlint":
         runner = SubprocessRunner()

@@ -10,13 +10,14 @@ Install the plugin from its bundled marketplace (or with `--plugin-dir` during l
 
 ## Commands and Skills
 
-- `/sagittarius:lint` (explicit user invocation only): runs the bundled Python OOP linter against the current repository. It supports full working-tree checks, `--staged` checks that read blobs from the git index, and explicit file lists. Pass `--root <path>` to lint a specific repository or directory.
-- `/sagittarius:gitflow`, `/sagittarius:init`, `/sagittarius:doctor`, and `/sagittarius:sync` have their skill entry points reserved under `skills/` and will be wired in subsequent milestones.
+- `/sagittarius:lint` (explicit user invocation only): runs bundled Python OOP checks and/or Git Flow branch, commit, push, and pull request checks against a repository. It supports full working-tree Python checks, `--staged` index blob checks, explicit file lists, and `gitflow` subcommands (`branch`, `target`, `commits`, `message`, `base`, `deletion`, `check`, `pull-request`, `pre-push`, `push`, `merge`). Pass `--root <path>` to target a specific repository or directory.
+- `/sagittarius:gitflow`: Git Flow and Conventional Commits workflow guidance (also loaded automatically by the model for branch, commit, PR, release, hotfix, and worktree tasks), covering branch naming and length, squash vs merge-commit merges, tags, `main` → `develop` sync PRs, issue-driven short-lived branch recycling (`support/*` excluded), issue linking, and local `worktree-*` commit exemption with `feature/issue-<N>-<slug>` remote mapping.
+- `/sagittarius:init`, `/sagittarius:doctor`, and `/sagittarius:sync` have their skill entry points reserved under `skills/` and will be wired in subsequent milestones.
 
 ## Rules and Architecture
 
-- Inner business packages use single-word package names (such as `pythonlint`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports). Outer technology adapters live in `adapters/`, with `cli.py` at the plugin root as the module entry script.
-- Python rule configuration lives exclusively in the plugin's bundled `config/python-rules.toml`. Sagittarius never reads or writes `python-rules.toml` inside a target repository.
+- Inner business packages use single-word package names (`pythonlint`, `gitflow`, later `settings` and `bootstrap`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports). Outer technology adapters live in `adapters/`, with `cli.py` at the plugin root as the module entry script.
+- Rule configuration lives exclusively in the plugin's bundled `config/python-rules.toml` and `config/gitflow.toml`. Sagittarius never reads or writes `python-rules.toml` or `gitflow.toml` inside a target repository.
 
 ## Development
 
