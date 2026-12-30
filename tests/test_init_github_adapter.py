@@ -99,6 +99,25 @@ class GhInitGatewayTest(unittest.TestCase):
             gw403.remote_branch_sha("acme/demo", "develop")
         self.assertEqual(403, ctx.exception.status_code)
 
+    def test_has_actions_secret_queries_names_only_via_read_only_list(self) -> None:
+        gw, runner = self.gateway([self.ok([{"name": "OTHER"}, {"name": "ANTHROPIC_API_KEY"}])])
+        self.assertTrue(gw.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY"))
+        self.assertEqual(
+            ["gh", "secret", "list", "--repo", "acme/demo", "--json", "name", "--limit", "1000"],
+            runner.calls[0].args,
+        )
+        self.assertIsNone(runner.calls[0].input_bytes)
+
+        gw_missing, _ = self.gateway([self.ok([{"name": "OTHER"}])])
+        self.assertFalse(gw_missing.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY"))
+
+        gw403, _ = self.gateway([
+            CommandResult(1, b"", b"Resource not accessible by integration (HTTP 403)")
+        ])
+        with self.assertRaises(BootstrapPortError) as ctx:
+            gw403.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY")
+        self.assertEqual(403, ctx.exception.status_code)
+
     def test_create_remote_ref_and_delete_branch_on_merge_use_json_input(self) -> None:
         gw, runner = self.gateway([
             self.ok({"ref": "refs/heads/develop"}),

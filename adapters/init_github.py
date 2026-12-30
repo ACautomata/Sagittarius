@@ -114,6 +114,14 @@ class GhInitGateway:
             return False
         raise err
 
+    def has_actions_secret(self, repo: str, name: str) -> bool:
+        raw = self._run_ok(
+            ["secret", "list", "--repo", repo, "--json", "name", "--limit", "1000"],
+            "gh secret list",
+        )
+        items = self._json_list(raw, "gh secret list")
+        return any(str(item.get("name") or "") == name for item in items)
+
     def create_remote_ref(self, repo: str, ref: str, sha: str) -> None:
         payload = json.dumps({"ref": ref, "sha": sha}).encode("utf-8")
         result = self._gh(

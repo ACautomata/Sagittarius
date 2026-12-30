@@ -73,6 +73,8 @@ class FakeState:
     remote_default_files: set[tuple[str, str]] = field(default_factory=set)
     issue_candidates_override: list[IssueInfo] | None = None
     pr_candidates_override: list[PullRequestInfo] | None = None
+    has_secret: bool = True
+    fail_secret_403: bool = False
 
 
 class FakeGit:
@@ -196,6 +198,16 @@ class FakeGitHub:
         self.log.record("github", "default_branch_file_exists", f"{branch}:{rel_path}")
         return (branch, rel_path) in self.state.remote_default_files
 
+    def has_actions_secret(self, repo: str, name: str) -> bool:
+        self.log.record("github", "has_actions_secret", f"{repo}:{name}")
+        if self.state.fail_secret_403:
+            raise BootstrapPortError(
+                "gh secret list",
+                "Resource not accessible by integration (HTTP 403)",
+                status_code=403,
+            )
+        return self.state.has_secret
+
     def issue_candidates(self, repo: str, marker: str) -> list[IssueInfo]:
         self.log.record("github", "issue_candidates", marker)
         if self.state.issue_candidates_override is not None:
@@ -315,6 +327,19 @@ class FakeCommandRunner:
         return CommandResult(returncode=self.returncode, stdout=b"", stderr=b"boom" if self.returncode else b"")
 
 
+class FakeSecretGateStore:
+    def __init__(self) -> None:
+        self.disabled: dict[str, bool] = {}
+        self.writes: list[tuple[str, bool]] = []
+
+    def set_secret_disabled(self, repo: str, disabled: bool) -> None:
+        self.disabled[repo] = disabled
+        self.writes.append((repo, disabled))
+
+    def is_secret_disabled(self, repo: str) -> bool:
+        return self.disabled.get(repo, False)
+
+
 class FakeViolatingGuard:
     def is_github_url(self, url: str) -> bool:
         return True
@@ -344,6 +369,7 @@ class Harness:
         self.github = FakeGitHub(self.log, self.state)
         self.runner = FakeCommandRunner(self.log)
         self.catalog = CiAssetCatalog()
+        self.secret_gate = FakeSecretGateStore()
 
     def use_case(self, guard: FlowGuard | None = None, progress=None) -> InitializeRepository:
         return InitializeRepository(
@@ -354,6 +380,7 @@ class Harness:
             self.runner,
             guard if guard is not None else GitFlowGuard(GitFlowRules(GitFlowConfigLoader().load())),
             progress=progress,
+            secret_gate=self.secret_gate,
         )
 
 
@@ -361,6 +388,7 @@ class InitializeRepositoryTest(unittest.TestCase):
     EXPECTED_FILES = {
         ".github/workflows/git-flow-lint.yml",
         ".github/workflows/issue-branch-lifecycle.yml",
+        ".github/workflows/claude-review.yml",
         ".github/sagittarius/flowrules.py",
         ".github/sagittarius/gitflow.toml",
         ".github/sagittarius/lifecycle.py",
@@ -387,9 +415,9 @@ class InitializeRepositoryTest(unittest.TestCase):
         params = InitOptions(root=Path("/virtual/repo/subdir"), timeout_seconds=600)
         summary = h.use_case(progress=lambda stage, msg: progress.append((stage, msg))).execute(params)
 
-        self.assertEqual(7, len(self.EXPECTED_FILES))
+        self.assertEqual(8, len(self.EXPECTED_FILES))
         self.assertEqual(self.EXPECTED_FILES, set(h.files.written[0].keys()))
-        self.assertEqual(7, summary.files_written)
+        self.assertEqual(8, summary.files_written)
         self.assertEqual(42, summary.issue_number)
         self.assertEqual("feature/issue-42-init", summary.branch)
         self.assertEqual(77, summary.pull_request_number)
@@ -439,6 +467,60 @@ class InitializeRepositoryTest(unittest.TestCase):
         sync_indices = [i for i, (ch, n, _) in enumerate(h.log.entries) if n == "sync_local_develop"]
         rules_indices = [i for i, (ch, n, _) in enumerate(h.log.entries) if n in ("create_ruleset", "update_ruleset")]
         self.assertGreater(max(sync_indices), max(rules_indices))
+
+    def test_missing_secret_deploys_assets_writes_disable_marker_and_reports_dual_readiness(self) -> None:
+        h = self.harness
+        h.state.has_secret = False
+        summary = self.execute()
+
+        self.assertTrue(summary.merged_now)
+        self.assertIn(".github/workflows/claude-review.yml", h.files.written[0])
+        self.assertTrue(h.secret_gate.is_secret_disabled("acme/demo"))
+        text = "\n".join(summary.format_lines())
+        self.assertIn("Git Flow readiness", text)
+        self.assertIn("AI review readiness", text)
+        self.assertIn("禁用", text)
+        self.assertIn("ANTHROPIC_API_KEY", text)
+        self.assertIn(".github/workflows/claude-review.yml", text)
+        self.assertFalse(h.secret_gate.is_secret_disabled("other/repo"))
+
+    def test_present_secret_clears_prior_disable_marker_and_reports_enabled(self) -> None:
+        h = self.harness
+        h.secret_gate.set_secret_disabled("acme/demo", True)
+        h.state.has_secret = True
+        summary = self.execute()
+
+        self.assertFalse(h.secret_gate.is_secret_disabled("acme/demo"))
+        text = "\n".join(summary.format_lines())
+        self.assertIn("Git Flow readiness", text)
+        self.assertIn("AI review readiness", text)
+        self.assertIn("已启用", text)
+        self.assertNotIn("因缺 ANTHROPIC_API_KEY", text)
+
+    def test_secret_list_403_aborts_preflight_without_remote_writes_or_marker(self) -> None:
+        h = self.harness
+        h.secret_gate.set_secret_disabled("acme/demo", False)
+        h.state.fail_secret_403 = True
+        with self.assertRaises(BootstrapError) as ctx:
+            self.execute()
+
+        self.assertEqual(InitStage.PREFLIGHT, ctx.exception.stage)
+        self.assertIn("secret", (str(ctx.exception) + ctx.exception.remedy).lower())
+        self.assertEqual(0, h.log.count("github", "create_remote_ref"))
+        self.assertEqual(0, h.log.count("github", "create_issue"))
+        self.assertEqual(0, h.log.count("github", "create_pull_request"))
+        self.assertEqual(0, h.log.count("git", "push_branch"))
+        self.assertEqual([( "acme/demo", False )], h.secret_gate.writes)
+
+    def test_init_pr_body_carries_marker_and_closes_link(self) -> None:
+        summary = self.execute()
+        self.assertTrue(summary.merged_now)
+        bodies = [
+            d for ch, n, d in self.harness.log.entries if n == "create_pull_request"
+        ]
+        self.assertTrue(bodies)
+        self.assertIn("<!-- sagittarius-init -->", bodies[0])
+        self.assertIn("Closes #42", bodies[0])
 
     def test_reuse_existing_open_issue_branch_and_open_pr(self) -> None:
         h = self.harness

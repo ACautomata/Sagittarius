@@ -95,7 +95,40 @@ class FakeGhCli:
         if argv[0] == "pr":
             return self.handle_pr(argv[1:])
 
+        if argv[0] == "secret":
+            return self.handle_secret(argv[1:])
+
         return 1, "", f"unsupported fake gh command: {argv}"
+
+    def handle_secret(self, args: list[str]) -> tuple[int, str, str]:
+        if not args or args[0] != "list":
+            return 1, "", f"fake gh refuses non-read-only secret subcommand: {args}"
+        flag_vals: dict[str, str] = {}
+        i = 1
+        while i < len(args):
+            token = args[i]
+            if token.startswith("--") and "=" in token:
+                k, v = token.split("=", 1)
+                flag_vals[k] = v
+                i += 1
+            elif token.startswith("-") and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                flag_vals[token] = args[i + 1]
+                i += 2
+            elif token.startswith("-"):
+                flag_vals[token] = "true"
+                i += 1
+            else:
+                i += 1
+        if self.doc.get("secrets_403"):
+            return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
+        raw_items = self.doc.get("secrets", [])
+        names = [
+            str(item.get("name") if isinstance(item, dict) else item)
+            for item in raw_items
+        ]
+        fields = [f.strip() for f in flag_vals.get("--json", "name").split(",") if f.strip()]
+        payload = [{field: name if field == "name" else None for field in fields} for name in names]
+        return self.emit_json(payload, None)
 
     def handle_api(self, args: list[str], stdin_text: str, jq: str | None) -> tuple[int, str, str]:
         method = "GET"

@@ -37,6 +37,7 @@ from bootstrap.repository import (
     GitPort,
     ProcessRunner,
     RepoFiles,
+    SecretGateStore,
 )
 
 T = TypeVar("T")
@@ -56,6 +57,7 @@ class InitializeRepository:
         guard: FlowGuard,
         progress: ProgressCallback | None = None,
         policy: BootstrapPolicy | None = None,
+        secret_gate: SecretGateStore | None = None,
     ) -> None:
         self.git = git
         self.github = github
@@ -64,6 +66,7 @@ class InitializeRepository:
         self.runner = runner
         self.policy = policy if policy is not None else BootstrapPolicy(guard)
         self.progress = progress
+        self.secret_gate = secret_gate
         self.handlers: dict[StepKind, StepHandler] = {
             StepKind.PREPARE_BRANCH: self._prepare_branch,
             StepKind.WRITE_ASSETS: self._write_assets,
@@ -93,6 +96,19 @@ class InitializeRepository:
         perm = self._call(InitStage.PREFLIGHT, lambda: self.github.permissions(repo))
         policy.verify_permissions(perm)
         self._emit(InitStage.PREFLIGHT, f"git 仓库（{root}）、GitHub remote（{repo}）与 gh 权限校验通过")
+        secret_present = self._call(
+            InitStage.PREFLIGHT,
+            lambda: self.github.has_actions_secret(repo, policy.secret_name()),
+        )
+        if self.secret_gate is not None:
+            self._call(
+                InitStage.PREFLIGHT,
+                lambda: self.secret_gate.set_secret_disabled(repo, not secret_present),
+            )
+        self._emit(
+            InitStage.PREFLIGHT,
+            f"ANTHROPIC_API_KEY secret {'已配置' if secret_present else '缺失（AI review 将保持禁用，资产照常部署）'}",
+        )
 
         default_name, default_sha = self._call(
             InitStage.DEVELOP, lambda: self.github.default_branch(repo)
@@ -122,7 +138,7 @@ class InitializeRepository:
         if policy.already_initialized_on_remote(
             develop_created, has_remote_lint, has_remote_life
         ):
-            return self._converge_remote_initialized(root, repo, base_branch)
+            return self._converge_remote_initialized(root, repo, base_branch, secret_present)
 
         issue_candidates = self._call(
             InitStage.ISSUE, lambda: self.github.issue_candidates(repo, policy.issue_marker())
@@ -159,6 +175,7 @@ class InitializeRepository:
             issue=issue,
             branch=branch,
             pull_request=pull_request,
+            ai_review_secret_present=secret_present,
             develop_created=develop_created,
             remote_branch_present=remote_branch_present,
             issue_created=issue_created,
@@ -353,7 +370,7 @@ class InitializeRepository:
         return created, updated
 
     def _converge_remote_initialized(
-        self, root: Path, repo: str, base_branch: str
+        self, root: Path, repo: str, base_branch: str, secret_present: bool = True
     ) -> InitSummary:
         note = self._call(
             InitStage.SYNC, lambda: self.git.sync_local_develop(root, self.policy.develop_branch)
@@ -378,6 +395,7 @@ class InitializeRepository:
             rulesets_created=tuple(created),
             rulesets_updated=tuple(updated),
             steps=("develop", "settings", "rulesets", "sync"),
+            ai_review_secret_present=secret_present,
             notes=(
                 "远端默认分支已包含两个标准 workflow 且远端 develop 已存在：跳过重复 init issue/PR，已同步本地 develop 与仓库保护设置。",
                 note,
@@ -420,6 +438,7 @@ class InitializeRepository:
             rulesets_updated=tuple(run.rulesets_updated),
             steps=tuple(run.steps_run),
             notes=tuple(run.notes),
+            ai_review_secret_present=run.ai_review_secret_present,
         )
 
     def _emit(self, stage: InitStage, message: str) -> None:

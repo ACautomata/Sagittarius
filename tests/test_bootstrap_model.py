@@ -77,9 +77,35 @@ class BootstrapModelTest(unittest.TestCase):
         self.assertLessEqual(len(policy.commit_message(123456)), 100)
         self.assertFalse(policy.commit_message(8).endswith("."))
         self.assertIn("Closes #8", policy.pr_body(8))
+        self.assertIn(policy.issue_marker(), policy.pr_body(8))
+        self.assertIn("<!-- sagittarius-init -->", policy.pr_body(8))
         self.assertIn(policy.issue_marker(), policy.issue_body())
         with self.assertRaises(ValueError):
             policy.feature_branch(0)
+
+    def test_ai_review_asset_paths_and_secret_permission_error_classification(self) -> None:
+        policy = self.policy()
+        workflow_rel = policy.ai_review_workflow_path()
+        self.assertEqual(".github/workflows/claude-review.yml", workflow_rel)
+        self.assertEqual("ANTHROPIC_API_KEY", policy.secret_name())
+
+        policy.check_asset_paths({
+            workflow_rel: "name: review\n",
+            ".github/sagittarius/lifecycle.py": "# ok\n",
+        })
+        with self.assertRaises(BootstrapError):
+            policy.check_asset_paths({"REVIEW.md": "# forbidden\n"})
+
+        port_error = BootstrapPortError(
+            "gh secret list",
+            "Resource not accessible by integration (HTTP 403)",
+            status_code=403,
+        )
+        classified = policy.classify_port_error(InitStage.PREFLIGHT, port_error)
+        self.assertIn("secret", classified.format().lower())
+        self.assertIn("403", classified.format())
+        self.assertIn("ANTHROPIC_API_KEY", classified.remedy)
+        self.assertTrue("Secrets" in classified.remedy or "admin" in classified.remedy.lower())
 
     def test_guard_violations_block_generated_commands(self) -> None:
         guard = FakeFlowGuard(problems=["GF999 simulated violation"])

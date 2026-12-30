@@ -24,6 +24,8 @@ REQUIRED_CHECK_NAME = "git-flow"
 MERGE_METHOD_SQUASH = "squash"
 LINT_WORKFLOW_REL = ".github/workflows/git-flow-lint.yml"
 LIFECYCLE_WORKFLOW_REL = ".github/workflows/issue-branch-lifecycle.yml"
+AI_REVIEW_WORKFLOW_REL = ".github/workflows/claude-review.yml"
+AI_REVIEW_SECRET_NAME = "ANTHROPIC_API_KEY"
 LIFECYCLE_SCRIPT_REL = ".github/sagittarius/lifecycle.py"
 ALLOWED_ASSET_PREFIXES = (".github/workflows/", ".github/sagittarius/")
 FORBIDDEN_EXACT_PATHS = frozenset({
@@ -32,6 +34,7 @@ FORBIDDEN_EXACT_PATHS = frozenset({
     "python-rules.toml",
     "AGENTS.md",
     "CLAUDE.md",
+    "REVIEW.md",
     ".claude/settings.json",
 })
 FORBIDDEN_PREFIXES = (".githooks/", "scripts/", ".claude/")
@@ -58,6 +61,14 @@ PERMISSION_GUIDANCE = (
     "4) 未登录或 token 过期请先执行 `gh auth login`（或设置 `GH_TOKEN`）。"
     "注意 fine-grained token 通常不返回 `X-OAuth-Scopes` header，属正常现象，"
     "init 结合 `gh api` 的 permissions 字段与实际 API 响应判断权限。"
+)
+SECRET_PERMISSION_GUIDANCE = (
+    "查询仓库 Actions secrets 名称列表（`gh secret list --json name`，只读名称、绝不读取 secret 值）失败。\n"
+    "所需 GitHub 权限说明：查询 Actions secrets 列表需要仓库 admin 权限（classic token 需 `repo` scope），"
+    "或 fine-grained personal access token 的 `Secrets: Read`（Repository permissions -> Secrets -> Read-only）权限。\n"
+    "本次失败不会被当作「有 ANTHROPIC_API_KEY」也不会被当作「缺 ANTHROPIC_API_KEY」，不会伪造禁用标记。\n"
+    "补齐权限后重跑 `init`；若仅需启用 AI review，请由仓库管理员在 GitHub Settings -> Secrets and variables -> Actions "
+    "自行配置 `ANTHROPIC_API_KEY`（切勿在对话中粘贴 API key），或由仓库管理员补齐 `gh` 凭据的 secret 列表权限后重跑 init。"
 )
 
 
@@ -318,6 +329,7 @@ class RunContext:
     pull_request: PullRequestInfo | None = None
     worktree: Path | None = None
     asset_files: dict[str, str] = field(default_factory=dict)
+    ai_review_secret_present: bool = True
     develop_created: bool = False
     remote_branch_present: bool = False
     merged_now: bool = False
@@ -346,10 +358,34 @@ class InitSummary:
     rulesets_updated: tuple[str, ...]
     steps: tuple[str, ...]
     notes: tuple[str, ...]
+    ai_review_workflow_deployed: bool = True
+    ai_review_secret_present: bool = True
 
     @property
     def converged_without_merge(self) -> bool:
         return not self.merged_now
+
+    @property
+    def ai_review_enabled(self) -> bool:
+        return self.ai_review_workflow_deployed and self.ai_review_secret_present
+
+    def readiness_lines(self) -> list[str]:
+        git_flow_line = "Git Flow readiness: 已就绪（develop 分支、git-flow-lint 与 issue-branch-lifecycle workflow 已收敛）"
+        if not self.ai_review_workflow_deployed:
+            ai_line = f"AI review readiness: 资产尚未部署（{AI_REVIEW_WORKFLOW_REL}）"
+        elif self.ai_review_secret_present:
+            ai_line = (
+                f"AI review readiness: 资产已部署（{AI_REVIEW_WORKFLOW_REL}），已启用"
+                "（ANTHROPIC_API_KEY secret 已存在；AI Reviewer 只读评审，本地修复由当前会话模型执行）"
+            )
+        else:
+            ai_line = (
+                f"AI review readiness: 资产已部署（{AI_REVIEW_WORKFLOW_REL}），但因缺 ANTHROPIC_API_KEY secret 而禁用"
+                "（已在 CLAUDE_PLUGIN_DATA 写入按仓库禁用标记，远端跳过 AI 评审步骤、本地不启动评审循环。"
+                "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY，"
+                "切勿在对话中粘贴 API key；配置后重跑 init 即可启用）"
+            )
+        return [git_flow_line, ai_line]
 
     def format_lines(self) -> list[str]:
         lines = [
@@ -358,6 +394,7 @@ class InitSummary:
             f"初始化 issue: #{self.issue_number}；分支: {self.branch}",
             f"PR: #{self.pull_request_number} {self.pull_request_url}（{'本次已 squash 合并' if self.merged_now else '复用已合并/既有 PR 幂等收敛'}）",
             f"本次写入资产文件数: {self.files_written}；rulesets 新建 {len(self.rulesets_created)} 个、更新 {len(self.rulesets_updated)} 个",
+            *self.readiness_lines(),
             f"执行步骤: {', '.join(self.steps)}",
         ]
         lines.extend(f"说明: {note}" for note in self.notes)
@@ -385,6 +422,12 @@ class BootstrapPolicy:
 
     def issue_marker(self) -> str:
         return self.marker
+
+    def ai_review_workflow_path(self) -> str:
+        return AI_REVIEW_WORKFLOW_REL
+
+    def secret_name(self) -> str:
+        return AI_REVIEW_SECRET_NAME
 
     def required_check_name(self) -> str:
         return self.check_name
@@ -417,7 +460,9 @@ class BootstrapPolicy:
 
     def pr_body(self, issue_number: int) -> str:
         return (
-            "Initialize Sagittarius Git Flow CI workflows, lifecycle runners, and protection rulesets.\n\n"
+            f"{self.marker}\n"
+            "Initialize Sagittarius Git Flow CI workflows, read-only AI review workflow, "
+            "lifecycle runners, and protection rulesets.\n\n"
             f"Closes #{issue_number}\n"
         )
 
@@ -690,6 +735,8 @@ class BootstrapPolicy:
                 "仓库 rulesets 与 `delete_branch_on_merge` 配置需要 admin/maintain 权限，"
                 "或 fine-grained token 的 `Administration: Read and write` 权限（HTTP 403/404 时尤其检查此项）；"
             )
+        if error.operation.startswith("gh secret list"):
+            guidance_parts.append(SECRET_PERMISSION_GUIDANCE + "\n")
         if kind == PortErrorKind.AUTH_REQUIRED:
             guidance_parts.append("请先运行 `gh auth login` 完成 GitHub CLI 登录并确认账号有目标仓库访问权；")
         full_guidance = self.permission_guidance() if guidance_parts else ""
