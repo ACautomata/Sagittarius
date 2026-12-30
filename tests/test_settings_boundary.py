@@ -124,6 +124,19 @@ class SettingsBoundaryTest(unittest.TestCase):
             )
             self.assertEqual(0, pretooluse.returncode, pretooluse.stderr)
 
+            agent_pretooluse_in = json.dumps({
+                "session_id": "s-boundary",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Agent",
+                "tool_input": {"subagent_type": "feature"},
+                "cwd": str(tmp_path / "work"),
+            })
+            agent_pretooluse = self.run_script(
+                PLUGIN_ROOT / "hooks" / "agent_pretooluse.py", [], agent_pretooluse_in, env, tmp_path / "work"
+            )
+            self.assertEqual(0, agent_pretooluse.returncode, agent_pretooluse.stderr)
+            self.assertEqual("deny", json.loads(agent_pretooluse.stdout)["permissionDecision"])
+
             hash_after = hashlib.sha256(settings_path.read_bytes()).hexdigest()
             self.assertEqual(hash_before, hash_after)
             self.assertFalse((tmp_path / "work" / ".claude" / "settings.json").exists())
@@ -153,7 +166,7 @@ class SettingsBoundaryTest(unittest.TestCase):
             PLUGIN_ROOT / "adapters" / "settings_cli.py",
             PLUGIN_ROOT / "adapters" / "setup_cli.py",
         }
-        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap", "review")
+        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap", "review", "delegation")
         for folder in scan_roots:
             for py_file in (PLUGIN_ROOT / folder).rglob("*.py"):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -183,7 +196,7 @@ class SettingsBoundaryTest(unittest.TestCase):
     def test_bootstrap_init_and_all_hooks_never_reference_user_settings_writer(self) -> None:
         targets = list((PLUGIN_ROOT / "bootstrap").rglob("*.py"))
         targets.extend((PLUGIN_ROOT / "adapters").glob("init_*.py"))
-        for name in ("pretooluse.py", "sessionstart.py", "posttooluse.py"):
+        for name in ("pretooluse.py", "agent_pretooluse.py", "sessionstart.py", "posttooluse.py"):
             targets.append(PLUGIN_ROOT / "adapters" / name)
         targets.extend((PLUGIN_ROOT / "hooks").rglob("*.py"))
 

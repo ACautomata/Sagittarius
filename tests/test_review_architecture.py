@@ -41,7 +41,7 @@ from bootstrap.use_case import LocalInitProbe
 from pythonlint.repository import CommandResult
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-INNER_PACKAGES = ("gitflow", "pythonlint", "settings", "bootstrap", "review")
+INNER_PACKAGES = ("gitflow", "pythonlint", "settings", "bootstrap", "review", "delegation")
 
 
 class StaticPolicyGuard:
@@ -131,6 +131,26 @@ class InnerPackageBoundaryTest(unittest.TestCase):
                         offenders.append(f"{py_file.relative_to(PLUGIN_ROOT)}:{node.lineno} -> {root}")
         self.assertEqual([], offenders)
 
+    def test_delegation_inner_package_uses_only_stdlib_and_itself(self) -> None:
+        stdlib_names = set(sys.stdlib_module_names)
+        allowed_roots = stdlib_names | {"delegation", "__future__"}
+        offenders: list[str] = []
+        for py_file in sorted((PLUGIN_ROOT / "delegation").glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                roots: list[str] = []
+                if isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        offenders.append(f"{py_file.name}:{node.lineno} relative import")
+                    elif node.module:
+                        roots.append(node.module.split(".")[0])
+                elif isinstance(node, ast.Import):
+                    roots.extend(alias.name.split(".")[0] for alias in node.names)
+                for root in roots:
+                    if root not in allowed_roots:
+                        offenders.append(f"{py_file.relative_to(PLUGIN_ROOT)}:{node.lineno} -> {root}")
+        self.assertEqual([], offenders)
+
     def test_adapter_constructors_annotate_protocols_not_concrete_collaborators(self) -> None:
         banned_concrete_names = {
             "LocalGitFlowGateway",
@@ -139,7 +159,7 @@ class InnerPackageBoundaryTest(unittest.TestCase):
             "RuleContextCodec",
             "GitFlowRules",
         }
-        targets = ("init_git.py", "sessionstart.py", "posttooluse.py", "init_guard.py")
+        targets = ("init_git.py", "sessionstart.py", "posttooluse.py", "init_guard.py", "agent_pretooluse.py")
         problems: list[str] = []
         for name in targets:
             path = PLUGIN_ROOT / "adapters" / name
