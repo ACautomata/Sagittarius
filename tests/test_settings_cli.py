@@ -239,6 +239,107 @@ class SettingsSyncCliTest(unittest.TestCase):
             self.assertEqual(0, HARNESS.run_cli(["sync", "remove"], env, work).returncode)
             self.assertFalse(missing_path.exists())
 
+    def test_sync_cleans_dual_array_legacy_and_doctor_tracks_hard_stale(self) -> None:
+        rules = SettingsRulesLoader().load()
+        legacy_hard = rules.legacy_soft_deny[0]
+        legacy_soft = rules.legacy_soft_deny[1]
+        near_hard = f"{legacy_hard} extra-word"
+        case_hard = legacy_hard.lower()
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, work = HARNESS.make_env(tmp)
+            path.parent.mkdir(parents=True)
+            seed = {
+                "env": {"API_TOKEN": "E2E_SECRET_TOKEN_42"},
+                "autoMode": {
+                    "soft_deny": [DEFAULTS_MARKER, legacy_soft, "custom-soft"],
+                    "hard_deny": [legacy_hard, legacy_hard, near_hard, case_hard, rules.hard_deny[0]],
+                    # Also omit rules.hard_deny[1] so hard_missing > 0 alongside hard_stale > 0
+                },
+            }
+            raw_bytes = (json.dumps(seed, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            path.write_bytes(raw_bytes)
+
+            before_doc = HARNESS.run_cli(["doctor"], env, work)
+            self.assertEqual(0, before_doc.returncode, before_doc.stderr)
+            hard_line = next(
+                line for line in before_doc.stdout.splitlines()
+                if line.startswith("autoMode.hard_deny:")
+            )
+            self.assertIn("缺少 1 条 / 存在 1 条待清理旧条目", hard_line)
+            self.assertIn("/sagittarius:sync", before_doc.stdout)
+            self.assertNotIn("E2E_SECRET_TOKEN_42", before_doc.stdout + before_doc.stderr)
+            self.assertEqual(raw_bytes, path.read_bytes())
+
+            first = HARNESS.run_cli(["sync"], env, work)
+            self.assertEqual(0, first.returncode, first.stderr)
+            self.assertIn("精确清理旧规则 3 条", first.stdout)
+            self.assertNotIn("E2E_SECRET_TOKEN_42", first.stdout + first.stderr)
+            after_first_bytes = path.read_bytes()
+            mtime_first = path.stat().st_mtime_ns
+
+            out = json.loads(after_first_bytes.decode("utf-8"))
+            self.assertEqual(
+                [DEFAULTS_MARKER, "custom-soft", *rules.soft_deny],
+                out["autoMode"]["soft_deny"],
+            )
+            self.assertEqual(
+                [near_hard, case_hard, *rules.hard_deny],
+                out["autoMode"]["hard_deny"],
+            )
+            self.assertEqual({"API_TOKEN": "E2E_SECRET_TOKEN_42"}, out["env"])
+            self.assertEqual(list(rules.permissions_deny), out["permissions"]["deny"])
+            self.assertFalse((work / ".claude").exists())
+
+            second = HARNESS.run_cli(["sync"], env, work)
+            self.assertEqual(0, second.returncode, second.stderr)
+            self.assertIn("精确清理旧规则 0 条", second.stdout)
+            self.assertIn("changed=False", second.stdout)
+            self.assertEqual(after_first_bytes, path.read_bytes())
+            self.assertEqual(mtime_first, path.stat().st_mtime_ns)
+
+            after_doc = HARNESS.run_cli(["doctor"], env, work)
+            self.assertEqual(0, after_doc.returncode, after_doc.stderr)
+            for key in ("autoMode.soft_deny", "autoMode.hard_deny", "permissions.deny"):
+                self.assertIn(f"{key}: 已全部同步", after_doc.stdout)
+            self.assertNotIn("待清理旧条目", after_doc.stdout)
+            self.assertNotIn("E2E_SECRET_TOKEN_42", after_doc.stdout + after_doc.stderr)
+
+    def test_remove_directly_without_prior_sync_cleans_legacy_from_both_arrays(self) -> None:
+        rules = SettingsRulesLoader().load()
+        legacy = rules.legacy_soft_deny[3]
+        legacy_other = rules.legacy_soft_deny[4]
+        with tempfile.TemporaryDirectory() as tmp:
+            env, path, work = HARNESS.make_env(tmp)
+            path.parent.mkdir(parents=True)
+            seed = {
+                "env": {"SECRET": "REMOVE_SECRET_99"},
+                "autoMode": {
+                    "soft_deny": [DEFAULTS_MARKER, legacy, "keep-soft", *rules.soft_deny],
+                    "hard_deny": [legacy, legacy_other, legacy_other, *rules.hard_deny],
+                },
+                "permissions": {"deny": list(rules.permissions_deny), "allow": ["Read"]},
+            }
+            path.write_text(json.dumps(seed, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            r1 = HARNESS.run_cli(["sync", "remove"], env, work)
+            self.assertEqual(0, r1.returncode, r1.stderr)
+            # soft: 1 legacy + 7 current = 8; hard: 3 legacy occurrences + 2 current = 5; perm: 13
+            self.assertIn("移除插件规则 26 条", r1.stdout)
+            self.assertNotIn("REMOVE_SECRET_99", r1.stdout + r1.stderr)
+            b1 = path.read_bytes()
+            out = json.loads(b1.decode("utf-8"))
+            self.assertEqual([DEFAULTS_MARKER, "keep-soft"], out["autoMode"]["soft_deny"])
+            self.assertEqual([], out["autoMode"]["hard_deny"])
+            self.assertEqual([], out["permissions"]["deny"])
+            self.assertEqual(["Read"], out["permissions"]["allow"])
+            self.assertEqual({"SECRET": "REMOVE_SECRET_99"}, out["env"])
+
+            r2 = HARNESS.run_cli(["sync", "remove"], env, work)
+            self.assertEqual(0, r2.returncode, r2.stderr)
+            self.assertIn("移除插件规则 0 条", r2.stdout)
+            self.assertIn("changed=False", r2.stdout)
+            self.assertEqual(b1, path.read_bytes())
+
     def test_unknown_sync_args_fail_nonzero_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env, path, work = HARNESS.make_env(tmp)

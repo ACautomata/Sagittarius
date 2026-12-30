@@ -69,9 +69,13 @@ class SettingsBoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env, settings_path = self.isolated_env(tmp_path)
+            legacy = SettingsRulesLoader().load().legacy_soft_deny
             seed = {
                 "env": {"SENTINEL": "read-only-check"},
-                "autoMode": {"soft_deny": ["one-custom-rule"]},
+                "autoMode": {
+                    "soft_deny": ["one-custom-rule", legacy[0]],
+                    "hard_deny": [legacy[1], legacy[0]],
+                },
                 "permissions": {"allow": ["Read"]},
             }
             settings_path.write_text(json.dumps(seed, indent=2), encoding="utf-8")
@@ -127,10 +131,21 @@ class SettingsBoundaryTest(unittest.TestCase):
 
     def test_diagnose_use_case_never_calls_store_write(self) -> None:
         rules = SettingsRulesLoader().load()
-        for payload in (None, {}, {"autoMode": {"soft_deny": []}}):
+        legacy = rules.legacy_soft_deny[0]
+        for payload in (
+            None,
+            {},
+            {"autoMode": {"soft_deny": []}},
+            {
+                "env": {"TOKEN": "boundary-secret"},
+                "autoMode": {"soft_deny": [legacy], "hard_deny": [legacy, legacy]},
+            },
+        ):
             store = FakeReadOnlyStore(payload)
-            DiagnoseSettings(store, rules).execute()
+            diagnosis = DiagnoseSettings(store, rules).execute()
             self.assertEqual(0, store.write_calls)
+            if payload and "hard_deny" in payload.get("autoMode", {}):
+                self.assertEqual(1, diagnosis.hard_stale)
 
     def test_settings_writer_only_referenced_from_explicit_sync_and_setup_cli_paths(self) -> None:
         allowed_files = {

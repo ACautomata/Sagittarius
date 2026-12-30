@@ -160,6 +160,23 @@ class ReadmeDocumentationTest(unittest.TestCase):
         ):
             self.assertIn(tool, self.text, tool)
 
+    def test_dual_array_legacy_cleanup_and_remove_and_doctor_docs(self) -> None:
+        guarantee = self.text.split("### Merge, cleanup, and write guarantees", 1)[1].split(
+            "\n---", 1
+        )[0]
+        self.assertIn("both `autoMode.soft_deny` and `autoMode.hard_deny`", guarantee)
+        self.assertIn("17 legacy whitelist", guarantee)
+        self.assertIn("legacy occurrences", guarantee)
+        sync_skill = (PLUGIN_ROOT / "skills" / "sync" / "SKILL.md").read_text(encoding="utf-8")
+        hard_bullet = next(
+            line for line in sync_skill.splitlines() if line.startswith("- `autoMode.hard_deny`")
+        )
+        self.assertIn("17", hard_bullet)
+        self.assertIn("白名单", hard_bullet)
+        doctor_skill = (PLUGIN_ROOT / "skills" / "doctor" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("hard_deny", doctor_skill)
+        self.assertIn("待清理旧条目", doctor_skill)
+
     def test_uninstall_order_and_development_self_checks(self) -> None:
         remove_pos = self.text.index("/sagittarius:sync remove")
         plugin_pos = self.text.index("/plugin uninstall")
