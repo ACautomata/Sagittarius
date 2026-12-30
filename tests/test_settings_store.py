@@ -48,11 +48,17 @@ class SettingsStoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store, path = self.make_store(tmp)
             path.parent.mkdir(parents=True)
+            legacy = list(self.rules.legacy_soft_deny[:3])
             initial = {
                 "env": {"API_KEY": "fake-secret-value"},
                 "statusLine": {"command": "my-status"},
                 "pluginConfigs": {"other": {"k": 1}},
-                "autoMode": {"environment": {"X": "Y"}, "allow": ["a"], "soft_deny": ["mine", DEFAULTS_MARKER]},
+                "autoMode": {
+                    "environment": {"X": "Y"},
+                    "allow": ["a"],
+                    "soft_deny": ["mine", DEFAULTS_MARKER, legacy[2]],
+                    "hard_deny": [legacy[0], legacy[0], "my-hard", DEFAULTS_MARKER, legacy[1]],
+                },
                 "permissions": {"allow": ["Read"], "deny": ["CustomDeny"]},
             }
             path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
@@ -61,6 +67,7 @@ class SettingsStoreTest(unittest.TestCase):
             use_case = SyncSettings(store, self.rules)
             first = use_case.sync()
             self.assertTrue(first.changed)
+            self.assertEqual(4, first.legacy_removed)
             first_bytes = path.read_bytes()
             self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
 
@@ -73,10 +80,15 @@ class SettingsStoreTest(unittest.TestCase):
             self.assertEqual(["Read"], data["permissions"]["allow"])
             self.assertEqual("mine", data["autoMode"]["soft_deny"][0])
             self.assertEqual(DEFAULTS_MARKER, data["autoMode"]["soft_deny"][1])
+            self.assertEqual(["my-hard", DEFAULTS_MARKER, *self.rules.hard_deny], data["autoMode"]["hard_deny"])
+            self.assertEqual(
+                ["mine", DEFAULTS_MARKER, *self.rules.soft_deny], data["autoMode"]["soft_deny"]
+            )
 
             mtime_before = path.stat().st_mtime_ns
             second = use_case.sync()
             self.assertFalse(second.changed)
+            self.assertEqual(0, second.legacy_removed)
             self.assertEqual(first_bytes, path.read_bytes())
             self.assertEqual(mtime_before, path.stat().st_mtime_ns)
             self.assert_no_leftover_files(path.parent, {path})
@@ -95,7 +107,18 @@ class SettingsStoreTest(unittest.TestCase):
             real_dir = base / "dotfiles"
             real_dir.mkdir()
             real_file = real_dir / "real_settings.json"
-            real_file.write_text('{"theme": "dark", "autoMode": {"soft_deny": ["custom"]}}', encoding="utf-8")
+            legacy = self.rules.legacy_soft_deny[:2]
+            retired = self.rules.legacy_soft_deny[-1]
+            real_file.write_text(
+                json.dumps({
+                    "theme": "dark",
+                    "autoMode": {
+                        "soft_deny": ["custom", legacy[0]],
+                        "hard_deny": [retired, legacy[1], DEFAULTS_MARKER],
+                    },
+                }),
+                encoding="utf-8",
+            )
             os.chmod(real_file, 0o640)
 
             cfg_dir = base / "cfg"
@@ -105,7 +128,8 @@ class SettingsStoreTest(unittest.TestCase):
             self.assertTrue(link.is_symlink())
 
             store = UserSettingsFileStore(environ={"CLAUDE_CONFIG_DIR": str(cfg_dir), "HOME": str(base)})
-            SyncSettings(store, self.rules).sync()
+            summary = SyncSettings(store, self.rules).sync()
+            self.assertEqual(3, summary.legacy_removed)
 
             self.assertTrue(link.is_symlink(), "symlink itself must remain a symlink")
             self.assertEqual(os.readlink(link), "../dotfiles/real_settings.json")
@@ -113,7 +137,11 @@ class SettingsStoreTest(unittest.TestCase):
             data = json.loads(real_file.read_text(encoding="utf-8"))
             self.assertEqual("dark", data["theme"])
             self.assertEqual("custom", data["autoMode"]["soft_deny"][0])
-            self.assertEqual(7 + 2, sum(len(data["autoMode"][k]) - 1 for k in ("soft_deny", "hard_deny")))
+            self.assertEqual(DEFAULTS_MARKER, data["autoMode"]["hard_deny"][0])
+            self.assertNotIn(legacy[0], data["autoMode"]["soft_deny"])
+            self.assertNotIn(legacy[1], data["autoMode"]["hard_deny"])
+            self.assertNotIn(retired, data["autoMode"]["hard_deny"])
+            self.assertEqual(7 + 1, sum(len(data["autoMode"][k]) - 1 for k in ("soft_deny", "hard_deny")))
             self.assert_no_leftover_files(real_dir, {real_file})
             self.assert_no_leftover_files(cfg_dir, {link})
 
@@ -157,6 +185,42 @@ class SettingsStoreTest(unittest.TestCase):
             self.assertFalse(summary.changed)
             self.assertFalse(path.exists())
             self.assertFalse(path.parent.exists())
+
+    def test_remove_directly_cleans_dual_array_legacy_and_preserves_mode_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, path = self.make_store(tmp)
+            path.parent.mkdir(parents=True)
+            legacy = list(self.rules.legacy_soft_deny[:4])
+            seed = {
+                "env": {"TOKEN": "STORE_REMOVE_SECRET"},
+                "autoMode": {
+                    "soft_deny": [DEFAULTS_MARKER, legacy[0], legacy[1], "keep-soft"],
+                    "hard_deny": [legacy[0], legacy[2], legacy[2], *self.rules.hard_deny],
+                },
+            }
+            path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+            os.chmod(path, 0o640)
+
+            use_case = SyncSettings(store, self.rules)
+            first = use_case.remove()
+            # soft: 2 legacy; hard: 3 legacy occurrences + 1 current hard = 4 -> 6 total
+            self.assertEqual(6, first.removed)
+            self.assertEqual(0, first.legacy_removed)
+            self.assertTrue(first.changed)
+            self.assertEqual(0o640, stat.S_IMODE(path.stat().st_mode))
+            out = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual([DEFAULTS_MARKER, "keep-soft"], out["autoMode"]["soft_deny"])
+            self.assertEqual([], out["autoMode"]["hard_deny"])
+            self.assertEqual({"TOKEN": "STORE_REMOVE_SECRET"}, out["env"])
+
+            mtime_before = path.stat().st_mtime_ns
+            bytes_before = path.read_bytes()
+            second = use_case.remove()
+            self.assertFalse(second.changed)
+            self.assertEqual(0, second.removed)
+            self.assertEqual(bytes_before, path.read_bytes())
+            self.assertEqual(mtime_before, path.stat().st_mtime_ns)
+            self.assert_no_leftover_files(path.parent, {path})
 
     def test_diagnose_use_case_missing_and_synced(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

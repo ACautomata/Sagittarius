@@ -69,9 +69,13 @@ class SettingsBoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env, settings_path = self.isolated_env(tmp_path)
+            legacy = SettingsRulesLoader().load().legacy_soft_deny
             seed = {
                 "env": {"SENTINEL": "read-only-check"},
-                "autoMode": {"soft_deny": ["one-custom-rule"]},
+                "autoMode": {
+                    "soft_deny": ["one-custom-rule", legacy[0]],
+                    "hard_deny": [legacy[1], legacy[0]],
+                },
                 "permissions": {"allow": ["Read"]},
             }
             settings_path.write_text(json.dumps(seed, indent=2), encoding="utf-8")
@@ -120,6 +124,19 @@ class SettingsBoundaryTest(unittest.TestCase):
             )
             self.assertEqual(0, pretooluse.returncode, pretooluse.stderr)
 
+            agent_pretooluse_in = json.dumps({
+                "session_id": "s-boundary",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Agent",
+                "tool_input": {"subagent_type": "feature"},
+                "cwd": str(tmp_path / "work"),
+            })
+            agent_pretooluse = self.run_script(
+                PLUGIN_ROOT / "hooks" / "agent_pretooluse.py", [], agent_pretooluse_in, env, tmp_path / "work"
+            )
+            self.assertEqual(0, agent_pretooluse.returncode, agent_pretooluse.stderr)
+            self.assertEqual("deny", json.loads(agent_pretooluse.stdout)["permissionDecision"])
+
             hash_after = hashlib.sha256(settings_path.read_bytes()).hexdigest()
             self.assertEqual(hash_before, hash_after)
             self.assertFalse((tmp_path / "work" / ".claude" / "settings.json").exists())
@@ -127,10 +144,21 @@ class SettingsBoundaryTest(unittest.TestCase):
 
     def test_diagnose_use_case_never_calls_store_write(self) -> None:
         rules = SettingsRulesLoader().load()
-        for payload in (None, {}, {"autoMode": {"soft_deny": []}}):
+        legacy = rules.legacy_soft_deny[0]
+        for payload in (
+            None,
+            {},
+            {"autoMode": {"soft_deny": []}},
+            {
+                "env": {"TOKEN": "boundary-secret"},
+                "autoMode": {"soft_deny": [legacy], "hard_deny": [legacy, legacy]},
+            },
+        ):
             store = FakeReadOnlyStore(payload)
-            DiagnoseSettings(store, rules).execute()
+            diagnosis = DiagnoseSettings(store, rules).execute()
             self.assertEqual(0, store.write_calls)
+            if payload and "hard_deny" in payload.get("autoMode", {}):
+                self.assertEqual(1, diagnosis.hard_stale)
 
     def test_settings_writer_only_referenced_from_explicit_sync_and_setup_cli_paths(self) -> None:
         allowed_files = {
@@ -138,7 +166,7 @@ class SettingsBoundaryTest(unittest.TestCase):
             PLUGIN_ROOT / "adapters" / "settings_cli.py",
             PLUGIN_ROOT / "adapters" / "setup_cli.py",
         }
-        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap", "review")
+        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap", "review", "delegation")
         for folder in scan_roots:
             for py_file in (PLUGIN_ROOT / folder).rglob("*.py"):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -168,7 +196,7 @@ class SettingsBoundaryTest(unittest.TestCase):
     def test_bootstrap_init_and_all_hooks_never_reference_user_settings_writer(self) -> None:
         targets = list((PLUGIN_ROOT / "bootstrap").rglob("*.py"))
         targets.extend((PLUGIN_ROOT / "adapters").glob("init_*.py"))
-        for name in ("pretooluse.py", "sessionstart.py", "posttooluse.py"):
+        for name in ("pretooluse.py", "agent_pretooluse.py", "sessionstart.py", "posttooluse.py"):
             targets.append(PLUGIN_ROOT / "adapters" / name)
         targets.extend((PLUGIN_ROOT / "hooks").rglob("*.py"))
 
@@ -234,6 +262,11 @@ class SettingsBoundaryTest(unittest.TestCase):
         self.assertNotIn("/tmp/sagittarius-notes", text)
         self.assertNotIn("/ordo-src", text)
         self.assertFalse((PLUGIN_ROOT / "rules" / "settings-rules.json").exists())
+        parsed = json.loads(text)
+        self.assertEqual(
+            ["soft_deny", "hard_deny", "permissions_deny", "legacy_soft_deny"],
+            list(parsed.keys()),
+        )
 
 
 if __name__ == "__main__":
