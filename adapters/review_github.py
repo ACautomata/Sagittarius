@@ -25,7 +25,7 @@ from review.model import (
 
 PR_VIEW_FIELDS = (
     "number,url,state,isDraft,headRefName,headRefOid,baseRefName,"
-    "headRepositoryNameWithOwner,isCrossRepository,labels,mergeable,mergeStateStatus,"
+    "headRepositoryNameWithOwner,headRepository,headRepositoryOwner,isCrossRepository,labels,mergeable,mergeStateStatus,"
     "reviewDecision,reviews,body"
 )
 
@@ -75,10 +75,7 @@ class GhReviewGateway:
         )
         reviews_raw = data.get("reviews") if isinstance(data.get("reviews"), list) else []
         reviews = tuple(self._review_summary(r) for r in reviews_raw if isinstance(r, dict))
-        head_repo_raw = data.get("headRepositoryNameWithOwner")
-        head_repo = str(head_repo_raw) if isinstance(head_repo_raw, str) else ""
-        if not head_repo and isinstance(data.get("headRepository"), dict):
-            head_repo = str(data["headRepository"].get("nameWithOwner") or "")
+        head_repo = self._head_repo_slug(data, repo)
         number_raw = data.get("number")
         number = int(number_raw) if type(number_raw) is int else 0
         return ReviewPr(
@@ -337,6 +334,27 @@ class GhReviewGateway:
         if "resource not accessible" in lowered:
             return ReviewPortError(operation, detail_text, status_code=403)
         return ReviewPortError(operation, detail_text, status_code=None)
+
+    @staticmethod
+    def _head_repo_slug(data: dict[str, Any], default_repo: str) -> str:
+        candidates: list[str] = []
+        hr_obj = data.get("headRepository")
+        ho_obj = data.get("headRepositoryOwner")
+        if isinstance(ho_obj, dict) and isinstance(hr_obj, dict):
+            login = ho_obj.get("login")
+            name = hr_obj.get("name")
+            if isinstance(login, str) and login and isinstance(name, str) and name:
+                candidates.append(f"{login}/{name}")
+        for raw in (
+            data.get("headRepositoryNameWithOwner"),
+            hr_obj.get("nameWithOwner") if isinstance(hr_obj, dict) else None,
+        ):
+            if isinstance(raw, str) and raw:
+                candidates.append(raw)
+        if candidates:
+            first = candidates[0]
+            return first if all(c.lower() == first.lower() for c in candidates) else ""
+        return default_repo
 
     @staticmethod
     def _review_summary(item: dict[str, Any]) -> ReviewSummary:

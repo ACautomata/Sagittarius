@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from review.model import (
     ALWAYS_COMMAND,
     STOP_COMMAND,
+    AutoDetectPolicy,
+    AutoRegisterQuery,
+    AutoRegisterReport,
     PrepareGateFacts,
     PrepareQuery,
     PrepareReport,
@@ -41,6 +45,7 @@ from review.model import (
     LoopStoreSnapshot,
     PauseReason,
     ReviewAssetInfo,
+    ReviewError,
     ReviewIdentity,
     ReviewLedger,
     ReviewLoop,
@@ -1511,3 +1516,371 @@ class WaitReviewLoop:
             l for l in snap.loops if l.session_id == query.session_id and l.occupies_slot
         ]
         return owned_loops[0] if len(owned_loops) == 1 else None
+
+
+class AutoRegisterReviewLoop:
+    """Auto-detect `gh pr create` registration orchestrating cross-check, slot, subscription, and wait."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        secret_gate: SecretGatePort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        locks: WaitLockPort,
+        policy: AutoDetectPolicy | None = None,
+        subscription: EnsureReviewSubscription | None = None,
+        waiter: WaitReviewLoop | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.secret_gate = secret_gate
+        self.assets = assets
+        self.clock = clock
+        self.locks = locks
+        self.policy = policy or AutoDetectPolicy()
+        self.subscription = subscription or EnsureReviewSubscription(
+            store, github, clock, sleeper, self.policy.attach_rules
+        )
+        self.waiter = waiter or WaitReviewLoop(
+            store, github, git, clock, sleeper, locks, self.policy.wait_policy
+        )
+
+    def execute(self, query: AutoRegisterQuery) -> AutoRegisterReport:
+        session_id = query.session_id.strip()
+        if not session_id:
+            return AutoRegisterReport(exit_code=0)
+        url_parts = self.policy.pr_url_parts(query.pr_url)
+        if url_parts is None:
+            return AutoRegisterReport(exit_code=0)
+        url_repo, url_number = url_parts
+
+        if query.option_repo is not None:
+            norm_option = self.policy.normalize_repo_option(query.option_repo)
+            if norm_option is None or norm_option.lower() != url_repo.lower():
+                return AutoRegisterReport(exit_code=0)
+
+        start_candidates: list[Path] = []
+        for candidate_start in (query.start, query.fallback_start):
+            if candidate_start is None:
+                continue
+            resolved_start = candidate_start.expanduser().resolve()
+            if resolved_start not in start_candidates:
+                start_candidates.append(resolved_start)
+        origin_entries: list[tuple[Path, str]] = []
+        try:
+            for candidate_start in start_candidates:
+                if not candidate_start.is_dir():
+                    continue
+                root = self.git.top_level(candidate_start)
+                if root is None or any(r == root for r, _ in origin_entries):
+                    continue
+                origin_repo = self.policy.attach_rules.resolve_repo(self.git.remote_urls(root))
+                if origin_repo:
+                    origin_entries.append((root, origin_repo))
+        except ReviewPortError:
+            return AutoRegisterReport(exit_code=0)
+        matched_roots = [(r, o) for (r, o) in origin_entries if o.lower() == url_repo.lower()]
+        if not matched_roots:
+            if origin_entries:
+                return AutoRegisterReport(
+                    exit_code=0,
+                    notice=(
+                        f"Sagittarius 自动评审不接管跨仓库 PR：PR URL 所属仓库 {url_repo} 与本地 origin 仓库 {origin_entries[0][1]} 不一致"
+                        "（非同仓库非 fork 边界），本次未登记、未发订阅评论或 label。"
+                    ),
+                )
+            return AutoRegisterReport(exit_code=0)
+
+        try:
+            if self.secret_gate.is_secret_disabled(url_repo):
+                return AutoRegisterReport(exit_code=0, notice=self.policy.secret_disabled_notice(url_repo))
+        except Exception:
+            return AutoRegisterReport(exit_code=0)
+
+        reg_key = f"{session_id}#pr-auto-register"
+        try:
+            acquired = self.locks.acquire(reg_key)
+        except ReviewPortError:
+            return AutoRegisterReport(exit_code=0)
+        if not acquired:
+            return AutoRegisterReport(exit_code=0)
+        try:
+            report = self._register_locked(query, session_id, matched_roots, url_repo, url_number)
+        finally:
+            self.locks.release(reg_key)
+
+        if report.start_wait and report.exit_code == 0:
+            try:
+                wait_report = self.waiter.execute(
+                    WaitQuery(
+                        start=Path(report.worktree) if report.worktree else matched_roots[0][0],
+                        selector=report.pr_url,
+                        session_id=session_id,
+                    )
+                )
+            except (ReviewError, OSError):
+                self.pause_for_safety(session_id)
+                return AutoRegisterReport(exit_code=0, session_id=session_id)
+            code = 2 if wait_report.exit_code == 2 else 0
+            return AutoRegisterReport(
+                exit_code=code,
+                stderr_lines=wait_report.stderr_lines if code == 2 else (),
+                loop_status=report.loop_status,
+                pr_number=report.pr_number,
+                pr_url=report.pr_url,
+                head_sha=report.head_sha,
+                worktree=report.worktree,
+                session_id=session_id,
+                registered=report.registered,
+                start_wait=False,
+            )
+        return report
+
+    def pause_for_safety(self, session_id: str) -> None:
+        clean = (session_id or "").strip()
+        if not clean:
+            return
+        try:
+            snap = self.store.snapshot()
+        except Exception:
+            return
+        now = self.clock.now()
+        for loop in snap.loops:
+            if loop.session_id != clean or loop.is_terminal or loop.status == LoopStatus.PAUSED:
+                continue
+            try:
+                if loop.pause(PauseReason.INTERNAL_ERROR, now):
+                    self.store.save_loop(loop)
+            except Exception:
+                continue
+
+    def _register_locked(
+        self,
+        query: AutoRegisterQuery,
+        session_id: str,
+        matched_roots: list[tuple[Path, str]],
+        url_repo: str,
+        url_number: int,
+    ) -> AutoRegisterReport:
+        try:
+            snap = self.store.snapshot()
+        except (ReviewError, ReviewPortError):
+            return AutoRegisterReport(exit_code=0, session_id=session_id)
+
+        tool_use_id = query.tool_use_id.strip()
+        if tool_use_id and any(
+            l.session_id == session_id and tool_use_id in l.processed_tool_use_ids for l in snap.loops
+        ):
+            return AutoRegisterReport(exit_code=0, session_id=session_id)
+
+        candidates = [
+            l for l in snap.loops
+            if l.session_id == session_id and l.pr_number == url_number and l.repo.lower() == url_repo.lower()
+        ]
+        existing = max(candidates, key=lambda l: l.updated_at) if candidates else None
+
+        others_map: dict[str, ReviewLoop] = {
+            l.loop_key: l
+            for l in snap.loops
+            if l.session_id == session_id and l.occupies_slot and (existing is None or l.loop_key != existing.loop_key)
+        }
+        owner = snap.owner_loop(session_id)
+        if (
+            owner is not None
+            and owner.occupies_slot
+            and (existing is None or owner.loop_key != existing.loop_key)
+        ):
+            others_map[owner.loop_key] = owner
+        if others_map:
+            holder = sorted(others_map.values(), key=lambda l: l.updated_at, reverse=True)[0]
+            return AutoRegisterReport(
+                exit_code=0,
+                notice=self.policy.slot_occupied_notice(holder, query.pr_url),
+                loop_status=holder.status.value,
+                pr_number=holder.pr_number,
+                pr_url=holder.pr_url,
+                session_id=session_id,
+            )
+
+        if existing is not None:
+            return AutoRegisterReport(
+                exit_code=0,
+                loop_status=existing.status.value,
+                pr_number=existing.pr_number,
+                pr_url=existing.pr_url,
+                head_sha=existing.head_sha,
+                worktree=existing.worktree,
+                session_id=session_id,
+            )
+
+        try:
+            pr = self.github.pull_request(url_repo, query.pr_url)
+        except ReviewPortError:
+            return AutoRegisterReport(exit_code=0, session_id=session_id)
+
+        chosen: tuple[Path, str | None] | None = None
+        first_rejection_notice = ""
+        for root, origin_repo in matched_roots:
+            current_branch = self.git.current_branch(root)
+            local_head = self.git.head_sha(root)
+            facts = BranchMappingFacts(
+                local_branch=current_branch,
+                local_head=local_head,
+                upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+                upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+                remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+            )
+            verdict = self.policy.cross_check(
+                pr, url_repo, origin_repo, query.pr_url, facts, query.base_arg
+            )
+            if verdict.allowed:
+                chosen = (root, current_branch)
+                break
+            if not first_rejection_notice and verdict.notice:
+                first_rejection_notice = verdict.notice
+        if chosen is None:
+            return AutoRegisterReport(
+                exit_code=0, notice=first_rejection_notice, session_id=session_id
+            )
+        root, current_branch = chosen
+
+        now = self.clock.now()
+        local_branch = current_branch or pr.head_branch
+        snapshot = self._snapshot_or_none(pr, url_repo)
+        loop = ReviewLoop.for_attach(
+            session_id, url_repo, str(root), pr, local_branch, now, snapshot, query.agent_id.strip()
+        )
+        if tool_use_id:
+            loop.record_tool_use(tool_use_id)
+        try:
+            self.store.save_loop(loop)
+        except (ReviewError, OSError):
+            return AutoRegisterReport(exit_code=0, session_id=session_id)
+
+        if pr.is_draft:
+            return AutoRegisterReport(
+                exit_code=0,
+                loop_status=loop.status.value,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                head_sha=pr.head_sha,
+                worktree=str(root),
+                session_id=session_id,
+                registered=True,
+                start_wait=False,
+            )
+
+        try:
+            identity = self.github.check_auth()
+            viewer_role = self.github.viewer_permission(url_repo, identity.viewer_login)
+        except ReviewPortError as exc:
+            if exc.status_code in (401, 403):
+                loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+                try:
+                    self.store.save_loop(loop)
+                except ReviewError:
+                    return AutoRegisterReport(exit_code=0, session_id=session_id)
+                return self._pause_wake_report(loop, f"gh 认证/权限只读核对失败: {exc}")
+            return AutoRegisterReport(
+                exit_code=0, loop_status=loop.status.value, pr_number=pr.number, session_id=session_id
+            )
+
+        try:
+            outcome = self.subscription.execute(loop, viewer_role)
+            fresh = self.store.snapshot().loop_by_key(loop.loop_key) or loop
+        except (ReviewError, OSError):
+            return AutoRegisterReport(
+                exit_code=0, loop_status=loop.status.value, pr_number=pr.number, session_id=session_id
+            )
+        loop = fresh
+        if loop.status == LoopStatus.PAUSED:
+            report = self._pause_wake_report(loop, outcome.reason)
+            report_registered = outcome.established or loop.pause_reason == PauseReason.COMMAND_PERMISSION_DENIED
+            return AutoRegisterReport(
+                exit_code=report.exit_code,
+                stderr_lines=report.stderr_lines,
+                loop_status=loop.status.value,
+                pr_number=loop.pr_number,
+                pr_url=loop.pr_url,
+                head_sha=loop.head_sha,
+                worktree=loop.worktree,
+                session_id=session_id,
+                registered=report_registered,
+                start_wait=False,
+            )
+        return AutoRegisterReport(
+            exit_code=0,
+            loop_status=loop.status.value,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            head_sha=pr.head_sha,
+            worktree=str(root),
+            session_id=session_id,
+            registered=True,
+            start_wait=outcome.established and loop.can_watch,
+        )
+
+    def _pause_wake_report(self, loop: ReviewLoop, detail: str) -> AutoRegisterReport:
+        if not loop.should_notify_pause() or loop.pause_reason is None:
+            return AutoRegisterReport(exit_code=0, loop_status=loop.status.value, session_id=loop.session_id)
+        now = self.clock.now()
+        loop.mark_pause_notified(loop.pause_reason, now)
+        try:
+            self.store.save_loop(loop)
+        except (ReviewError, OSError):
+            return AutoRegisterReport(exit_code=0, loop_status=loop.status.value, session_id=loop.session_id)
+        decision = WaitDecision(
+            WaitActionKind.WAKE_PAUSE,
+            persist=True,
+            pause_reason=loop.pause_reason,
+            notify_pause=True,
+            detail=detail or loop.pause_reason.label_zh(),
+        )
+        overview = self._overview_lines(loop)
+        lines = self.policy.wait_policy.pause_wake_lines(loop, decision, overview)
+        return AutoRegisterReport(
+            exit_code=2,
+            stderr_lines=tuple(lines),
+            loop_status=loop.status.value,
+            pr_number=loop.pr_number,
+            pr_url=loop.pr_url,
+            head_sha=loop.head_sha,
+            worktree=loop.worktree,
+            session_id=loop.session_id,
+        )
+
+    def _overview_lines(self, loop: ReviewLoop) -> list[str]:
+        try:
+            pr = self.github.pull_request(loop.repo, str(loop.pr_number))
+            checks = self.github.pr_checks(loop.repo, loop.pr_number)
+            identity = self.github.review_identity(loop.repo)
+            comments = self.github.issue_comments(loop.repo, loop.pr_number)
+            ledger = LedgerCodec().decode_from_comments(comments, identity)
+            threads = self.github.review_threads(loop.repo, loop.pr_number)
+            activity = self.policy.wait_policy.review_policy.activity_overview(pr.reviews, threads, identity)
+            return self.policy.wait_policy.merge_overview_summary(pr, ledger, checks, activity)
+        except (ReviewError, OSError):
+            return [
+                f"AI 评审收敛概况: 暂停时未读取最新 Ledger（本地游标 round={loop.cursor_round}）",
+                "PR 可合并概况: 暂停详情见上（普通 CI 失败与人工意见仅列出、不自动修复）",
+            ]
+
+    def _snapshot_or_none(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot | None:
+        try:
+            info: ReviewAssetInfo = self.assets.info()
+            rules = self.policy.attach_rules.review_policy
+            model_var = info.review_model_variable or rules.model_variable_name
+            override = self.github.repo_variable(target_repo, model_var)
+            rules_text = self.github.file_text(target_repo, pr.base_branch, rules.rules_file_name)
+            if rules_text is None:
+                default_branch = self.github.default_branch(target_repo)
+                if default_branch and default_branch != pr.base_branch:
+                    rules_text = self.github.file_text(target_repo, default_branch, rules.rules_file_name)
+            return self.policy.attach_rules.build_snapshot(info, override, rules_text)
+        except (ReviewError, OSError):
+            return None
