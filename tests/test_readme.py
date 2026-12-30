@@ -84,6 +84,56 @@ class ReadmeDocumentationTest(unittest.TestCase):
             self.assertIn(phrase, self.text, phrase)
         self.assertIn(".github/sagittarius/gitflow.toml", self.text)
 
+    def test_agent_pretooluse_gate_and_delegation_package_documented(self) -> None:
+        for phrase in (
+            "Agent isolation gate (PreToolUse, matcher `Agent`)",
+            "hooks/agent_pretooluse.py",
+            "`subagent_type`",
+            "`name`",
+            "`description`",
+            "`prompt`",
+            "`model`",
+            "capability-based",
+            "read-only whitelist",
+            "write-capable",
+            "`Bash` counts as write",
+            "`disallowedTools`",
+            "`Read`",
+            "`NotebookEdit`",
+            "unknown custom subagent types",
+            ".claude/agents",
+            "plugins/cache",
+            "`installed_plugins.json`",
+            "`memory: user|project|local`",
+            "namespace",
+            "isolation=\"worktree\"",
+            "`remote`",
+            "fail-open",
+            "permissionDecision",
+            "permissionDecisionReason",
+            "hookSpecificOutput",
+            "ensure_ascii=False",
+            "`0`",
+            "`delegation`",
+            "no `repository`",
+        ):
+            self.assertIn(phrase, self.text, phrase)
+        self.assertIn("does not write `CLAUDE_PLUGIN_DATA`", self.text)
+        for banned in ("RoleCategory", "`read_only`", "`merger`", "`implementer`"):
+            section = self.text.split("### Agent isolation gate", 1)[1].split("\n---", 1)[0]
+            self.assertNotIn(banned, section)
+
+    def test_bash_tools_specifier_and_disallowed_tools_distinction_documented(self) -> None:
+        section = self.text.split("### Agent isolation gate", 1)[1].split("\n---", 1)[0]
+        for phrase in (
+            "`Bash` counts as write",
+            "`disallowedTools`",
+            "removes the whole `Bash` tool",
+            "`permissions.deny`",
+        ):
+            self.assertIn(phrase, section, phrase)
+        self.assertNotIn("partial command restrictions", section)
+
     def test_ai_review_secret_gate_readonly_and_supply_chain_risk_docs(self) -> None:
         for phrase in (
             ".github/workflows/claude-review.yml",
@@ -134,6 +184,9 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "Worktree Isolation",
             "File Write Roots",
             '"$defaults"',
+            "7 `soft_deny` + 1 `hard_deny`",
+            "13 `permissions.deny`",
+            "18-entry legacy whitelist",
             "17",
             "cmake",
             "CTest",
@@ -159,6 +212,68 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "CronList",
         ):
             self.assertIn(tool, self.text, tool)
+
+    def test_dual_array_legacy_cleanup_and_remove_and_doctor_docs(self) -> None:
+        guarantee = self.text.split("### Merge, cleanup, and write guarantees", 1)[1].split(
+            "\n## ", 1
+        )[0]
+        self.assertIn("both `autoMode.soft_deny` and `autoMode.hard_deny`", guarantee)
+        self.assertIn("18-entry legacy whitelist", guarantee)
+        self.assertIn("legacy occurrences", guarantee)
+        self.assertIn("legacy_soft_deny", guarantee)
+        sync_skill = (PLUGIN_ROOT / "skills" / "sync" / "SKILL.md").read_text(encoding="utf-8")
+        hard_bullet = next(
+            line for line in sync_skill.splitlines() if line.startswith("- `autoMode.hard_deny`")
+        )
+        self.assertIn("18", hard_bullet)
+        self.assertIn("白名单", hard_bullet)
+        self.assertIn("File Write Roots", hard_bullet)
+        self.assertIn("7+1+13", sync_skill)
+        self.assertIn("legacy_soft_deny", sync_skill)
+        setup_skill = (PLUGIN_ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("1 条 `autoMode.hard_deny`", setup_skill)
+        self.assertIn("18 条", setup_skill)
+        doctor_skill = (PLUGIN_ROOT / "skills" / "doctor" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("hard_deny", doctor_skill)
+        self.assertIn("待清理旧条目", doctor_skill)
+        self.assertIn("18 条 legacy 白名单", doctor_skill)
+
+    def test_worktree_isolation_retirement_and_upgrade_order_documented(self) -> None:
+        hard_section = self.text.split("### `autoMode.hard_deny`", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("File Write Roots", hard_section)
+        self.assertNotIn("Worktree Isolation", hard_section)
+
+        for phrase in (
+            "7 `soft_deny`",
+            "1 `hard_deny`",
+            "13 `permissions.deny`",
+            "18",
+            "legacy_soft_deny",
+            "`Worktree Isolation`",
+            "Update the plugin first",
+            "Immediately run `/sagittarius:sync` explicitly",
+            "Verify with `/sagittarius:doctor`",
+            "已全部同步",
+            "deterministic Agent PreToolUse hook",
+            "`setup`",
+            "Stage 2",
+            "before Step 2",
+            "whether in `hard_deny` or manually moved to `soft_deny`",
+            "never remove",
+        ):
+            self.assertIn(phrase, self.text, phrase)
+
+        sync_section = self.text.split("### 5. `/sagittarius:sync`", 1)[1].split("### 6.", 1)[0]
+        for phrase in (
+            "7+1+13",
+            "18-entry legacy whitelist",
+            "`/sagittarius:sync`",
+            "`/sagittarius:doctor`",
+            "before Step 2",
+            "whether in `hard_deny` or manually moved to `soft_deny`",
+            "never remove",
+        ):
+            self.assertIn(phrase, sync_section, phrase)
 
     def test_uninstall_order_and_development_self_checks(self) -> None:
         remove_pos = self.text.index("/sagittarius:sync remove")

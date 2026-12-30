@@ -41,7 +41,7 @@ from bootstrap.use_case import LocalInitProbe
 from pythonlint.repository import CommandResult
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-INNER_PACKAGES = ("gitflow", "pythonlint", "settings", "bootstrap", "review")
+INNER_PACKAGES = ("gitflow", "pythonlint", "settings", "bootstrap", "review", "delegation")
 
 
 class StaticPolicyGuard:
@@ -112,10 +112,16 @@ class InnerPackageBoundaryTest(unittest.TestCase):
         self.assertEqual([], offenders)
 
     def test_review_inner_package_never_imports_adapters_or_third_party(self) -> None:
+        self.assert_inner_package_uses_only_stdlib_and_itself("review")
+
+    def test_delegation_inner_package_uses_only_stdlib_and_itself(self) -> None:
+        self.assert_inner_package_uses_only_stdlib_and_itself("delegation")
+
+    def assert_inner_package_uses_only_stdlib_and_itself(self, package: str) -> None:
         stdlib_names = set(sys.stdlib_module_names)
-        allowed_roots = stdlib_names | {"review", "__future__"}
+        allowed_roots = stdlib_names | {package, "__future__"}
         offenders: list[str] = []
-        for py_file in sorted((PLUGIN_ROOT / "review").glob("*.py")):
+        for py_file in sorted((PLUGIN_ROOT / package).glob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 roots: list[str] = []
@@ -139,7 +145,7 @@ class InnerPackageBoundaryTest(unittest.TestCase):
             "RuleContextCodec",
             "GitFlowRules",
         }
-        targets = ("init_git.py", "sessionstart.py", "posttooluse.py", "init_guard.py")
+        targets = ("init_git.py", "sessionstart.py", "posttooluse.py", "init_guard.py", "agent_pretooluse.py")
         problems: list[str] = []
         for name in targets:
             path = PLUGIN_ROOT / "adapters" / name

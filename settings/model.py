@@ -10,9 +10,9 @@ from typing import Any
 
 DEFAULTS_MARKER = "$defaults"
 EXPECTED_SOFT_COUNT = 7
-EXPECTED_HARD_COUNT = 2
+EXPECTED_HARD_COUNT = 1
 EXPECTED_PERMISSIONS_COUNT = 13
-EXPECTED_LEGACY_COUNT = 17
+EXPECTED_LEGACY_COUNT = 18
 
 
 class SettingsError(Exception):
@@ -21,7 +21,11 @@ class SettingsError(Exception):
 
 @dataclass(frozen=True)
 class SettingsRuleSet:
-    """Validated, immutable bundle of plugin rules and exact legacy cleanup whitelist."""
+    """Validated, immutable bundle of plugin rules and exact legacy cleanup whitelist.
+
+    ``legacy_soft_deny`` keeps its historical key name but serves as the shared exact
+    cleanup whitelist for both ``autoMode.soft_deny`` and ``autoMode.hard_deny``.
+    """
 
     soft_deny: tuple[str, ...]
     hard_deny: tuple[str, ...]
@@ -85,6 +89,7 @@ class SettingsDiagnosis:
     soft_missing: int
     soft_stale: int
     hard_missing: int
+    hard_stale: int
     permissions_missing: int
 
     @classmethod
@@ -94,6 +99,7 @@ class SettingsDiagnosis:
             soft_missing=0,
             soft_stale=0,
             hard_missing=0,
+            hard_stale=0,
             permissions_missing=0,
         )
 
@@ -104,6 +110,7 @@ class SettingsDiagnosis:
             and self.soft_missing == 0
             and self.soft_stale == 0
             and self.hard_missing == 0
+            and self.hard_stale == 0
             and self.permissions_missing == 0
         )
 
@@ -114,19 +121,16 @@ class SettingsDiagnosis:
                 "建议运行 /sagittarius:sync 同步 Sagittarius 权限规则。",
             ]
         lines = [f"用户 settings：{path}"]
-        if self.soft_missing == 0 and self.soft_stale == 0:
-            lines.append("autoMode.soft_deny: 已全部同步")
-        else:
-            parts: list[str] = []
-            if self.soft_missing:
-                parts.append(f"缺少 {self.soft_missing} 条")
-            if self.soft_stale:
-                parts.append(f"存在 {self.soft_stale} 条待清理旧条目")
-            lines.append(f"autoMode.soft_deny: {' / '.join(parts)}")
-        if self.hard_missing == 0:
-            lines.append("autoMode.hard_deny: 已全部同步")
-        else:
-            lines.append(f"autoMode.hard_deny: 缺少 {self.hard_missing} 条")
+        lines.append(
+            self._format_auto_deny_line(
+                "autoMode.soft_deny", self.soft_missing, self.soft_stale
+            )
+        )
+        lines.append(
+            self._format_auto_deny_line(
+                "autoMode.hard_deny", self.hard_missing, self.hard_stale
+            )
+        )
         if self.permissions_missing == 0:
             lines.append("permissions.deny: 已全部同步")
         else:
@@ -134,6 +138,16 @@ class SettingsDiagnosis:
         if not self.fully_synced:
             lines.append("建议运行 /sagittarius:sync 完成同步并清理旧条目。")
         return lines
+
+    def _format_auto_deny_line(self, label: str, missing: int, stale: int) -> str:
+        if missing == 0 and stale == 0:
+            return f"{label}: 已全部同步"
+        parts: list[str] = []
+        if missing:
+            parts.append(f"缺少 {missing} 条")
+        if stale:
+            parts.append(f"存在 {stale} 条待清理旧条目")
+        return f"{label}: {' / '.join(parts)}"
 
 
 class SettingsDocument:
@@ -158,11 +172,11 @@ class SettingsDocument:
         hard_existing = auto.get("hard_deny")
         perm_existing = perm.get("deny")
 
-        soft_list, soft_added, legacy_removed = self._merge_list(
+        soft_list, soft_added, soft_legacy_removed = self._merge_list(
             soft_existing, self.rules.soft_deny, True, self.rules.legacy_soft_deny
         )
-        hard_list, hard_added, _ = self._merge_list(
-            hard_existing, self.rules.hard_deny, True, ()
+        hard_list, hard_added, hard_legacy_removed = self._merge_list(
+            hard_existing, self.rules.hard_deny, True, self.rules.legacy_soft_deny
         )
         perm_list, perm_added, _ = self._merge_list(
             perm_existing, self.rules.permissions_deny, False, ()
@@ -179,7 +193,7 @@ class SettingsDocument:
             soft_added=soft_added,
             hard_added=hard_added,
             permissions_added=perm_added,
-            legacy_removed=legacy_removed,
+            legacy_removed=soft_legacy_removed + hard_legacy_removed,
             removed=0,
         )
 
@@ -188,8 +202,10 @@ class SettingsDocument:
         auto = self._settings.get("autoMode")
         if isinstance(auto, dict):
             updated_auto = dict(auto)
-            removed += self._strip_existing(updated_auto, "soft_deny", self.rules.soft_deny)
-            removed += self._strip_existing(updated_auto, "hard_deny", self.rules.hard_deny)
+            soft_targets = self.rules.soft_deny + self.rules.legacy_soft_deny
+            hard_targets = self.rules.hard_deny + self.rules.legacy_soft_deny
+            removed += self._strip_existing(updated_auto, "soft_deny", soft_targets)
+            removed += self._strip_existing(updated_auto, "hard_deny", hard_targets)
             self._settings["autoMode"] = updated_auto
         perm = self._settings.get("permissions")
         if isinstance(perm, dict):
@@ -231,6 +247,7 @@ class SettingsDocument:
             soft_missing=sum(1 for rule in self.rules.soft_deny if rule not in soft_set),
             soft_stale=sum(1 for rule in self.rules.legacy_soft_deny if rule in soft_set),
             hard_missing=sum(1 for rule in self.rules.hard_deny if rule not in hard_set),
+            hard_stale=sum(1 for rule in self.rules.legacy_soft_deny if rule in hard_set),
             permissions_missing=sum(
                 1 for tool in self.rules.permissions_deny if tool not in deny_set
             ),

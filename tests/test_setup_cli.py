@@ -115,6 +115,70 @@ class SetupCliUnitOrderTest(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertEqual([], events)
 
+    def test_stage1_cleans_legacy_from_both_arrays_and_reports_total(self) -> None:
+        rules = SettingsRulesLoader().load()
+        legacy_a = rules.legacy_soft_deny[0]
+        legacy_b = rules.legacy_soft_deny[1]
+        events: list[str] = []
+        store = RecordingSettingsStore(
+            {
+                "env": {"SECRET": "SETUP_SECRET_NOT_PRINTED"},
+                "autoMode": {
+                    "soft_deny": [DEFAULTS_MARKER, legacy_a, "keep-soft"],
+                    "hard_deny": [legacy_a, legacy_b, legacy_b, "keep-hard"],
+                },
+            },
+            events,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = SetupCli(
+                store=store, initializer=RecordingRepositoryInitializer(events)
+            ).execute(argparse.Namespace(root=None, timeout=600, confirm_master=False))
+        self.assertEqual(0, code, out.getvalue())
+        self.assertEqual(["settings.read", "settings.write", "init.execute"], events)
+        self.assertIn("精确清理旧规则 4 条", out.getvalue())
+        self.assertNotIn("SETUP_SECRET_NOT_PRINTED", out.getvalue())
+        assert store.payload is not None
+        soft = store.payload["autoMode"]["soft_deny"]
+        hard = store.payload["autoMode"]["hard_deny"]
+        self.assertNotIn(legacy_a, soft)
+        self.assertNotIn(legacy_a, hard)
+        self.assertNotIn(legacy_b, hard)
+        self.assertEqual([DEFAULTS_MARKER, "keep-soft", *rules.soft_deny], soft)
+        self.assertEqual(["keep-hard", *rules.hard_deny], hard)
+
+    def test_stage1_removes_retired_worktree_rule_from_hard_and_soft(self) -> None:
+        rules = SettingsRulesLoader().load()
+        retired = rules.legacy_soft_deny[-1]
+        self.assertTrue(retired.startswith("Worktree Isolation: "))
+        self.assertNotIn(retired, rules.hard_deny)
+        events: list[str] = []
+        store = RecordingSettingsStore(
+            {
+                "env": {"TOKEN": "STAGE1_RETIRED_SECRET"},
+                "autoMode": {
+                    "soft_deny": [DEFAULTS_MARKER, retired, "keep-soft"],
+                    "hard_deny": [retired, retired, "keep-hard"],
+                },
+            },
+            events,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = SetupCli(
+                store=store, initializer=RecordingRepositoryInitializer(events)
+            ).execute(argparse.Namespace(root=None, timeout=600, confirm_master=False))
+        self.assertEqual(0, code, out.getvalue())
+        self.assertIn("精确清理旧规则 3 条", out.getvalue())
+        self.assertNotIn("STAGE1_RETIRED_SECRET", out.getvalue())
+        assert store.payload is not None
+        soft = store.payload["autoMode"]["soft_deny"]
+        hard = store.payload["autoMode"]["hard_deny"]
+        self.assertNotIn(retired, soft)
+        self.assertNotIn(retired, hard)
+        self.assertEqual(1, hard.count(rules.hard_deny[0]))
+        self.assertEqual(["keep-hard", *rules.hard_deny], hard)
 
 
 class SetupCliIntegrationTest(unittest.TestCase):
@@ -172,7 +236,7 @@ class SetupCliIntegrationTest(unittest.TestCase):
                 "env": {"API_TOKEN": "TOP_SECRET_SETUP_TOKEN"},
                 "autoMode": {
                     "soft_deny": [DEFAULTS_MARKER, legacy, custom_soft],
-                    "hard_deny": [DEFAULTS_MARKER, custom_hard],
+                    "hard_deny": [DEFAULTS_MARKER, legacy, custom_hard],
                 },
                 "permissions": {"allow": ["Read"], "deny": [custom_tool]},
             }
@@ -183,6 +247,7 @@ class SetupCliIntegrationTest(unittest.TestCase):
             first = self.run_setup(sandbox, ["--root", str(sandbox.root)], cwd=other_cwd)
             self.assertEqual(0, first.returncode, first.stderr)
             self.assertIn("阶段 1：用户 settings 同步已完成", first.stdout)
+            self.assertIn("精确清理旧规则 2 条", first.stdout)
             self.assertIn("阶段 2", first.stdout)
             self.assertIn("init 完成", first.stdout)
             self.assertNotIn("TOP_SECRET_SETUP_TOKEN", first.stdout + first.stderr)
