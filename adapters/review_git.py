@@ -1,7 +1,8 @@
-"""Read-only local git adapter for ReviewGitPort."""
+"""Local git adapter for ReviewGitPort and controlled ReviewPublishGitPort."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from pythonlint.repository import CommandRunner
@@ -93,3 +94,76 @@ class LocalReviewGit:
             return None
         text = result.stdout.decode("utf-8", errors="replace").strip()
         return text or None
+
+    def staged_files(self, root: Path) -> tuple[str, ...]:
+        result = self.runner.run(
+            ["git", "--no-optional-locks", "diff", "--cached", "--name-only", "-z"], cwd=root
+        )
+        if result.returncode != 0:
+            raise ReviewPortError("git diff --cached", "无法读取已暂存文件列表")
+        return tuple(
+            item for item in result.stdout.decode("utf-8", errors="surrogateescape").split("\0") if item
+        )
+
+    def has_staged_changes(self, root: Path) -> bool:
+        result = self.runner.run(
+            ["git", "--no-optional-locks", "diff", "--cached", "--quiet", "--exit-code"], cwd=root
+        )
+        if result.returncode == 0:
+            return False
+        if result.returncode == 1:
+            return True
+        raise ReviewPortError("git diff --cached", "无法核对暂存区相对 HEAD 是否有改动")
+
+    def paths_clean(self, root: Path, files: Sequence[str]) -> bool:
+        if not files:
+            return True
+        result = self.runner.run(
+            ["git", "--no-optional-locks", "status", "--porcelain", "--", *[str(f) for f in files]],
+            cwd=root,
+        )
+        if result.returncode != 0:
+            raise ReviewPortError("git status --porcelain", "无法核对显式修复文件状态")
+        return not result.stdout.strip()
+
+    def path_allowed(self, root: Path, rel_path: str) -> bool:
+        root_resolved = root.resolve()
+        candidate = (root_resolved / rel_path).resolve()
+        try:
+            rel_inside = candidate.relative_to(root_resolved)
+        except ValueError:
+            return False
+        if str(rel_inside) in ("", "."):
+            return False
+        if candidate.is_file():
+            return True
+        result = self.runner.run(
+            ["git", "ls-files", "--error-unmatch", "-z", "--", rel_path], cwd=root
+        )
+        return result.returncode == 0 and bool(result.stdout.strip(b"\0"))
+
+    def stage_files(self, root: Path, files: Sequence[str]) -> None:
+        if not files:
+            raise ReviewPortError("git add", "显式修复文件列表为空，拒绝执行 git add")
+        result = self.runner.run(["git", "add", "--", *[str(f) for f in files]], cwd=root)
+        if result.returncode != 0:
+            raise ReviewPortError("git add", result.stderr.decode("utf-8", errors="replace")[:400])
+
+    def commit(self, root: Path, message: str) -> str:
+        result = self.runner.run(["git", "commit", "-m", message], cwd=root)
+        if result.returncode != 0:
+            err = result.stderr.decode("utf-8", errors="replace").strip()[:400]
+            out = result.stdout.decode("utf-8", errors="replace").strip()[:400]
+            raise ReviewPortError("git commit", err or out or "git commit 非零退出")
+        sha = self.head_sha(root)
+        if not sha:
+            raise ReviewPortError("git rev-parse HEAD", "提交后无法解析本地 HEAD")
+        return sha
+
+    def push(self, root: Path, remote: str, refspec: str) -> None:
+        if not refspec.startswith("HEAD:refs/heads/") or refspec.count(":") != 1:
+            raise ReviewPortError("git push", f"拒绝非受控 refspec: {refspec!r}")
+        result = self.runner.run(["git", "push", remote, refspec], cwd=root)
+        if result.returncode != 0:
+            err = result.stderr.decode("utf-8", errors="replace").strip()[:500]
+            raise ReviewPortError("git push", err or f"git push 非零退出 {result.returncode}")

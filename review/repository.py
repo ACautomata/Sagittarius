@@ -7,7 +7,7 @@ third-party dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -22,6 +22,8 @@ from review.model import (
     ReviewPr,
     ReviewThread,
     VerificationProcessResult,
+    WaitQuery,
+    WaitReport,
 )
 
 
@@ -142,3 +144,51 @@ class VerificationProcessPort(Protocol):
         extra_env: Mapping[str, str],
         timeout_seconds: float,
     ) -> VerificationProcessResult: ...
+
+
+class ReviewPublishGitPort(Protocol):
+    """Git workspace gateway for controlled publish (read checks + explicit stage/commit/push only)."""
+
+    def top_level(self, start: Path) -> Path | None: ...
+
+    def current_branch(self, root: Path) -> str | None: ...
+
+    def head_sha(self, root: Path) -> str | None: ...
+
+    def branch_remote(self, root: Path, branch: str) -> str | None: ...
+
+    def branch_merge_ref(self, root: Path, branch: str) -> str | None: ...
+
+    def remote_tracking_sha(self, root: Path, remote_branch: str) -> str | None: ...
+
+    def remote_urls(self, root: Path) -> list[str]: ...
+
+    def staged_files(self, root: Path) -> tuple[str, ...]: ...
+
+    def has_staged_changes(self, root: Path) -> bool: ...
+
+    def paths_clean(self, root: Path, files: Sequence[str]) -> bool: ...
+
+    def path_allowed(self, root: Path, rel_path: str) -> bool: ...
+
+    def stage_files(self, root: Path, files: Sequence[str]) -> None: ...
+
+    def commit(self, root: Path, message: str) -> str: ...
+
+    def push(self, root: Path, remote: str, refspec: str) -> None: ...
+
+
+class PublishGatePort(Protocol):
+    """Commit message, PreToolUse/AST commit gate, and push refspec gate port."""
+
+    def message_violations(self, root: Path, message: str) -> tuple[str, ...]: ...
+
+    def commit_gate_violations(self, root: Path, message: str) -> tuple[str, ...]: ...
+
+    def push_gate_violations(self, root: Path, refspec: str) -> tuple[str, ...]: ...
+
+
+class BoundedWaitPort(Protocol):
+    """Shared bounded review wait use-case entry point reused after a successful push."""
+
+    def execute(self, query: WaitQuery) -> WaitReport: ...

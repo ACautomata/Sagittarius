@@ -12,10 +12,12 @@ from adapters.ci_assets import CiAssetCatalog
 from adapters.process import SubprocessRunner
 from adapters.review_github import GhReviewGateway
 from adapters.review_git import LocalReviewGit
+from adapters.review_publish import ReviewCommitPushGate
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.review_verify import LocalVerificationFiles, LocalVerificationProcess
 from adapters.secret_gate import FileSecretGateStore
+from pythonlint.repository import CommandRunner
 from review.model import (
     AttachQuery,
     AttachStopPolicy,
@@ -23,6 +25,7 @@ from review.model import (
     ReviewPortError,
     ReviewPortErrorKind,
     PrepareQuery,
+    PublishQuery,
     VerifyQuery,
     ReviewUsageError,
     ReviewWaitPolicy,
@@ -36,6 +39,7 @@ from review.use_case import (
     AttachReviewLoop,
     InspectReviewStatus,
     PrepareReviewFix,
+    PublishReviewFix,
     StopReviewLoop,
     VerificationExecutor,
     VerifyReviewFix,
@@ -58,7 +62,7 @@ class TimeSleeper:
 
 
 class ReviewCli:
-    """Configures and executes `review` subcommands (`status`, `attach`/`stop`, `prepare`/`verify`, `wait`)."""
+    """Configures and executes `review` subcommands (`status`, `attach`/`stop`, `prepare`/`verify`/`publish`, `wait`)."""
 
     def __init__(
         self,
@@ -69,6 +73,7 @@ class ReviewCli:
         store: LoopStateStore | None = None,
         wait_lock: WaitLockPort | None = None,
         wait_policy: ReviewWaitPolicy | None = None,
+        runner: CommandRunner | None = None,
     ) -> None:
         self.asset_catalog = asset_catalog
         self.clock = clock or SystemClock()
@@ -77,6 +82,7 @@ class ReviewCli:
         self.store = store
         self.wait_lock = wait_lock
         self.wait_policy = wait_policy
+        self.runner = runner
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
         parser.description = (
@@ -224,6 +230,53 @@ class ReviewCli:
             help="expected wait_generation handoff fence for exact segment continuation",
         )
 
+        publish_parser = sub.add_parser(
+            "publish",
+            help=(
+                "Controlled post-edit sub-step: re-run all gates + native verification, stage ONLY explicit --files, "
+                "at most one Conventional Commit, recheck remote head, push HEAD:refs/heads/<PR head branch>, "
+                "record new head -> watching -> shared bounded wait. Never launches an LLM/agent."
+            ),
+        )
+        publish_parser.add_argument(
+            "selector",
+            nargs="?",
+            default=None,
+            help="optional PR URL or positive PR number (default: loop owned by --session-id)",
+        )
+        publish_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        publish_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+        publish_parser.add_argument(
+            "--files",
+            "--file",
+            dest="files",
+            action="extend",
+            nargs="+",
+            required=True,
+            help="explicit fix file relative paths (space-separated after --files, repeated --files, or comma-separated)",
+        )
+        publish_parser.add_argument(
+            "--message",
+            "-m",
+            dest="message",
+            required=True,
+            help="Conventional Commit message (e.g. 'fix(scope): describe fix', GF201-GF205 compliant)",
+        )
+        publish_parser.add_argument(
+            "--no-wait",
+            dest="no_wait",
+            action="store_true",
+            help="after successful push and transition to watching, skip in-process shared wait segment",
+        )
+
     def execute(self, args: argparse.Namespace) -> int:
         verb = getattr(args, "review_command", None)
         if verb == "status":
@@ -236,6 +289,8 @@ class ReviewCli:
             return self.run_prepare(args)
         if verb == "verify":
             return self.run_verify(args)
+        if verb == "publish":
+            return self.run_publish(args)
         if verb == "wait":
             return self.run_wait(args)
         return 2
@@ -483,4 +538,66 @@ class ReviewCli:
         err_text = report.format_stderr()
         if err_text and report.exit_code == 2:
             print("\n".join(redactor.redact(line) for line in err_text.splitlines()), file=sys.stderr)
+        return report.exit_code
+
+    def run_publish(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = self.runner if self.runner is not None else SubprocessRunner()
+        store = self.store if self.store is not None else FileLoopStateStore.from_environment()
+        github = GhReviewGateway(runner, cwd=start)
+        git = LocalReviewGit(runner)
+        executor = VerificationExecutor(
+            files=LocalVerificationFiles(),
+            process=LocalVerificationProcess(),
+            clock=self.clock,
+            policy=None,
+        )
+        waiter = WaitReviewLoop(
+            store=store,
+            github=github,
+            git=git,
+            clock=self.clock,
+            sleeper=self.sleeper,
+            locks=self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment(),
+            policy=self.wait_policy,
+        )
+        use_case = PublishReviewFix(
+            store=store,
+            github=github,
+            git=git,
+            assets=CiReviewAssets(self.asset_catalog),
+            clock=self.clock,
+            executor=executor,
+            gate=ReviewCommitPushGate(runner),
+            waiter=waiter,
+        )
+        try:
+            report = use_case.execute(
+                PublishQuery(
+                    start=start,
+                    selector=getattr(args, "selector", None),
+                    session_id=session_id,
+                    files=tuple(getattr(args, "files", None) or ()),
+                    message=getattr(args, "message", "") or "",
+                    enter_wait=not bool(getattr(args, "no_wait", False)),
+                )
+            )
+        except ReviewUsageError as exc:
+            print(f"review publish 参数错误: {exc}", file=sys.stderr)
+            return 2
+        except ReviewPortError as exc:
+            print(f"review publish 远端/权限失败: {exc}", file=sys.stderr)
+            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            return 1
+        except ReviewError as exc:
+            print(f"review publish 失败: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"review publish 本地 I/O 失败: {exc}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        print("\n".join(redactor.redact(line) for line in report.format_lines()))
         return report.exit_code
