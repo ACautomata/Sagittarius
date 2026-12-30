@@ -14,6 +14,8 @@ from settings.model import (
 )
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+RETIRED_WORKTREE_RULE = 'Worktree Isolation: spawn an implementer (Agent tool; implementer/feature/refactoring/bug-fix/perf roles or task names) without native isolation="worktree". Implementers run only in native isolated git worktree; mergers may use integration worktree; read-only Explore/plan/research/code-review need none.'
+FILE_WRITE_ROOTS_RULE = "File Write Roots: file write/edit/create/delete/move (Write, Edit, MultiEdit, NotebookEdit; shell >, >>, tee, cp, mv, rm, mkdir, touch, sed -i, dd) outside git repo and metadata, session project (CLAUDE_PROJECT_DIR), linked worktrees from git worktree list, or system temp (/tmp, /private/tmp, /var/tmp, TMPDIR). Reads/listings allowed anywhere."
 
 
 class SettingsRuleSetTest(unittest.TestCase):
@@ -25,11 +27,16 @@ class SettingsRuleSetTest(unittest.TestCase):
 
     def test_bundled_rules_have_expected_counts_and_disjoint_whitelist(self) -> None:
         rules = self.load_rules()
-        self.assertEqual(7, len(rules.soft_deny))
-        self.assertEqual(2, len(rules.hard_deny))
-        self.assertEqual(13, len(rules.permissions_deny))
-        self.assertEqual(17, len(rules.legacy_soft_deny))
-        self.assertFalse(set(rules.legacy_soft_deny) & set(rules.soft_deny))
+        self.assertEqual((7, 1, 13, 18), (
+            len(rules.soft_deny),
+            len(rules.hard_deny),
+            len(rules.permissions_deny),
+            len(rules.legacy_soft_deny),
+        ))
+        current_union = (
+            set(rules.soft_deny) | set(rules.hard_deny) | set(rules.permissions_deny)
+        )
+        self.assertFalse(set(rules.legacy_soft_deny) & current_union)
         self.assertEqual(
             (
                 "EnterPlanMode",
@@ -85,16 +92,49 @@ class SettingsRuleSetTest(unittest.TestCase):
         self.assertIn("importlib.util.find_spec", explicit)
         self.assertIn("sys.modules", explicit)
 
-    def test_hard_deny_rules_are_exact_reference_strings(self) -> None:
+    def test_hard_deny_only_file_write_roots_and_retired_rule_appended_to_legacy(self) -> None:
         rules = self.load_rules()
-        self.assertEqual(
-            'Worktree Isolation: spawn an implementer (Agent tool; implementer/feature/refactoring/bug-fix/perf roles or task names) without native isolation="worktree". Implementers run only in native isolated git worktree; mergers may use integration worktree; read-only Explore/plan/research/code-review need none.',
-            rules.hard_deny[0],
-        )
-        self.assertEqual(
-            "File Write Roots: file write/edit/create/delete/move (Write, Edit, MultiEdit, NotebookEdit; shell >, >>, tee, cp, mv, rm, mkdir, touch, sed -i, dd) outside git repo and metadata, session project (CLAUDE_PROJECT_DIR), linked worktrees from git worktree list, or system temp (/tmp, /private/tmp, /var/tmp, TMPDIR). Reads/listings allowed anywhere.",
-            rules.hard_deny[1],
-        )
+        self.assertEqual((FILE_WRITE_ROOTS_RULE,), rules.hard_deny)
+        self.assertEqual(RETIRED_WORKTREE_RULE, rules.legacy_soft_deny[-1])
+        self.assertEqual(17, len(rules.legacy_soft_deny[:-1]))
+        for current in (rules.soft_deny, rules.hard_deny, rules.permissions_deny):
+            self.assertNotIn(RETIRED_WORKTREE_RULE, current)
+
+    def test_hard_and_legacy_count_and_overlap_validation(self) -> None:
+        rules = self.load_rules()
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=rules.soft_deny,
+                hard_deny=(*rules.hard_deny, "extra-hard-rule"),
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=rules.legacy_soft_deny,
+            )
+        for bad_legacy in (
+            rules.legacy_soft_deny[:17],
+            (*rules.legacy_soft_deny, "extra-legacy-rule"),
+            (rules.legacy_soft_deny[1], *rules.legacy_soft_deny[1:]),
+        ):
+            with self.subTest(size=len(bad_legacy)), self.assertRaises(SettingsError):
+                SettingsRuleSet(
+                    soft_deny=rules.soft_deny,
+                    hard_deny=rules.hard_deny,
+                    permissions_deny=rules.permissions_deny,
+                    legacy_soft_deny=bad_legacy,
+                )
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=rules.soft_deny,
+                hard_deny=rules.hard_deny,
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=(*rules.legacy_soft_deny[:-1], FILE_WRITE_ROOTS_RULE),
+            )
+        with self.assertRaises(SettingsError):
+            SettingsRuleSet(
+                soft_deny=rules.soft_deny,
+                hard_deny=(rules.hard_deny[0], rules.hard_deny[0]),
+                permissions_deny=rules.permissions_deny,
+                legacy_soft_deny=rules.legacy_soft_deny,
+            )
 
     def test_overlapping_whitelist_and_new_rule_is_rejected(self) -> None:
         rules = self.load_rules()
@@ -257,7 +297,89 @@ class SettingsRemoveAndCleanupModelTest(unittest.TestCase):
         )
         return SettingsRuleSet.from_mapping(raw)
 
-    def test_legacy_17_removed_exactly_keeping_pstack_custom_and_prefix_near_match(self) -> None:
+    def test_retired_worktree_rule_migration_matrix_and_exact_counts(self) -> None:
+        rules = self.load_rules()
+        cases = (
+            ("hard-only", [RETIRED_WORKTREE_RULE], [], 1),
+            ("soft-only", [], [RETIRED_WORKTREE_RULE], 1),
+            ("both-soft-duplicated", [RETIRED_WORKTREE_RULE], [RETIRED_WORKTREE_RULE] * 2, 3),
+            ("both-hard-duplicated", [RETIRED_WORKTREE_RULE] * 3, [RETIRED_WORKTREE_RULE], 4),
+        )
+        for label, hard_seed, soft_seed, expected_removed in cases:
+            with self.subTest(case=label):
+                source = {
+                    "autoMode": {
+                        "soft_deny": ["custom-soft", *soft_seed],
+                        "hard_deny": ["custom-hard", *hard_seed],
+                    }
+                }
+                doc = SettingsDocument(source, rules)
+                summary = doc.sync()
+                out = doc.to_mapping()
+                soft = out["autoMode"]["soft_deny"]
+                hard = out["autoMode"]["hard_deny"]
+                self.assertNotIn(RETIRED_WORKTREE_RULE, soft)
+                self.assertNotIn(RETIRED_WORKTREE_RULE, hard)
+                self.assertEqual(expected_removed, summary.legacy_removed)
+                self.assertEqual(1, hard.count(FILE_WRITE_ROOTS_RULE))
+                self.assertEqual(list(rules.hard_deny), hard[-len(rules.hard_deny):])
+                self.assertEqual(list(rules.soft_deny), soft[-len(rules.soft_deny):])
+                self.assertEqual(list(rules.permissions_deny), out["permissions"]["deny"])
+                self.assertTrue(summary.changed)
+                self.assertEqual(0, summary.removed)
+
+    def test_retired_worktree_rule_near_variants_and_hard_defaults_preserved(self) -> None:
+        rules = self.load_rules()
+        near_variants = [
+            f"{RETIRED_WORKTREE_RULE} extra-word",
+            f"{RETIRED_WORKTREE_RULE}.",
+            RETIRED_WORKTREE_RULE.lower(),
+            RETIRED_WORKTREE_RULE.upper(),
+        ]
+        hard_seed = ["custom-a", RETIRED_WORKTREE_RULE, *near_variants, "custom-b"]
+        doc = SettingsDocument(
+            {
+                "autoMode": {
+                    "hard_deny": list(hard_seed),
+                    "soft_deny": [f"{RETIRED_WORKTREE_RULE} extra-word", RETIRED_WORKTREE_RULE],
+                }
+            },
+            rules,
+        )
+        doc.sync()
+        out = doc.to_mapping()
+        hard = out["autoMode"]["hard_deny"]
+        self.assertEqual(["custom-a", *near_variants, "custom-b"], hard[: len(hard) - 1])
+        self.assertEqual([FILE_WRITE_ROOTS_RULE], hard[len(hard) - 1:])
+        self.assertNotIn(DEFAULTS_MARKER, hard)
+        soft = out["autoMode"]["soft_deny"]
+        self.assertEqual(f"{RETIRED_WORKTREE_RULE} extra-word", soft[0])
+        self.assertNotIn(RETIRED_WORKTREE_RULE, soft)
+        self.assertNotIn(DEFAULTS_MARKER, soft)
+
+        fresh = SettingsDocument({"autoMode": {"hard_deny": [DEFAULTS_MARKER, RETIRED_WORKTREE_RULE]}}, rules)
+        fresh.sync()
+        self.assertEqual([DEFAULTS_MARKER, FILE_WRITE_ROOTS_RULE], fresh.to_mapping()["autoMode"]["hard_deny"])
+        missing_lists = SettingsDocument({}, rules)
+        missing_lists.sync()
+        self.assertEqual([DEFAULTS_MARKER, FILE_WRITE_ROOTS_RULE], missing_lists.to_mapping()["autoMode"]["hard_deny"])
+
+    def test_diagnose_retired_rule_moved_between_arrays_still_not_synced(self) -> None:
+        rules = self.load_rules()
+        base = SettingsDocument({}, rules)
+        base.sync()
+        moved = copy.deepcopy(base.to_mapping())
+        moved["autoMode"]["soft_deny"].append(RETIRED_WORKTREE_RULE)
+        diag = SettingsDocument(moved, rules).diagnose()
+        self.assertEqual(1, diag.soft_stale)
+        self.assertEqual(0, diag.hard_stale)
+        self.assertFalse(diag.fully_synced)
+        text = "\n".join(diag.format_lines(Path("/tmp/moved/settings.json")))
+        self.assertIn("autoMode.soft_deny: 存在 1 条待清理旧条目", text)
+        self.assertIn("/sagittarius:sync", text)
+        self.assertNotIn("autoMode.soft_deny: 已全部同步", text)
+
+    def test_legacy_whitelist_removed_exactly_keeping_pstack_custom_and_prefix_near_match(self) -> None:
         pstack = (
             "Subagent Without Assigned Model: Spawning a subagent (Agent tool or pstack team worker) "
             "without an explicit model argument when its role has a concrete model assigned."
@@ -289,7 +411,7 @@ class SettingsRemoveAndCleanupModelTest(unittest.TestCase):
         soft = out["autoMode"]["soft_deny"]
         for legacy in rules.legacy_soft_deny:
             self.assertNotIn(legacy, soft)
-        self.assertEqual(summary.legacy_removed, 17)
+        self.assertEqual(18, summary.legacy_removed)
         self.assertIn(pstack, soft)
         self.assertIn("My custom rule: never remove me.", soft)
         self.assertIn(prefix_near, soft)
@@ -529,6 +651,36 @@ class SettingsValidationModelTest(unittest.TestCase):
             (PLUGIN_ROOT / "config" / "settings-rules.json").read_text(encoding="utf-8")
         )
         return SettingsRuleSet.from_mapping(raw)
+
+    def test_remove_directly_on_unsynced_old_settings_removes_retired_worktree_rule(self) -> None:
+        rules = self.load_rules()
+        for retired_side in ("hard", "soft"):
+            with self.subTest(side=retired_side):
+                soft = [DEFAULTS_MARKER, "keep-soft"]
+                hard = [DEFAULTS_MARKER, "keep-hard"]
+                soft.extend(rules.soft_deny[:2])
+                hard.extend(rules.hard_deny)
+                if retired_side == "hard":
+                    hard.extend([RETIRED_WORKTREE_RULE, RETIRED_WORKTREE_RULE])
+                else:
+                    soft.extend([RETIRED_WORKTREE_RULE, RETIRED_WORKTREE_RULE])
+                source = {
+                    "env": {"SECRET_TOKEN": "REMOVE_RETIRED_SECRET"},
+                    "autoMode": {"soft_deny": soft, "hard_deny": hard},
+                    "permissions": {"deny": list(rules.permissions_deny)},
+                }
+                doc = SettingsDocument(source, rules)
+                summary = doc.remove()
+                out = doc.to_mapping()
+                self.assertTrue(summary.changed)
+                self.assertEqual(0, summary.legacy_removed)
+                self.assertEqual(2 + 1 + len(rules.permissions_deny) + 2, summary.removed)
+                self.assertEqual([DEFAULTS_MARKER, "keep-soft"], out["autoMode"]["soft_deny"])
+                self.assertEqual([DEFAULTS_MARKER, "keep-hard"], out["autoMode"]["hard_deny"])
+                self.assertEqual([], out["permissions"]["deny"])
+                self.assertEqual({"SECRET_TOKEN": "REMOVE_RETIRED_SECRET"}, out["env"])
+                self.assertNotIn("REMOVE_RETIRED_SECRET", repr(summary))
+                self.assertFalse(SettingsDocument(out, rules).remove().changed)
 
     def test_invalid_shapes_raise_settings_error(self) -> None:
         rules = self.load_rules()

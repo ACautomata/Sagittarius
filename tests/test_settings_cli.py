@@ -13,10 +13,10 @@ from settings.model import DEFAULTS_MARKER
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 CLI_PATH = PLUGIN_ROOT / "cli.py"
-HARD_2 = [
-    'Worktree Isolation: spawn an implementer (Agent tool; implementer/feature/refactoring/bug-fix/perf roles or task names) without native isolation="worktree". Implementers run only in native isolated git worktree; mergers may use integration worktree; read-only Explore/plan/research/code-review need none.',
+HARD_1 = [
     "File Write Roots: file write/edit/create/delete/move (Write, Edit, MultiEdit, NotebookEdit; shell >, >>, tee, cp, mv, rm, mkdir, touch, sed -i, dd) outside git repo and metadata, session project (CLAUDE_PROJECT_DIR), linked worktrees from git worktree list, or system temp (/tmp, /private/tmp, /var/tmp, TMPDIR). Reads/listings allowed anywhere.",
 ]
+RETIRED_WORKTREE_RULE = 'Worktree Isolation: spawn an implementer (Agent tool; implementer/feature/refactoring/bug-fix/perf roles or task names) without native isolation="worktree". Implementers run only in native isolated git worktree; mergers may use integration worktree; read-only Explore/plan/research/code-review need none.'
 PERM_13 = [
     "EnterPlanMode",
     "ExitPlanMode",
@@ -123,7 +123,9 @@ class SettingsSyncCliTest(unittest.TestCase):
             data = json.loads(first.decode("utf-8"))
             rules = SettingsRulesLoader().load()
             self.assertEqual([DEFAULTS_MARKER, *rules.soft_deny], data["autoMode"]["soft_deny"])
-            self.assertEqual([DEFAULTS_MARKER, *HARD_2], data["autoMode"]["hard_deny"])
+            self.assertEqual(1, len(rules.hard_deny))
+            self.assertEqual(HARD_1, list(rules.hard_deny))
+            self.assertEqual([DEFAULTS_MARKER, *HARD_1], data["autoMode"]["hard_deny"])
             self.assertEqual(PERM_13, data["permissions"]["deny"])
             self.assertNotIn(DEFAULTS_MARKER, data["permissions"]["deny"])
             self.assertEqual('{"sentinel": "project"}', proj_settings.read_text(encoding="utf-8"))
@@ -153,7 +155,7 @@ class SettingsSyncCliTest(unittest.TestCase):
             d3 = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual([DEFAULTS_MARKER, *rules.soft_deny], d3["autoMode"]["soft_deny"])
 
-    def test_cleanup_17_preserves_pstack_custom_and_second_run(self) -> None:
+    def test_cleanup_18_preserves_pstack_custom_and_second_run(self) -> None:
         rules = SettingsRulesLoader().load()
         with tempfile.TemporaryDirectory() as tmp:
             env, path, work = HARNESS.make_env(tmp)
@@ -171,7 +173,7 @@ class SettingsSyncCliTest(unittest.TestCase):
                 "env": {"FAKE_SECRET": "super-private-value-xyz"},
                 "autoMode": {
                     "soft_deny": soft,
-                    "hard_deny": [rules.hard_deny[1]],
+                    "hard_deny": [rules.hard_deny[0], RETIRED_WORKTREE_RULE],
                 },
                 "permissions": {"deny": [PERM_13[0], "CustomDenyTool"]},
             }
@@ -179,6 +181,7 @@ class SettingsSyncCliTest(unittest.TestCase):
             os.chmod(path, 0o600)
             proc1 = HARNESS.run_cli(["sync"], env, work)
             self.assertEqual(0, proc1.returncode, proc1.stderr)
+            self.assertIn("精确清理旧规则 19 条", proc1.stdout)
             self.assertNotIn("super-private-value-xyz", proc1.stdout + proc1.stderr)
             b1 = path.read_bytes()
             proc2 = HARNESS.run_cli(["sync"], env, work)
@@ -194,6 +197,8 @@ class SettingsSyncCliTest(unittest.TestCase):
             self.assertEqual(1, got_soft.count(PSTACK_EXACT))
             self.assertEqual(1, got_soft.count(custom))
             self.assertEqual(DEFAULTS_MARKER, got_soft[0])
+            self.assertNotIn(RETIRED_WORKTREE_RULE, out["autoMode"]["hard_deny"])
+            self.assertEqual([rules.hard_deny[0]], out["autoMode"]["hard_deny"])
             for rule in rules.soft_deny:
                 self.assertEqual(1, got_soft.count(rule))
             for tool in PERM_13:
@@ -241,19 +246,18 @@ class SettingsSyncCliTest(unittest.TestCase):
 
     def test_sync_cleans_dual_array_legacy_and_doctor_tracks_hard_stale(self) -> None:
         rules = SettingsRulesLoader().load()
-        legacy_hard = rules.legacy_soft_deny[0]
-        legacy_soft = rules.legacy_soft_deny[1]
-        near_hard = f"{legacy_hard} extra-word"
-        case_hard = legacy_hard.lower()
+        legacy_soft = rules.legacy_soft_deny[0]
+        near_hard = f"{RETIRED_WORKTREE_RULE} extra-word"
+        case_hard = RETIRED_WORKTREE_RULE.upper()
         with tempfile.TemporaryDirectory() as tmp:
             env, path, work = HARNESS.make_env(tmp)
             path.parent.mkdir(parents=True)
             seed = {
                 "env": {"API_TOKEN": "E2E_SECRET_TOKEN_42"},
                 "autoMode": {
-                    "soft_deny": [DEFAULTS_MARKER, legacy_soft, "custom-soft"],
-                    "hard_deny": [legacy_hard, legacy_hard, near_hard, case_hard, rules.hard_deny[0]],
-                    # Also omit rules.hard_deny[1] so hard_missing > 0 alongside hard_stale > 0
+                    "soft_deny": [DEFAULTS_MARKER, RETIRED_WORKTREE_RULE, legacy_soft, "custom-soft"],
+                    "hard_deny": [RETIRED_WORKTREE_RULE, near_hard, case_hard],
+                    # Current File Write Roots omitted so hard_missing > 0 alongside hard_stale > 0
                 },
             }
             raw_bytes = (json.dumps(seed, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -306,8 +310,9 @@ class SettingsSyncCliTest(unittest.TestCase):
 
     def test_remove_directly_without_prior_sync_cleans_legacy_from_both_arrays(self) -> None:
         rules = SettingsRulesLoader().load()
-        legacy = rules.legacy_soft_deny[3]
+        legacy = RETIRED_WORKTREE_RULE
         legacy_other = rules.legacy_soft_deny[4]
+        near_retired = f"{RETIRED_WORKTREE_RULE} custom-suffix"
         with tempfile.TemporaryDirectory() as tmp:
             env, path, work = HARNESS.make_env(tmp)
             path.parent.mkdir(parents=True)
@@ -315,7 +320,7 @@ class SettingsSyncCliTest(unittest.TestCase):
                 "env": {"SECRET": "REMOVE_SECRET_99"},
                 "autoMode": {
                     "soft_deny": [DEFAULTS_MARKER, legacy, "keep-soft", *rules.soft_deny],
-                    "hard_deny": [legacy, legacy_other, legacy_other, *rules.hard_deny],
+                    "hard_deny": [legacy, legacy_other, legacy_other, near_retired, *rules.hard_deny],
                 },
                 "permissions": {"deny": list(rules.permissions_deny), "allow": ["Read"]},
             }
@@ -323,13 +328,13 @@ class SettingsSyncCliTest(unittest.TestCase):
 
             r1 = HARNESS.run_cli(["sync", "remove"], env, work)
             self.assertEqual(0, r1.returncode, r1.stderr)
-            # soft: 1 legacy + 7 current = 8; hard: 3 legacy occurrences + 2 current = 5; perm: 13
-            self.assertIn("移除插件规则 26 条", r1.stdout)
+            # soft: 1 legacy + 7 current = 8; hard: 3 legacy occurrences + 1 current = 4; perm: 13
+            self.assertIn("移除插件规则 25 条", r1.stdout)
             self.assertNotIn("REMOVE_SECRET_99", r1.stdout + r1.stderr)
             b1 = path.read_bytes()
             out = json.loads(b1.decode("utf-8"))
             self.assertEqual([DEFAULTS_MARKER, "keep-soft"], out["autoMode"]["soft_deny"])
-            self.assertEqual([], out["autoMode"]["hard_deny"])
+            self.assertEqual([near_retired], out["autoMode"]["hard_deny"])
             self.assertEqual([], out["permissions"]["deny"])
             self.assertEqual(["Read"], out["permissions"]["allow"])
             self.assertEqual({"SECRET": "REMOVE_SECRET_99"}, out["env"])

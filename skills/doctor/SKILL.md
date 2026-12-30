@@ -26,7 +26,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor --root <目标仓库路径>
 
 1. **用户 settings 规则同步状态**：
    - 「未找到用户 settings」：用户尚未同步规则，且 doctor 没有创建任何文件或目录。
-   - 三类规则中，`autoMode.soft_deny` 与 `autoMode.hard_deny` 两行都会按当前数组里的残留情况显示：仅当缺失数与待清理旧条目数都为 0 时显示「已全部同步」，否则把非零的「缺少 N 条」与「存在 M 条待清理旧条目」用 ` / ` 组合输出（17 条 legacy 白名单同时检查 `soft_deny` 与 `hard_deny` 两数组，按不同白名单字符串计数，重复出现只计一次）；`permissions.deny` 只统计缺失工具名，不涉及 `"$defaults"` 或 legacy 白名单。
+   - 三类规则中，`autoMode.soft_deny` 与 `autoMode.hard_deny` 两行都会按当前数组里的残留情况显示：仅当缺失数与待清理旧条目数都为 0 时显示「已全部同步」，否则把非零的「缺少 N 条」与「存在 M 条待清理旧条目」用 ` / ` 组合输出（18 条 legacy 白名单——原 17 条 soft 旧规则 + 退役的 `Worktree Isolation`，资产键名 `legacy_soft_deny` 沿用但服务双数组——同时检查 `soft_deny` 与 `hard_deny` 两数组，按不同白名单字符串计数，重复出现只计一次；当前 `hard_deny` 只检查 1 条 `File Write Roots` 是否缺失，7 条 soft 与 13 个 `permissions.deny` 工具同理统计缺失）；`permissions.deny` 只统计缺失工具名，不涉及 `"$defaults"` 或 legacy 白名单。用户若只手动把退役 `Worktree Isolation` 在 `hard_deny` 与 `soft_deny` 之间搬动而不运行 `sync`，同样会报告 `存在 M 条待清理旧条目` 与未全部同步。
    - 当存在缺失或待清理旧条目时，输出会建议用户显式运行 **`/sagittarius:sync`**。**不要**自行替用户执行 `/sagittarius:sync`，只向用户说明并给出建议。
    - 若提示用户 settings JSON 解析失败或结构不符：告诉用户 doctor 未改动文件，需先手动修复 settings 文件格式后再考虑同步。
 

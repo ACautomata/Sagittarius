@@ -262,6 +262,11 @@ class SettingsBoundaryTest(unittest.TestCase):
         self.assertNotIn("/tmp/sagittarius-notes", text)
         self.assertNotIn("/ordo-src", text)
         self.assertFalse((PLUGIN_ROOT / "rules" / "settings-rules.json").exists())
+        parsed = json.loads(text)
+        self.assertEqual(
+            ["soft_deny", "hard_deny", "permissions_deny", "legacy_soft_deny"],
+            list(parsed.keys()),
+        )
 
 
 if __name__ == "__main__":

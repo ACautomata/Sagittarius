@@ -108,12 +108,13 @@ class SettingsStoreTest(unittest.TestCase):
             real_dir.mkdir()
             real_file = real_dir / "real_settings.json"
             legacy = self.rules.legacy_soft_deny[:2]
+            retired = self.rules.legacy_soft_deny[-1]
             real_file.write_text(
                 json.dumps({
                     "theme": "dark",
                     "autoMode": {
                         "soft_deny": ["custom", legacy[0]],
-                        "hard_deny": [legacy[1], DEFAULTS_MARKER],
+                        "hard_deny": [retired, legacy[1], DEFAULTS_MARKER],
                     },
                 }),
                 encoding="utf-8",
@@ -128,7 +129,7 @@ class SettingsStoreTest(unittest.TestCase):
 
             store = UserSettingsFileStore(environ={"CLAUDE_CONFIG_DIR": str(cfg_dir), "HOME": str(base)})
             summary = SyncSettings(store, self.rules).sync()
-            self.assertEqual(2, summary.legacy_removed)
+            self.assertEqual(3, summary.legacy_removed)
 
             self.assertTrue(link.is_symlink(), "symlink itself must remain a symlink")
             self.assertEqual(os.readlink(link), "../dotfiles/real_settings.json")
@@ -139,7 +140,8 @@ class SettingsStoreTest(unittest.TestCase):
             self.assertEqual(DEFAULTS_MARKER, data["autoMode"]["hard_deny"][0])
             self.assertNotIn(legacy[0], data["autoMode"]["soft_deny"])
             self.assertNotIn(legacy[1], data["autoMode"]["hard_deny"])
-            self.assertEqual(7 + 2, sum(len(data["autoMode"][k]) - 1 for k in ("soft_deny", "hard_deny")))
+            self.assertNotIn(retired, data["autoMode"]["hard_deny"])
+            self.assertEqual(7 + 1, sum(len(data["autoMode"][k]) - 1 for k in ("soft_deny", "hard_deny")))
             self.assert_no_leftover_files(real_dir, {real_file})
             self.assert_no_leftover_files(cfg_dir, {link})
 
@@ -201,8 +203,8 @@ class SettingsStoreTest(unittest.TestCase):
 
             use_case = SyncSettings(store, self.rules)
             first = use_case.remove()
-            # soft: 2 legacy; hard: 3 legacy occurrences + 2 current hard = 7 total
-            self.assertEqual(7, first.removed)
+            # soft: 2 legacy; hard: 3 legacy occurrences + 1 current hard = 4 -> 6 total
+            self.assertEqual(6, first.removed)
             self.assertEqual(0, first.legacy_removed)
             self.assertTrue(first.changed)
             self.assertEqual(0o640, stat.S_IMODE(path.stat().st_mode))

@@ -10,9 +10,9 @@ from typing import Any
 
 DEFAULTS_MARKER = "$defaults"
 EXPECTED_SOFT_COUNT = 7
-EXPECTED_HARD_COUNT = 2
+EXPECTED_HARD_COUNT = 1
 EXPECTED_PERMISSIONS_COUNT = 13
-EXPECTED_LEGACY_COUNT = 17
+EXPECTED_LEGACY_COUNT = 18
 
 
 class SettingsError(Exception):
@@ -21,7 +21,11 @@ class SettingsError(Exception):
 
 @dataclass(frozen=True)
 class SettingsRuleSet:
-    """Validated, immutable bundle of plugin rules and exact legacy cleanup whitelist."""
+    """Validated, immutable bundle of plugin rules and exact legacy cleanup whitelist.
+
+    ``legacy_soft_deny`` keeps its historical key name but serves as the shared exact
+    cleanup whitelist for both ``autoMode.soft_deny`` and ``autoMode.hard_deny``.
+    """
 
     soft_deny: tuple[str, ...]
     hard_deny: tuple[str, ...]

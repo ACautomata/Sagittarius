@@ -96,11 +96,14 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
     def test_full_isolated_smoke_session_init_hooks_sync_and_remove(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
+            rules = SettingsRulesLoader().load()
+            retired_rule = rules.legacy_soft_deny[-1]
+            self.assertTrue(retired_rule.startswith("Worktree Isolation: "))
             seed = {
                 "env": {"SENTINEL": "keep-secret-unprinted"},
                 "autoMode": {
-                    "soft_deny": ["$defaults", "user custom soft rule"],
-                    "hard_deny": ["user custom hard rule"],
+                    "soft_deny": ["$defaults", "user custom soft rule", retired_rule],
+                    "hard_deny": ["user custom hard rule", retired_rule],
                 },
                 "permissions": {
                     "deny": ["UserCustomTool"],
@@ -179,17 +182,24 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
             self.assertEqual(settings_initial_hash, self.sha256(sandbox.settings_path))
 
             # 4) Only explicit sync CLI writes user settings; remove restores plugin entries exactly.
-            rules = SettingsRulesLoader().load()
-            self.assertEqual((7, 2, 13, 17), (
+            self.assertEqual((7, 1, 13, 18), (
                 len(rules.soft_deny),
                 len(rules.hard_deny),
                 len(rules.permissions_deny),
                 len(rules.legacy_soft_deny),
             ))
 
+            doctor_before = self.run_script(
+                CLI_PATH, ["doctor"], sandbox.env, sandbox.root, timeout=30
+            )
+            self.assertIn("存在 1 条待清理旧条目", doctor_before.stdout)
+            self.assertNotIn("已全部同步\n", doctor_before.stdout)
+            self.assertEqual(settings_initial_hash, self.sha256(sandbox.settings_path))
+
             sync_proc = self.run_script(
                 CLI_PATH, ["sync"], sandbox.env, sandbox.root, timeout=30
             )
+            self.assertIn("精确清理旧规则 2 条", sync_proc.stdout)
             self.assertNotIn("keep-secret-unprinted", sync_proc.stdout + sync_proc.stderr)
             synced_text = sandbox.settings_path.read_text(encoding="utf-8")
             synced = json.loads(synced_text)
@@ -202,8 +212,10 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
             hard = synced["autoMode"]["hard_deny"]
             self.assertNotIn("$defaults", hard)
             self.assertIn("user custom hard rule", hard)
-            for rule in rules.hard_deny:
-                self.assertIn(rule, hard)
+            self.assertNotIn(retired_rule, soft)
+            self.assertNotIn(retired_rule, hard)
+            self.assertEqual(1, hard.count(rules.hard_deny[0]))
+            self.assertEqual(["user custom hard rule", rules.hard_deny[0]], hard)
             perm = synced["permissions"]["deny"]
             self.assertIn("UserCustomTool", perm)
             self.assertEqual(14, len(perm))
@@ -227,6 +239,7 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
             self.assertEqual(["$defaults", "user custom soft rule"], removed["autoMode"]["soft_deny"])
             self.assertEqual(["user custom hard rule"], removed["autoMode"]["hard_deny"])
             self.assertEqual(["UserCustomTool"], removed["permissions"]["deny"])
+            self.assertNotIn(retired_rule, sandbox.settings_path.read_text(encoding="utf-8"))
             self.assertEqual("keep-secret-unprinted", removed["env"]["SENTINEL"])
             self.assertEqual(["Bash(git status)"], removed["permissions"]["allow"])
 
