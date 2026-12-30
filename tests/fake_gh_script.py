@@ -524,14 +524,20 @@ class FakeGhCli:
     def project_pr_fields(self, pr: dict, fields: list[str]) -> dict:
         repo = self.doc.get("repo", "acme/demo")
         owner, repo_name = repo.split("/", 1)
+        ho_raw = pr.get("headRepositoryOwner")
+        hr_raw = pr.get("headRepository")
         head_repo_full = pr.get("headRepositoryNameWithOwner", repo)
+        if "headRepositoryNameWithOwner" not in pr:
+            hr_full = hr_raw.get("nameWithOwner") if isinstance(hr_raw, dict) else None
+            if isinstance(hr_full, str) and "/" in hr_full:
+                head_repo_full = hr_full
+            elif isinstance(ho_raw, dict) and ho_raw.get("login") and isinstance(hr_raw, dict) and hr_raw.get("name"):
+                head_repo_full = f"{ho_raw['login']}/{hr_raw['name']}"
         head_owner_login = owner
         if "/" in str(head_repo_full):
             head_owner_login = str(head_repo_full).split("/", 1)[0]
         head_repo_name = str(head_repo_full).split("/")[-1] if head_repo_full else repo_name
-        ho_raw = pr.get("headRepositoryOwner")
         ho_obj = ho_raw if isinstance(ho_raw, dict) else {"login": str(ho_raw) if ho_raw else head_owner_login}
-        hr_raw = pr.get("headRepository")
         hr_obj = hr_raw if isinstance(hr_raw, dict) else {"name": head_repo_name, "nameWithOwner": head_repo_full}
 
         reviews: list[dict] = []
@@ -768,23 +774,51 @@ class FakeGhCli:
         if sub == "create":
             number = int(self.doc.get("next_pull", 1))
             self.doc["next_pull"] = number + 1
-            repo = self.doc.get("repo", "acme/demo")
-            head = flag_vals.get("--head", "")
-            base = flag_vals.get("--base", "develop")
+            raw_repo = flag_vals.get("--repo") or flag_vals.get("-R") or self.doc.get("repo", "acme/demo")
+            repo = str(raw_repo).strip()
+            for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
+                if repo.lower().startswith(prefix):
+                    repo = repo[len(prefix):]
+                    break
+            repo = repo.removesuffix(".git").strip("/")
+            if "/" not in repo:
+                return 1, "", f"invalid --repo value {raw_repo!r}"
+            repo_owner, repo_name = repo.split("/", 1)
+            head = flag_vals.get("--head") or flag_vals.get("-H") or ""
+            if not head:
+                proc = subprocess.run(
+                    ["git", "symbolic-ref", "--short", "-q", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                head = proc.stdout.strip() if proc.returncode == 0 else ""
+            head_repo_full = repo
+            cross = False
+            if ":" in head:
+                head_owner, _, head_branch = head.partition(":")
+                head = head_branch
+                head_repo_full = f"{head_owner}/{repo_name}"
+                cross = head_owner.lower() != repo_owner.lower()
+            base = flag_vals.get("--base") or flag_vals.get("-B") or "develop"
             url = f"https://github.com/{repo}/pull/{number}"
             sha = self.branch_sha(head) or ""
+            draft = flag_vals.get("--draft") == "true" or flag_vals.get("-d") == "true"
             pr = {
                 "number": number,
                 "state": "OPEN",
                 "url": url,
-                "title": flag_vals.get("--title", ""),
-                "body": flag_vals.get("--body", ""),
+                "title": flag_vals.get("--title") or flag_vals.get("-t") or "",
+                "body": flag_vals.get("--body") or flag_vals.get("-b") or "",
                 "mergedAt": None,
                 "headRefName": head,
                 "headRefOid": sha,
                 "baseRefName": base,
-                "isCrossRepository": False,
-                "isDraft": flag_vals.get("--draft", "false") == "true",
+                "headRepositoryNameWithOwner": head_repo_full,
+                "headRepositoryOwner": {"login": head_repo_full.split("/", 1)[0]},
+                "headRepository": {"name": repo_name, "nameWithOwner": head_repo_full},
+                "isCrossRepository": cross,
+                "isDraft": draft,
                 "labels": [],
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "CLEAN",

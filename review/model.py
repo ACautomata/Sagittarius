@@ -139,6 +139,7 @@ class PauseReason(StrEnum):
     COMMAND_PERMISSION_DENIED = "command-permission-denied"
     IMPORTANT_AMBIGUOUS = "important-ambiguous"
     INVALID_FIX_FILES = "invalid-fix-files"
+    INTERNAL_ERROR = "internal-error"
 
     def label_zh(self) -> str:
         labels = {
@@ -165,6 +166,7 @@ class PauseReason(StrEnum):
             PauseReason.COMMAND_PERMISSION_DENIED: "评论命令作者缺少 write/maintain/admin 权限，订阅命令未生效",
             PauseReason.IMPORTANT_AMBIGUOUS: "存在含义歧义或相互冲突的开放 Important（需暂停确认，绝不盲目照改）",
             PauseReason.INVALID_FIX_FILES: "显式修复文件列表为空、越出仓库或为禁止/视觉路径（零提交零推送）",
+            PauseReason.INTERNAL_ERROR: "钩子内部异常或无法确认安全性（已保守停止自动写，需人工检查并显式 resume）",
         }
         return labels[self]
 
@@ -3919,6 +3921,378 @@ class PublishDecision:
     files: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+
+
+PR_STDOUT_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*/?(?=$|[\s\"'<>)])"
+)
+SHELL_GH_FUNCTION_RE = re.compile(r"(?:^|[\s;|&()])gh\s*\(\s*\)")
+SHELL_FUNCTION_KEYWORD_RE = re.compile(r"(?:^|[\s;|&()])function\s+gh(?:\s*\(\s*\)|\s)")
+SHELL_ALIAS_RE = re.compile(r"(?:^|[\s;|&()])alias\s+gh\s*=")
+PR_CREATE_VALUE_FLAGS = frozenset({
+    "-b", "--body", "-t", "--title", "-F", "--body-file",
+    "-B", "--base", "-H", "--head", "-R", "--repo",
+    "-r", "--reviewer", "-l", "--label", "-a", "--assignee",
+    "-m", "--milestone", "-p", "--project", "-T", "--template",
+})
+
+
+@dataclass(frozen=True)
+class ShellSimpleCommand:
+    """Pure simple-command fact extracted by the outer shell parser."""
+
+    argv: tuple[str, ...]
+    cwd: str
+
+
+@dataclass(frozen=True)
+class PrCreateMatch:
+    """Verified structural match of a direct `gh pr create` simple command."""
+
+    cwd: str
+    repo_option: str | None = None
+    base_option: str | None = None
+    head_option: str | None = None
+
+
+@dataclass(frozen=True)
+class CrossCheckVerdict:
+    """Domain verdict for cross-checking a candidate PR against origin/worktree."""
+
+    allowed: bool
+    notice: str = ""
+
+
+class AutoDetectPolicy:
+    """Domain rules for Bash `gh pr create` auto-detection, cross-checks, and slot notices."""
+
+    def __init__(
+        self,
+        attach_rules: AttachStopPolicy | None = None,
+        wait_policy: ReviewWaitPolicy | None = None,
+    ) -> None:
+        self.attach_rules = attach_rules or AttachStopPolicy()
+        self.wait_policy = wait_policy or ReviewWaitPolicy()
+
+    def bash_succeeded(self, tool_response: object) -> bool:
+        if not isinstance(tool_response, Mapping):
+            return False
+        for flag in ("interrupted", "is_error", "isError"):
+            if tool_response.get(flag) is True:
+                return False
+        for key in ("exitCode", "exit_code", "returncode", "code"):
+            if key in tool_response and tool_response[key] is not None:
+                raw = tool_response[key]
+                if isinstance(raw, bool):
+                    return False
+                if isinstance(raw, int):
+                    return raw == 0
+                if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
+                    return int(raw.strip()) == 0
+                return False
+        return True
+
+    def extract_unique_pr_url(self, stdout: str) -> str | None:
+        if not stdout:
+            return None
+        found: set[str] = set()
+        for match in PR_STDOUT_URL_RE.finditer(stdout):
+            found.add(match.group(0).rstrip("/"))
+        if len(found) != 1:
+            return None
+        return next(iter(found))
+
+    def pr_url_parts(self, url: str) -> tuple[str, int] | None:
+        match = PR_URL_RE.match((url or "").rstrip("/"))
+        if not match:
+            return None
+        return f"{match.group(1)}/{match.group(2)}", int(match.group(3))
+
+    def normalize_repo_option(self, option_repo: str | None) -> str | None:
+        clean = (option_repo or "").strip()
+        if not clean:
+            return None
+        for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
+            if clean.lower().startswith(prefix):
+                clean = clean[len(prefix):]
+                break
+        clean = clean.removesuffix(".git").strip("/")
+        if not REPO_SLUG_RE.match(clean):
+            return None
+        return clean
+
+    def strip_shell_comments(self, command: str) -> str:
+        out: list[str] = []
+        i = 0
+        n = len(command)
+        in_single = False
+        in_double = False
+        while i < n:
+            ch = command[i]
+            if in_single:
+                out.append(ch)
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(command[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or command[i - 1] in " \t\r\n;&|()"):
+                while i < n and command[i] != "\n":
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def has_shell_gh_override(self, command: str) -> bool:
+        unquoted: list[str] = []
+        i = 0
+        n = len(command)
+        while i < n:
+            ch = command[i]
+            if ch == "'":
+                end = command.find("'", i + 1)
+                i = n if end == -1 else end + 1
+                unquoted.append(" ")
+                continue
+            if ch == '"':
+                i += 1
+                while i < n and command[i] != '"':
+                    if command[i] == "\\":
+                        i += 2
+                    else:
+                        i += 1
+                i = min(n, i + 1)
+                unquoted.append(" ")
+                continue
+            unquoted.append(ch)
+            i += 1
+        plain = "".join(unquoted)
+        return bool(
+            SHELL_GH_FUNCTION_RE.search(plain)
+            or SHELL_FUNCTION_KEYWORD_RE.search(plain)
+            or SHELL_ALIAS_RE.search(plain)
+        )
+
+    def parse_pr_create_invocation(self, commands: Sequence[ShellSimpleCommand]) -> PrCreateMatch | None:
+        for command in commands:
+            argv = command.argv
+            if not argv or Path(argv[0]).name != "gh":
+                continue
+            if "--help" in argv or "-h" in argv:
+                continue
+            after_pr = self._consume_to_subcommand(argv, 1, "pr", None)
+            if after_pr is None:
+                continue
+            after_create = self._consume_to_subcommand(argv, after_pr[0], "create", after_pr[1])
+            if after_create is None:
+                continue
+            repo, base, head = self._pr_create_base_head(argv[after_create[0]:], after_create[1])
+            return PrCreateMatch(
+                cwd=command.cwd,
+                repo_option=repo,
+                base_option=base,
+                head_option=head,
+            )
+        return None
+
+    def _consume_to_subcommand(
+        self, argv: tuple[str, ...], start: int, sub: str, repo: str | None
+    ) -> tuple[int, str | None] | None:
+        i = start
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok in ("-R", "--repo"):
+                if i + 1 >= n:
+                    return None
+                repo = argv[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--repo="):
+                repo = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok.startswith("-R") and len(tok) > 2:
+                repo = tok[2:]
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == sub:
+                return i + 1, repo
+            return None
+        return None
+
+    def _pr_create_base_head(self, args: tuple[str, ...], repo: str | None) -> tuple[str | None, str | None, str | None]:
+        base: str | None = None
+        head: str | None = None
+        i = 0
+        n = len(args)
+        while i < n:
+            arg = args[i]
+            if arg in ("-R", "--repo") and i + 1 < n:
+                repo = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--repo="):
+                repo = arg.split("=", 1)[1]
+            elif arg.startswith("-R") and len(arg) > 2 and not arg.startswith("--"):
+                repo = arg[2:]
+            if arg in ("--base", "-B") and i + 1 < n:
+                base = args[i + 1]
+                i += 2
+                continue
+            if arg in ("--head", "-H") and i + 1 < n:
+                head = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--base="):
+                base = arg.split("=", 1)[1]
+            elif arg.startswith("--head="):
+                head = arg.split("=", 1)[1]
+            elif arg.startswith("-B") and len(arg) > 2 and not arg.startswith("--"):
+                base = arg[2:]
+            elif arg.startswith("-H") and len(arg) > 2 and not arg.startswith("--"):
+                head = arg[2:]
+            if arg in PR_CREATE_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+        return repo, base, head
+
+    def cross_check(
+        self,
+        pr: ReviewPr,
+        target_repo: str,
+        origin_repo: str,
+        pr_url: str,
+        facts: BranchMappingFacts,
+        base_arg: str | None = None,
+    ) -> CrossCheckVerdict:
+        if self.attach_rules.is_init_pr(pr):
+            return CrossCheckVerdict(allowed=False, notice="")
+        head_repo = (pr.head_repo or "").strip()
+        if (
+            pr.is_cross_repository
+            or not head_repo
+            or head_repo.lower() != target_repo.lower()
+            or head_repo.lower() != origin_repo.lower()
+        ):
+            return CrossCheckVerdict(
+                allowed=False,
+                notice=(
+                    f"Sagittarius 自动评审不接管 fork 或跨仓库 PR：PR #{pr.number} head 仓库为 {head_repo or '未知'}"
+                    f"（isCrossRepository={pr.is_cross_repository}），当前 origin 仓库为 {origin_repo}。"
+                    "首版仅支持同仓库非 fork PR，本次未登记订阅、未发评论或 label。"
+                ),
+            )
+        url_match = PR_URL_RE.match(pr_url.rstrip("/"))
+        view_url_match = PR_URL_RE.match((pr.url or "").rstrip("/"))
+        if (
+            not url_match
+            or not view_url_match
+            or pr.number != int(url_match.group(3))
+            or pr.number != int(view_url_match.group(3))
+            or url_match.group(1).lower() != view_url_match.group(1).lower()
+            or url_match.group(2).lower() != view_url_match.group(2).lower()
+            or f"{url_match.group(1)}/{url_match.group(2)}".lower() != target_repo.lower()
+        ):
+            return CrossCheckVerdict(allowed=False)
+        if not pr.is_open:
+            return CrossCheckVerdict(allowed=False)
+        if not pr.head_sha or not pr.base_branch:
+            return CrossCheckVerdict(allowed=False)
+        if base_arg is not None and pr.base_branch != base_arg:
+            return CrossCheckVerdict(allowed=False)
+        mapping_error = self.attach_rules.branch_mapping_rejection(pr, facts)
+        if mapping_error:
+            return CrossCheckVerdict(
+                allowed=False,
+                notice=(
+                    f"Sagittarius 未自动登记 PR #{pr.number}：分支/worktree 映射未通过交叉核对（{mapping_error}）。"
+                    f"如需人工确认后纳入当前会话评审，请显式执行 review attach {pr_url}。"
+                ),
+            )
+        if facts.local_head and facts.local_head != pr.head_sha and not pr.is_draft:
+            return CrossCheckVerdict(
+                allowed=False,
+                notice=(
+                    f"Sagittarius 未自动登记 PR #{pr.number}：本地 HEAD {facts.local_head} 与远端 headRefOid {pr.head_sha} 不一致"
+                    f"（unknown-head）。确认上下文后可显式执行 review attach {pr_url}。"
+                ),
+            )
+        return CrossCheckVerdict(allowed=True)
+
+    def slot_occupied_notice(self, owner: ReviewLoop, candidate_url: str) -> str:
+        return (
+            f"Sagittarius 当前会话已拥有评审循环：PR #{owner.pr_number}（{owner.pr_url}，本地状态 {owner.status.value}）。"
+            f"检测到新的 PR {candidate_url}，未抢占当前循环、未修改工作区归属、未改动远端订阅。"
+            f"如需切换到新 PR，请显式执行 review attach {candidate_url}（或 review attach 后由原会话接管）。"
+        )
+
+    def secret_disabled_notice(self, repo: str) -> str:
+        return (
+            f"Sagittarius AI review 在仓库 {repo} 存在「缺 ANTHROPIC_API_KEY secret 禁用」标记，"
+            "本次未登记循环、未发送 @claude review 评论、未改 label、未启动后台等待。"
+            "请由仓库管理员在 GitHub 配置 ANTHROPIC_API_KEY 后重跑 init（/sagittarius:init）清除禁用标记。"
+        )
+
+
+@dataclass(frozen=True)
+class AutoRegisterQuery:
+    """Input facts for auto-detect registration from one Bash `gh pr create` hook."""
+
+    session_id: str
+    start: Path
+    pr_url: str
+    agent_id: str = ""
+    tool_use_id: str = ""
+    option_repo: str | None = None
+    base_arg: str | None = None
+    fallback_start: Path | None = None
+
+
+@dataclass(frozen=True)
+class AutoRegisterReport:
+    """External-observable outcome mapped to the strict 0/2 hook exit protocol."""
+
+    exit_code: int = 0
+    notice: str = ""
+    stderr_lines: tuple[str, ...] = ()
+    loop_status: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    head_sha: str = ""
+    worktree: str = ""
+    session_id: str = ""
+    registered: bool = False
+    start_wait: bool = False
 
 
 @dataclass(frozen=True)

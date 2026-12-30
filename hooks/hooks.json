@@ -34,6 +34,20 @@
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/posttooluse.py"]
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/prreview.py"],
+            "asyncRewake": true,
+            "timeout": 600,
+            "rewakeMessage": "Sagittarius 评审循环后台唤醒：请阅读 stderr 自包含摘要并按精确命令指引执行。",
+            "rewakeSummary": "Sagittarius 评审循环唤醒"
+          }
+        ]
       }
     ]
   }
