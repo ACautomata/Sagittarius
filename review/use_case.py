@@ -20,6 +20,7 @@ from typing import Any
 
 from review.model import (
     ALWAYS_COMMAND,
+    REVIEW_COMMAND,
     STOP_COMMAND,
     AutoDetectPolicy,
     AutoRegisterQuery,
@@ -70,6 +71,12 @@ from review.model import (
     WaitDecision,
     WaitQuery,
     WaitReport,
+    DEFAULT_BOT_LOGIN,
+    HumanSignalAssessment,
+    ResumeGateFacts,
+    ResumeQuery,
+    ResumeReport,
+    ResumePolicy,
 )
 from review.repository import (
     Clock,
@@ -1884,3 +1891,316 @@ class AutoRegisterReviewLoop:
             return self.policy.attach_rules.build_snapshot(info, override, rules_text)
         except (ReviewError, OSError):
             return None
+
+
+class ResumeReviewLoop:
+    """Explicit `review resume` use case: full read-only pre-write gate, then ordered resume."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        secret_gate: SecretGatePort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        subscription: EnsureReviewSubscription | None = None,
+        policy: ResumePolicy | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.secret_gate = secret_gate
+        self.assets = assets
+        self.clock = clock
+        self.sleeper = sleeper
+        self.subscription = subscription or EnsureReviewSubscription(store, github, clock, sleeper)
+        self.policy = policy or ResumePolicy()
+
+    def execute(self, query: ResumeQuery) -> ResumeReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+
+        origin_repo = self.policy.review_policy.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        current_branch = self.git.current_branch(root)
+        resolution = self.policy.review_policy.resolve_query_target(
+            snap, query.session_id, query.selector, origin_repo, root, current_branch
+        )
+        loop = resolution.loop
+        if loop is None or resolution.ambiguous:
+            return ResumeReport(
+                exit_code=1,
+                repo=resolution.target.repo or origin_repo or "",
+                worktree=str(root),
+                session_id=query.session_id,
+                failures=(resolution.note or "未找到当前 session 可恢复的评审循环记录",),
+            )
+
+        target_repo = loop.repo
+        secret_disabled = self.secret_gate.is_secret_disabled(target_repo)
+        auth_error = ""
+        permission_error = ""
+        viewer_role = ""
+        identity = ReviewIdentity(viewer_login="", bot_login=DEFAULT_BOT_LOGIN)
+        try:
+            auth_identity = self.github.check_auth()
+            identity = ReviewIdentity(viewer_login=auth_identity.viewer_login, bot_login=identity.bot_login)
+            try:
+                viewer_role = self.github.viewer_permission(target_repo, identity.viewer_login)
+            except ReviewPortError as exc:
+                permission_error = str(exc)
+        except ReviewPortError as exc:
+            auth_error = str(exc)
+
+        pr: ReviewPr | None = None
+        pr_error = ""
+        try:
+            pr = self.github.pull_request(target_repo, str(loop.pr_number))
+        except ReviewPortError as exc:
+            pr_error = str(exc)
+
+        ledger: ReviewLedger | None = None
+        comments: list[IssueComment] = []
+        comments_error = ""
+        try:
+            bot_identity = self.github.review_identity(target_repo)
+            identity = ReviewIdentity(viewer_login=identity.viewer_login, bot_login=bot_identity.bot_login)
+            comments = self.github.issue_comments(target_repo, loop.pr_number)
+            ledger = self.policy.codec.decode_from_comments(comments, identity)
+        except ReviewPortError as exc:
+            comments_error = str(exc)
+
+        threads = []
+        threads_error = ""
+        try:
+            threads = self.github.review_threads(target_repo, loop.pr_number)
+        except ReviewPortError as exc:
+            threads_error = str(exc)
+
+        human_signals = self.policy.human_rules.assess(
+            pr.reviews if pr is not None else (),
+            threads,
+            comments,
+            pr.review_decision if pr is not None else "",
+            identity,
+        )
+        snapshot_now = None
+        snapshot_error = ""
+        if pr is not None:
+            try:
+                snapshot_now = self._current_snapshot(pr, target_repo)
+            except ReviewPortError as exc:
+                snapshot_error = str(exc)
+
+        dirty = tuple(self.git.dirty_entries(root))
+        local_head = self.git.head_sha(root)
+        branch_facts = BranchMappingFacts(
+            local_branch=current_branch,
+            local_head=local_head,
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr is not None and pr.head_branch else None,
+        )
+        facts = ResumeGateFacts(
+            loop=loop,
+            pr=pr,
+            root=root,
+            session_id=query.session_id,
+            origin_repo=origin_repo,
+            current_branch=current_branch,
+            local_head=local_head,
+            branch_facts=branch_facts,
+            dirty_entries=dirty,
+            ledger=ledger,
+            human_signals=human_signals,
+            snapshot_now=snapshot_now,
+            auth_error=auth_error,
+            viewer_role=viewer_role,
+            permission_error=permission_error,
+            secret_disabled=secret_disabled,
+            pr_error=pr_error,
+            comments_error=comments_error,
+            threads_error=threads_error,
+            snapshot_error=snapshot_error,
+            slot_owner_key=snap.session_owners.get(loop.session_id, ""),
+        )
+        decision = self.policy.evaluate_gate(facts)
+        if not decision.allowed or pr is None or snapshot_now is None:
+            return ResumeReport(
+                exit_code=1,
+                repo=loop.repo,
+                pr_number=loop.pr_number,
+                pr_url=(pr.url if pr is not None else loop.pr_url),
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                worktree=str(root),
+                session_id=loop.session_id,
+                pre_write_rejected=True,
+                failures=decision.failures,
+                notes=decision.notes,
+            )
+
+        previous_head_sha = loop.head_sha
+        previous_pause_reason = loop.pause_reason
+        now = self.clock.now()
+        label_present = pr.has_label(self.policy.subscription_label)
+        always_sent = False
+        label_fallback_used = False
+        if not label_present:
+            loop.prepare_label_repair(now)
+            outcome = self.subscription.execute(loop, facts.viewer_role)
+            always_sent = outcome.comment_sent
+            label_fallback_used = outcome.label_fallback_used
+            label_present = outcome.label_present or outcome.established
+            if not outcome.established or not outcome.label_present:
+                if loop.status != LoopStatus.PAUSED:
+                    loop.pause(
+                        PauseReason.COMMAND_PERMISSION_DENIED if outcome.permission_denied else PauseReason.NETWORK_ERROR,
+                        self.clock.now(),
+                    )
+                    self.store.save_batch((loop,))
+                return ResumeReport(
+                    exit_code=1,
+                    repo=loop.repo,
+                    pr_number=loop.pr_number,
+                    pr_url=pr.url,
+                    head_sha=loop.head_sha,
+                    loop_status=loop.status.value,
+                    pause_reason=loop.pause_reason,
+                    worktree=str(root),
+                    session_id=loop.session_id,
+                    always_sent=always_sent,
+                    label_present=label_present,
+                    label_fallback_used=label_fallback_used,
+                    failures=(outcome.reason or "恢复评审订阅 label 失败",),
+                )
+
+        fresh_ledger = ledger
+        fresh_comments = comments
+        try:
+            fresh_comments, fresh_ledger = self._read_remote_ledger(loop, identity)
+        except ReviewPortError as exc:
+            loop.pause(PauseReason.NETWORK_ERROR, self.clock.now())
+            self.store.save_batch((loop,))
+            return ResumeReport(
+                exit_code=1,
+                repo=loop.repo,
+                pr_number=loop.pr_number,
+                pr_url=pr.url,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                worktree=str(root),
+                session_id=loop.session_id,
+                always_sent=always_sent,
+                label_present=label_present,
+                label_fallback_used=label_fallback_used,
+                failures=(f"恢复 label 后读取远端 Ledger 失败，已安全暂停: {exc}",),
+            )
+
+        escalated_reset, trigger_review = self.policy.plan_review_trigger(
+            previous_pause_reason, fresh_ledger, pr.head_sha
+        )
+        review_comment_sent = False
+        if trigger_review:
+            try:
+                self.github.post_comment(loop.repo, loop.pr_number, REVIEW_COMMAND)
+                review_comment_sent = True
+            except ReviewPortError as exc:
+                denied = self.subscription.rules.is_permission_denied_error(exc)
+                loop.pause(PauseReason.COMMAND_PERMISSION_DENIED if denied else PauseReason.NETWORK_ERROR, self.clock.now())
+                self.store.save_batch((loop,))
+                return ResumeReport(
+                    exit_code=1,
+                    repo=loop.repo,
+                    pr_number=loop.pr_number,
+                    pr_url=pr.url,
+                    head_sha=loop.head_sha,
+                    loop_status=loop.status.value,
+                    pause_reason=loop.pause_reason,
+                    worktree=str(root),
+                    session_id=loop.session_id,
+                    always_sent=always_sent,
+                    label_present=label_present,
+                    label_fallback_used=label_fallback_used,
+                    failures=(f"发送精确 @claude review 命令失败: {exc}",),
+                )
+
+        after_comments, after_ledger = fresh_comments, fresh_ledger
+        try:
+            after_comments, after_ledger = self._read_remote_ledger(loop, identity)
+        except ReviewPortError:
+            pass
+        stop_ids = self.policy.stop_comment_ids(after_comments, identity)
+        stop_ids = tuple(dict.fromkeys((*self.policy.stop_comment_ids(comments, identity), *stop_ids)))
+        if not loop.complete_resume(
+            pr.head_sha,
+            snapshot_now,
+            now,
+            self.policy.review_policy.wait_budget_seconds,
+            ledger=fresh_ledger,
+            trigger_review=trigger_review,
+            stop_comment_ids=stop_ids,
+        ):
+            return ResumeReport(
+                exit_code=1,
+                repo=loop.repo,
+                pr_number=loop.pr_number,
+                pr_url=pr.url,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                worktree=str(root),
+                session_id=loop.session_id,
+                pre_write_rejected=True,
+                failures=("模型 complete_resume 守卫拒绝转换，未写入状态",),
+            )
+        self.store.save_batch((loop,))
+        return ResumeReport(
+            exit_code=0,
+            repo=loop.repo,
+            pr_number=loop.pr_number,
+            pr_url=pr.url,
+            head_sha=loop.head_sha,
+            loop_status=loop.status.value,
+            worktree=str(root),
+            session_id=loop.session_id,
+            resumed=True,
+            previous_head_sha=previous_head_sha,
+            previous_pause_reason=previous_pause_reason,
+            escalated_reset=escalated_reset,
+            always_sent=always_sent,
+            review_comment_sent=review_comment_sent,
+            label_present=label_present,
+            label_fallback_used=label_fallback_used,
+            ledger_round=after_ledger.round if after_ledger is not None else None,
+            ledger_status=after_ledger.status.value if after_ledger is not None else "",
+            wait_command=self.policy.wait_command(loop),
+            status_command=self.policy.status_command(loop),
+            notes=decision.notes,
+        )
+
+    def _read_remote_ledger(
+        self, loop: ReviewLoop, identity: ReviewIdentity
+    ) -> tuple[list[IssueComment], ReviewLedger | None]:
+        comments = self.github.issue_comments(loop.repo, loop.pr_number)
+        return comments, self.policy.codec.decode_from_comments(comments, identity)
+
+    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
+        info: ReviewAssetInfo = self.assets.info()
+        policy = self.policy.review_policy
+        model_var = info.review_model_variable or policy.model_variable_name
+        override = self.github.repo_variable(target_repo, model_var)
+        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
+        if rules_text is None:
+            default_branch = self.github.default_branch(target_repo)
+            if default_branch and default_branch != pr.base_branch:
+                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
+        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)

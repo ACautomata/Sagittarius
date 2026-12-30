@@ -225,6 +225,8 @@ class ReviewLoopStateMachineTest(unittest.TestCase):
         loop.lease_id = ""
         loop.lease_generation = 7
         loop.processed_tool_use_ids = ("tu-1", "tu-2")
+        loop.acknowledged_ledger_fingerprint = "ack-fp"
+        loop.acknowledged_stop_comment_ids = (11, 12)
         data = loop.to_dict()
         restored = ReviewLoop.from_dict(data)
         self.assertEqual(loop, restored)
@@ -260,6 +262,8 @@ class ReviewLoopStateMachineTest(unittest.TestCase):
             "lease_generation",
             "standard_snapshot",
             "processed_tool_use_ids",
+            "acknowledged_ledger_fingerprint",
+            "acknowledged_stop_comment_ids",
             "created_at",
             "updated_at",
         }

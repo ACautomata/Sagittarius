@@ -36,6 +36,7 @@ ACTION_RUN_URL_RE = re.compile(
 SUBSCRIPTION_LABEL = "claude-review:auto"
 ALWAYS_COMMAND = "@claude review always"
 STOP_COMMAND = "@claude review stop"
+REVIEW_COMMAND = "@claude review"
 REVIEW_INIT_MARKER = "<!-- sagittarius-init -->"
 REQUIRED_CHECK_NAME = "git-flow"
 DEFAULT_MAX_ROUNDS = 3
@@ -770,6 +771,8 @@ class ReviewLoop:
     lease_generation: int = 0
     standard_snapshot: ReviewStandardSnapshot | None = None
     processed_tool_use_ids: tuple[str, ...] = ()
+    acknowledged_ledger_fingerprint: str = ""
+    acknowledged_stop_comment_ids: tuple[int, ...] = ()
 
     @property
     def loop_key(self) -> str:
@@ -786,6 +789,88 @@ class ReviewLoop:
     @property
     def can_watch(self) -> bool:
         return self.status == LoopStatus.WATCHING
+
+    @property
+    def can_resume(self) -> bool:
+        return self.status in (
+            LoopStatus.PENDING,
+            LoopStatus.PAUSED,
+            LoopStatus.CONVERGED,
+            LoopStatus.STOPPED,
+            LoopStatus.CLOSED,
+            LoopStatus.MERGED,
+        )
+
+    def is_acknowledged_ledger(self, ledger: ReviewLedger | None) -> bool:
+        return (
+            ledger is not None
+            and bool(self.acknowledged_ledger_fingerprint)
+            and ledger.content_fingerprint == self.acknowledged_ledger_fingerprint
+        )
+
+    def prepare_label_repair(self, now: float) -> bool:
+        """Prepare verified non-subscribed state so shared subscription use case restores label."""
+
+        if not self.can_resume:
+            return False
+        self.status = LoopStatus.PENDING
+        self.pause_reason = None
+        self.external_stop_detected = False
+        self.subscription_requested = False
+        self.updated_at = now
+        self.revoke_lease()
+        return True
+
+    def complete_resume(
+        self,
+        head_sha: str,
+        snapshot: ReviewStandardSnapshot,
+        now: float,
+        wait_budget_seconds: float = WAIT_BUDGET_SECONDS,
+        ledger: ReviewLedger | None = None,
+        trigger_review: bool = False,
+        stop_comment_ids: Sequence[int] = (),
+    ) -> bool:
+        """Enter watching from a verified resumable state after explicit resume."""
+
+        if not self.can_resume and self.status != LoopStatus.WATCHING:
+            return False
+        if not head_sha:
+            return False
+        head_changed = self.head_sha != head_sha
+        self.head_sha = head_sha
+        self.acknowledged_stop_comment_ids = tuple(stop_comment_ids)[-32:]
+        if head_changed or trigger_review:
+            self.cursor_round = 0
+            self.cursor_head_sha = ""
+            self.cursor_fingerprint = ""
+            self.cursor_generation += 1
+            self.acknowledged_ledger_fingerprint = (
+                ledger.content_fingerprint
+                if trigger_review and ledger is not None and ledger.last_reviewed_head_sha == head_sha
+                else ""
+            )
+        else:
+            self.acknowledged_ledger_fingerprint = ""
+            if ledger is not None and ledger.last_reviewed_head_sha == head_sha:
+                if ledger.classify().open_important_count > 0:
+                    self.cursor_round = 0
+                    self.cursor_head_sha = ""
+                    self.cursor_fingerprint = ""
+                    self.cursor_generation += 1
+                else:
+                    self.advance_cursor(ledger, now, int(wait_budget_seconds))
+        self.status = LoopStatus.WATCHING
+        self.pause_reason = None
+        self.notified_pause_reason = ""
+        self.external_stop_detected = False
+        self.subscription_requested = True
+        self.standard_snapshot = snapshot
+        self.updated_at = now
+        self.revoke_lease()
+        self.wait_started_at = now
+        self.wait_deadline_at = now + wait_budget_seconds
+        return True
 
     def start_watching(self, now: float, wait_budget_seconds: int = WAIT_BUDGET_SECONDS) -> bool:
         if self.status not in (LoopStatus.PENDING, LoopStatus.WATCHING):
@@ -922,6 +1007,7 @@ class ReviewLoop:
         self.cursor_round = ledger.round
         self.cursor_head_sha = ledger.last_reviewed_head_sha
         self.cursor_fingerprint = ledger.content_fingerprint
+        self.acknowledged_ledger_fingerprint = ""
         self.cursor_generation += 1
         self.wait_started_at = now
         self.wait_deadline_at = now + wait_budget_seconds
@@ -1152,6 +1238,8 @@ class ReviewLoop:
             "lease_generation": self.lease_generation,
             "standard_snapshot": self.standard_snapshot.to_dict() if self.standard_snapshot else None,
             "processed_tool_use_ids": list(self.processed_tool_use_ids),
+            "acknowledged_ledger_fingerprint": self.acknowledged_ledger_fingerprint,
+            "acknowledged_stop_comment_ids": list(self.acknowledged_stop_comment_ids),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -1203,6 +1291,12 @@ class ReviewLoop:
         tool_ids = raw.get("processed_tool_use_ids")
         if not isinstance(tool_ids, list) or not all(isinstance(t, str) for t in tool_ids):
             raise ValueError("processed_tool_use_ids must be a string list")
+        ack_fp = raw.get("acknowledged_ledger_fingerprint", "")
+        if not isinstance(ack_fp, str):
+            raise ValueError("acknowledged_ledger_fingerprint must be a string")
+        ack_stop_raw = raw.get("acknowledged_stop_comment_ids", [])
+        if not isinstance(ack_stop_raw, list) or not all(type(x) is int for x in ack_stop_raw):
+            raise ValueError("acknowledged_stop_comment_ids must be an int list")
         status = LoopStatus(raw["status"])
         pause_raw = raw.get("pause_reason")
         pause_reason = None if pause_raw is None else PauseReason(pause_raw)
@@ -1241,6 +1335,8 @@ class ReviewLoop:
             lease_generation=int(raw["lease_generation"]),
             standard_snapshot=snapshot,
             processed_tool_use_ids=tuple(tool_ids),
+            acknowledged_ledger_fingerprint=ack_fp,
+            acknowledged_stop_comment_ids=tuple(ack_stop_raw),
         )
 
 
@@ -2921,6 +3017,27 @@ class ReviewFixPolicy:
             f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
         )
 
+    def merge_gate(self, pr: ReviewPr) -> tuple[PauseReason | None, tuple[str, ...]]:
+        mergeable = (pr.mergeable or "").upper()
+        merge_state = (pr.merge_state_status or "").upper()
+        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+            return (
+                PauseReason.MERGE_CONFLICT,
+                (
+                    f"远端报告 PR 与 base 分支存在合并冲突（merge-conflict：mergeable={pr.mergeable} mergeStateStatus={pr.merge_state_status}）；"
+                    "绝不自动 merge base 或 rebase",
+                ),
+            )
+        if merge_state == "BEHIND":
+            return (
+                PauseReason.NEEDS_REBASE,
+                (
+                    "远端报告分支落后 base 需先同步/rebase（needs-rebase：mergeStateStatus=BEHIND）；"
+                    "绝不自动 merge base、rebase 或改写历史",
+                ),
+            )
+        return None, ()
+
     def is_visual_artifact(self, finding: Finding) -> bool:
         suffixes = VerificationPolicy.VISUAL_SUFFIXES
         return bool(finding.path) and finding.path.lower().endswith(suffixes)
@@ -3019,24 +3136,9 @@ class ReviewFixPolicy:
                 failures=("PR 已重新变为 draft（converted-to-draft）：暂停本地修复，不自动发远端 stop，需显式 resume 恢复",),
             )
 
-        mergeable = (pr.mergeable or "").upper()
-        merge_state = (pr.merge_state_status or "").upper()
-        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
-            return PrepareDecision(
-                pause_reason=PauseReason.MERGE_CONFLICT,
-                failures=(
-                    f"远端报告 PR 与 base 分支存在合并冲突（merge-conflict：mergeable={pr.mergeable} mergeStateStatus={pr.merge_state_status}）；"
-                    "绝不自动 merge base 或 rebase",
-                ),
-            )
-        if merge_state == "BEHIND":
-            return PrepareDecision(
-                pause_reason=PauseReason.NEEDS_REBASE,
-                failures=(
-                    "远端报告分支落后 base 需先同步/rebase（needs-rebase：mergeStateStatus=BEHIND）；"
-                    "绝不自动 merge base、rebase 或改写历史",
-                ),
-            )
+        merge_reason, merge_failures = self.merge_gate(pr)
+        if merge_reason is not None:
+            return PrepareDecision(pause_reason=merge_reason, failures=merge_failures)
 
         if facts.human_signals.has_blocking:
             items_preview = "; ".join(
@@ -3463,6 +3565,8 @@ class ReviewWaitPolicy:
         for comment in comments:
             if identity.accepts(comment.author):
                 continue
+            if comment.id in loop.acknowledged_stop_comment_ids:
+                continue
             lines = comment.body.splitlines()
             if not lines or lines[0].strip() != STOP_COMMAND:
                 continue
@@ -3516,9 +3620,10 @@ class ReviewWaitPolicy:
         if not pr.is_open:
             return WaitDecision(WaitActionKind.SILENT_EXIT, persist=True, close_merged=pr.is_merged)
 
+        superseded = loop.is_acknowledged_ledger(ledger)
         assessment = self.review_policy.assess_ledger(ledger, pr.head_sha, loop.head_sha)
         fresh_current = assessment.freshness == LedgerFreshness.CURRENT and ledger is not None
-        if fresh_current and ledger is not None:
+        if fresh_current and ledger is not None and not superseded:
             round_cap = ledger.round >= self.max_rounds and assessment.classification.open_important_count > 0
             if ledger.status == LedgerStatus.ESCALATED or round_cap:
                 detail = (
@@ -3545,7 +3650,8 @@ class ReviewWaitPolicy:
             )
 
         if (
-            ledger is not None
+            not superseded
+            and ledger is not None
             and loop.subscription_requested
             and ledger.status == LedgerStatus.UNSUBSCRIBED
             and identity.accepts(ledger.author_login)
@@ -3563,6 +3669,9 @@ class ReviewWaitPolicy:
                 f"本地已建立订阅后，外部移除了 {self.subscription_label} label（绝不自动补 label 或重发 always）",
                 mark_external_stop=True,
             )
+
+        if superseded:
+            return WaitDecision(WaitActionKind.CONTINUE)
 
         error_signal = self.remote_review_error_signal(pr, loop, ledger, sticky, fresh_current)
         if error_signal is not None:
@@ -4128,3 +4237,332 @@ class AutoRegisterReport:
     session_id: str = ""
     registered: bool = False
     start_wait: bool = False
+
+
+@dataclass(frozen=True)
+class ResumeQuery:
+    start: Path
+    selector: str | None = None
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class ResumeGateFacts:
+    loop: ReviewLoop | None
+    pr: ReviewPr | None
+    root: Path
+    session_id: str
+    origin_repo: str | None
+    current_branch: str | None
+    local_head: str | None
+    branch_facts: BranchMappingFacts
+    dirty_entries: tuple[str, ...]
+    ledger: ReviewLedger | None
+    human_signals: HumanSignalAssessment
+    snapshot_now: ReviewStandardSnapshot | None
+    auth_error: str = ""
+    viewer_role: str = ""
+    permission_error: str = ""
+    secret_disabled: bool = False
+    pr_error: str = ""
+    comments_error: str = ""
+    threads_error: str = ""
+    snapshot_error: str = ""
+    slot_owner_key: str = ""
+
+
+@dataclass(frozen=True)
+class ResumeGateDecision:
+    allowed: bool
+    escalated_reset: bool = False
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ResumeReport:
+    exit_code: int
+    repo: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    head_sha: str = ""
+    loop_status: str = ""
+    pause_reason: PauseReason | None = None
+    worktree: str = ""
+    session_id: str = ""
+    pre_write_rejected: bool = False
+    resumed: bool = False
+    previous_head_sha: str = ""
+    previous_pause_reason: PauseReason | None = None
+    escalated_reset: bool = False
+    always_sent: bool = False
+    review_comment_sent: bool = False
+    label_present: bool = False
+    label_fallback_used: bool = False
+    ledger_round: int | None = None
+    ledger_status: str = ""
+    wait_command: str = ""
+    status_command: str = ""
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        lines = [f"review resume 结果（退出码 {self.exit_code}）"]
+        if self.pr_number is not None:
+            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
+        lines.append(f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}")
+        lines.append(
+            f"  本地循环状态: {self.loop_status or '未绑定'}；"
+            f"pause_reason: {self.pause_reason.value if self.pause_reason else '无'}"
+        )
+        if self.head_sha:
+            lines.append(f"  跟踪 head_sha: {self.head_sha}")
+        if self.previous_head_sha and self.previous_head_sha != self.head_sha:
+            lines.append(f"  head 对齐: {self.previous_head_sha} -> {self.head_sha}（已重置该 head 累计 30 分钟等待计时与 Ledger 游标）")
+        if self.resumed:
+            if self.escalated_reset:
+                lines.append(
+                    "  恢复模式: escalated 显式知情预算重置（先恢复 label，再发一次精确单行 @claude review；远端 round 由 Action 重置从 1 重计）"
+                )
+            else:
+                lines.append("  恢复模式: 普通恢复（绝不重置远端轮次 round 计数，延续既有预算）")
+            label_txt = "已在 PR 上（无需补 label）" if self.label_present else "未确认存在"
+            lines.append(
+                f"  评审订阅 label: {label_txt}；本次发送 always 评论={self.always_sent}、兜底补 label={self.label_fallback_used}、"
+                f"发送精确 @claude review={self.review_comment_sent}（@claude review 精确单行={REVIEW_COMMAND!r}）"
+            )
+            if self.ledger_status or self.ledger_round is not None:
+                lines.append(
+                    f"  当前只读观察远端 Ledger: status={self.ledger_status or '无'} round={self.ledger_round if self.ledger_round is not None else '无'}"
+                )
+        if self.resumed and self.wait_command:
+            lines.append(f"  公共有界等待入口（衔接共享 review wait 子命令）: {self.wait_command}")
+            lines.append(f"  只读状态查看: {self.status_command}")
+        if self.pre_write_rejected:
+            lines.append("  恢复前校验未通过：保持原 paused 字段逐字不变，零远端评论/label 写，零本地循环状态写入。")
+        if self.failures:
+            lines.append(f"  未通过项（共 {len(self.failures)} 项）:")
+            lines.extend(f"    - {item}" for item in self.failures)
+        lines.extend(f"  提示: {note}" for note in self.notes)
+        lines.append("  边界声明: resume 不 rebase/merge/force push，不 resolve/dismiss 线程，不改 settings.json，不读取 secret 值。")
+        return lines
+
+
+class ResumePolicy:
+    """Domain rules for explicit `review resume` pre-write validation and Ledger alignment."""
+
+    def __init__(
+        self,
+        subscription_label: str = SUBSCRIPTION_LABEL,
+        max_rounds: int = DEFAULT_MAX_ROUNDS,
+        review_policy: ReviewPolicy | None = None,
+        attach_rules: AttachStopPolicy | None = None,
+        fix_rules: ReviewFixPolicy | None = None,
+        human_rules: HumanReviewPolicy | None = None,
+        codec: LedgerCodec | None = None,
+    ) -> None:
+        self.subscription_label = subscription_label
+        self.max_rounds = max_rounds
+        self.review_policy = review_policy or ReviewPolicy(
+            subscription_label=subscription_label, max_rounds=max_rounds
+        )
+        self.attach_rules = attach_rules or AttachStopPolicy(
+            subscription_label=subscription_label, review_policy=self.review_policy
+        )
+        self.human_rules = human_rules or HumanReviewPolicy()
+        self.fix_rules = fix_rules or ReviewFixPolicy(
+            review_policy=self.review_policy,
+            attach_rules=self.attach_rules,
+            human_rules=self.human_rules,
+            max_rounds=max_rounds,
+        )
+        self.codec = codec or LedgerCodec()
+
+    def plan_review_trigger(
+        self, initial_pause_reason: PauseReason | None, ledger: ReviewLedger | None, head_sha: str
+    ) -> tuple[bool, bool]:
+        """Return (escalated_budget_reset, send_exact_review) decision from domain rules."""
+
+        escalated = (
+            initial_pause_reason == PauseReason.ESCALATED
+            or (ledger is not None and ledger.status == LedgerStatus.ESCALATED)
+        )
+        if escalated:
+            return True, True
+        return False, self.non_escalated_needs_review(ledger, head_sha)
+
+    def non_escalated_needs_review(self, ledger: ReviewLedger | None, head_sha: str) -> bool:
+        if ledger is None:
+            return True
+        if ledger.status in (LedgerStatus.UNSUBSCRIBED, LedgerStatus.CONVERGED):
+            return True
+        return ledger.last_reviewed_head_sha != head_sha
+
+    def stop_comment_ids(
+        self, comments: Sequence[IssueComment], identity: ReviewIdentity
+    ) -> tuple[int, ...]:
+        ids: list[int] = []
+        for c in comments:
+            if identity.accepts(c.author):
+                continue
+            lines = c.body.splitlines()
+            if lines and lines[0].strip() == STOP_COMMAND:
+                ids.append(c.id)
+        return tuple(ids)
+
+    def wait_command(self, loop: ReviewLoop) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} {WAIT_SUBCOMMAND} {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id}"
+        )
+
+    def status_command(self, loop: ReviewLoop) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} {STATUS_SUBCOMMAND} {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id}"
+        )
+
+    def is_escalated_reset(self, loop: ReviewLoop, ledger: ReviewLedger | None) -> bool:
+        return loop.pause_reason == PauseReason.ESCALATED or (
+            ledger is not None and ledger.status == LedgerStatus.ESCALATED
+        )
+
+    def evaluate_gate(self, facts: ResumeGateFacts) -> ResumeGateDecision:
+        loop = facts.loop
+        if loop is None:
+            return ResumeGateDecision(
+                allowed=False,
+                failures=("未找到当前 session 可恢复的本地评审循环记录（请先 review attach）",),
+            )
+        pr = facts.pr
+        failures: list[str] = []
+        notes: list[str] = []
+        escalated = self.is_escalated_reset(loop, facts.ledger)
+
+        if facts.auth_error:
+            failures.append(f"gh 认证不可用（评论/label 写权限前置未通过）: {facts.auth_error}")
+            notes.append("请先运行 `gh auth login` 完成 gh 认证后重试 resume。")
+        else:
+            if facts.permission_error:
+                failures.append(f"评论/label 仓库权限查询失败: {facts.permission_error}")
+            elif not self.attach_rules.author_has_command_permission(facts.viewer_role):
+                failures.append(
+                    f"评论/label 写权限不足（当前角色={facts.viewer_role or '未知'}）："
+                    "评论命令与 label 操作需要仓库 write/maintain/admin 权限"
+                )
+
+        if facts.secret_disabled:
+            failures.append(
+                "仓库存在「缺 ANTHROPIC_API_KEY secret 禁用」标记（secret-missing），AI review 禁用中，resume 不绕过禁用"
+            )
+            notes.append(
+                "请先由仓库管理员在 GitHub Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY"
+                "（切勿在对话粘贴 key），随后重跑 `init` 清除禁用标记，再显式执行 `review resume`。"
+            )
+
+        if facts.session_id and loop.session_id != facts.session_id:
+            failures.append(
+                f"循环归属根 session_id={loop.session_id} 与请求 session_id={facts.session_id} 不一致；不恢复他人会话循环"
+            )
+        if not loop.can_resume:
+            failures.append(f"循环当前状态为 {loop.status.value}（非暂停/可重对齐状态），resume 拒绝进入")
+        if facts.slot_owner_key and facts.slot_owner_key != loop.loop_key:
+            failures.append(
+                f"当前 session 槽位已绑定其他活跃循环（{facts.slot_owner_key}）；请先 attach 切换或停止另一循环后再 resume"
+            )
+
+        root_resolved = facts.root.resolve()
+        wt_ok = Path(loop.worktree).resolve() == root_resolved
+        repo_root_ok = (not loop.repo_root) or Path(loop.repo_root).resolve() == root_resolved
+        if not (wt_ok and repo_root_ok):
+            failures.append(
+                f"仓库根/worktree 路径与循环记录不一致（workspace-mismatch）：记录 worktree={loop.worktree} "
+                f"repo_root={loop.repo_root}，实际 git top_level={root_resolved}"
+            )
+
+        if facts.dirty_entries:
+            preview = "; ".join(facts.dirty_entries[:5])
+            failures.append(
+                f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
+                "绝不运行 git stash / checkout -- . / reset --hard，请先人工处理干净"
+            )
+
+        if pr is None:
+            failures.append(f"目标 PR 远端详情读取失败，无法完成恢复前校验: {facts.pr_error or '未知错误'}")
+            return ResumeGateDecision(
+                allowed=False, escalated_reset=escalated, failures=tuple(failures), notes=tuple(notes)
+            )
+
+        if facts.origin_repo and loop.repo.lower() != facts.origin_repo.lower():
+            failures.append(f"本地 origin 仓库 {facts.origin_repo} 与循环绑定仓库 {loop.repo} 不一致")
+        if pr.repo != loop.repo:
+            failures.append(f"读取到的 PR 仓库 {pr.repo} 与循环绑定仓库 {loop.repo} 不一致")
+
+        branch = facts.current_branch
+        mapping_err = self.attach_rules.branch_mapping_rejection(pr, facts.branch_facts)
+        recorded_branches = {b for b in (loop.local_branch, loop.head_branch) if b}
+        if not branch or branch not in recorded_branches or mapping_err is not None:
+            detail = "当前处于 detached HEAD（无本地分支）" if not branch else (
+                mapping_err or f"当前分支 {branch} 不属于循环记录分支 {sorted(recorded_branches)}"
+            )
+            failures.append(f"当前分支与 PR head 映射不符（branch-mismatch）：{detail}")
+        if pr.head_branch != loop.head_branch:
+            failures.append(
+                f"远端 PR head 分支 {pr.head_branch} 与循环记录 head 分支 {loop.head_branch} 不一致（branch-mismatch）"
+            )
+
+        local_head = facts.local_head or ""
+        if not local_head or local_head != pr.head_sha:
+            failures.append(
+                f"本地 HEAD 与远端 PR headRefOid 不一致（local={local_head or '未知'} remote={pr.head_sha or '未知'}）："
+                "仅当本地 HEAD == 远端 headRefOid（本地已包含远端提交）才允许对齐；若本地落后远端请先 fetch/同步后再 resume，"
+                "若有未推送本地提交请先推送（本工具绝不 fetch 覆盖、rebase 或强推）"
+            )
+
+        if not pr.is_open:
+            failures.append(
+                f"PR 当前非 OPEN（state={pr.state}），处于未恢复关闭态；PR 必须重新 OPEN（reopened）后才允许 resume"
+            )
+        if pr.is_draft:
+            failures.append(
+                "PR 仍为 draft（isDraft=true，对应 converted-to-draft 未重新 ready）：请先在 GitHub 转为 Ready for review 后再 resume"
+            )
+
+        _, merge_failures = self.fix_rules.merge_gate(pr)
+        failures.extend(merge_failures)
+
+        if facts.threads_error:
+            failures.append(f"review threads 只读查询失败，无法确认人工意见状态: {facts.threads_error}")
+        if facts.comments_error:
+            failures.append(f"issue comments 只读查询失败，无法确认 Review Ledger 与人工评论: {facts.comments_error}")
+        if facts.human_signals.has_blocking:
+            preview_items = "; ".join(
+                f"{item.author}: {item.summary}" + (f" ({item.url})" if item.url else "")
+                for item in facts.human_signals.blocking[:3]
+            )
+            failures.append(
+                f"存在 {len(facts.human_signals.blocking)} 条未解决人工评审阻塞信号（human-review：CHANGES_REQUESTED/修改要求/反对/歧义）："
+                f"{preview_items}；需人工处理且绝不自动照改、绝不 resolve/dismiss"
+            )
+
+        if not escalated and facts.ledger is not None:
+            cls = facts.ledger.classify(max_nits=self.review_policy.max_nits)
+            if (
+                facts.ledger.status == LedgerStatus.ACTIVE
+                and facts.ledger.round >= self.max_rounds
+                and cls.open_important_count > 0
+            ):
+                failures.append(
+                    f"Ledger round={facts.ledger.round} 已达上限 {self.max_rounds} 且仍有 {cls.open_important_count} 个开放 Important，"
+                    "但 status=active（非预期超轮次状态），普通恢复拒绝继续；请人工核对远端 Ledger"
+                )
+
+        if facts.snapshot_error or facts.snapshot_now is None:
+            failures.append(f"评审标准快照只读计算失败，拒绝在未知标准下恢复: {facts.snapshot_error or '未知错误'}")
+
+        return ResumeGateDecision(
+            allowed=not failures,
+            escalated_reset=escalated,
+            failures=tuple(failures),
+            notes=tuple(notes),
+        )
