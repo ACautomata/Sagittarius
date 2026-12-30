@@ -142,7 +142,7 @@ class GhInitGateway:
 
     def has_actions_secret(self, repo: str, name: str) -> bool:
         raw = self._run_ok(
-            ["secret", "list", "--repo", repo, "--json", "name", "--limit", "1000"],
+            ["secret", "list", "--repo", repo, "--json", "name"],
             "gh secret list",
         )
         items = self._json_list(raw, "gh secret list")
