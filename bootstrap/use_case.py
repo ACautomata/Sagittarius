@@ -7,11 +7,13 @@ an InitSummary. Never imports subprocess, file I/O, or concrete adapters.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
 from bootstrap.model import (
+    AI_REVIEW_WORKFLOW_REL,
     DEVELOP_BRANCH,
     LIFECYCLE_SCRIPT_REL,
     LIFECYCLE_WORKFLOW_REL,
@@ -42,6 +44,9 @@ from bootstrap.repository import (
 
 T = TypeVar("T")
 StepHandler = Callable[[RunContext], None]
+AI_REVIEW_VERSION_MARKER_RE = re.compile(
+    r"^#\s*sagittarius-ai-review-asset-version:\s*([^\s]+)\s*$", re.MULTILINE
+)
 
 
 class InitializeRepository:
@@ -100,6 +105,7 @@ class InitializeRepository:
             InitStage.PREFLIGHT,
             lambda: self.github.has_actions_secret(repo, policy.secret_name()),
         )
+        was_secret_disabled = self.secret_gate.is_secret_disabled(repo) if self.secret_gate is not None else False
         if self.secret_gate is not None:
             self._call(
                 InitStage.PREFLIGHT,
@@ -127,23 +133,63 @@ class InitializeRepository:
         self._call(InitStage.DEVELOP, lambda: self.git.fetch_origin(root))
         self._emit(InitStage.DEVELOP, f"develop 已就绪（基分支 {base_branch}）")
 
-        has_remote_lint = self._call(
+        develop_branch = policy.develop_branch
+        ai_rel = policy.ai_review_workflow_path()
+        expected_files = policy.target_assets(self.catalog.target_files(), base_branch)
+        has_lint_develop = self._call(
             InitStage.DEVELOP,
-            lambda: self.github.default_branch_file_exists(repo, base_branch, LINT_WORKFLOW_REL),
+            lambda: self.github.default_branch_file_exists(repo, develop_branch, LINT_WORKFLOW_REL),
         )
-        has_remote_life = self._call(
+        has_life_develop = self._call(
             InitStage.DEVELOP,
-            lambda: self.github.default_branch_file_exists(repo, base_branch, LIFECYCLE_WORKFLOW_REL),
+            lambda: self.github.default_branch_file_exists(repo, develop_branch, LIFECYCLE_WORKFLOW_REL),
         )
+        actual_ai_develop = self._call(
+            InitStage.DEVELOP,
+            lambda: self.github.branch_file_content(repo, develop_branch, ai_rel),
+        )
+        ai_current = policy.ai_review_asset_is_current(actual_ai_develop, expected_files[ai_rel])
+        default_ai_content = self._call(
+            InitStage.DEVELOP,
+            lambda: self.github.branch_file_content(repo, base_branch, ai_rel),
+        )
+        on_default = default_ai_content is not None
+        secret_cleared_now = was_secret_disabled and secret_present
         if policy.already_initialized_on_remote(
-            develop_created, has_remote_lint, has_remote_life
+            develop_created, has_lint_develop, has_life_develop, ai_current
         ):
-            return self._converge_remote_initialized(root, repo, base_branch, secret_present)
+            return self._converge_remote_initialized(
+                root,
+                repo,
+                base_branch,
+                secret_present,
+                on_default,
+                secret_cleared_now,
+            )
+
+        existing_rels: set[str] = set()
+        for rel in expected_files:
+            if rel == ai_rel:
+                continue
+            present = (
+                has_lint_develop
+                if rel == LINT_WORKFLOW_REL
+                else has_life_develop
+                if rel == LIFECYCLE_WORKFLOW_REL
+                else self._call(
+                    InitStage.ASSETS,
+                    lambda rel=rel: self.github.default_branch_file_exists(repo, develop_branch, rel),
+                )
+            )
+            if present:
+                existing_rels.add(rel)
+        files_to_write = policy.select_files_to_update(expected_files, existing_rels, ai_current)
+        policy.check_asset_paths(expected_files)
 
         issue_candidates = self._call(
             InitStage.ISSUE, lambda: self.github.issue_candidates(repo, policy.issue_marker())
         )
-        issue = policy.select_issue(issue_candidates)
+        issue = policy.select_open_issue(issue_candidates)
         issue_created = issue is None
         if issue is None:
             issue = self._call(
@@ -176,11 +222,16 @@ class InitializeRepository:
             branch=branch,
             pull_request=pull_request,
             ai_review_secret_present=secret_present,
+            ai_review_on_default_branch=on_default,
+            secret_disable_cleared=secret_cleared_now,
+            asset_files=dict(files_to_write),
             develop_created=develop_created,
             remote_branch_present=remote_branch_present,
             issue_created=issue_created,
         )
-        plan = policy.plan_steps(run.issue, run.pull_request, run.remote_branch_present)
+        plan = policy.plan_steps(
+            run.issue, run.pull_request, run.remote_branch_present, needs_asset_update=True
+        )
         try:
             for step in plan:
                 self._run_step(step, run)
@@ -209,10 +260,9 @@ class InitializeRepository:
 
     def _write_assets(self, run: RunContext) -> None:
         checkout = self._feature_dir(run)
-        files_map = self.policy.target_assets(self.catalog.target_files(), run.base_branch)
-        self.policy.check_asset_paths(files_map)
+        files_map = dict(run.asset_files)
+        self.policy.check_asset_paths(files_map, require_lifecycle=False)
         self._call(InitStage.ASSETS, lambda: self.files.write_files(checkout, files_map))
-        run.asset_files = dict(files_map)
         run.files_written = len(files_map)
 
     def _commit_assets(self, run: RunContext) -> None:
@@ -370,7 +420,13 @@ class InitializeRepository:
         return created, updated
 
     def _converge_remote_initialized(
-        self, root: Path, repo: str, base_branch: str, secret_present: bool = True
+        self,
+        root: Path,
+        repo: str,
+        base_branch: str,
+        secret_present: bool = True,
+        ai_review_on_default_branch: bool = True,
+        secret_disable_cleared: bool = False,
     ) -> InitSummary:
         note = self._call(
             InitStage.SYNC, lambda: self.git.sync_local_develop(root, self.policy.develop_branch)
@@ -380,7 +436,7 @@ class InitializeRepository:
             lambda: self.github.set_delete_branch_on_merge(repo, False),
         )
         created, updated = self._sync_rulesets(repo, base_branch)
-        self._emit(InitStage.DONE, "远端默认分支已含标准 workflow 与 develop，幂等同步本地 develop 与保护规则完成")
+        self._emit(InitStage.DONE, "远端 develop 已含 Git Flow workflow 与最新 AI review 资产，幂等同步本地 develop 与保护规则完成")
         return InitSummary(
             root=root,
             repo=repo,
@@ -396,8 +452,11 @@ class InitializeRepository:
             rulesets_updated=tuple(updated),
             steps=("develop", "settings", "rulesets", "sync"),
             ai_review_secret_present=secret_present,
+            ai_review_workflow_latest=True,
+            ai_review_on_default_branch=ai_review_on_default_branch,
+            secret_disable_cleared=secret_disable_cleared,
             notes=(
-                "远端默认分支已包含两个标准 workflow 且远端 develop 已存在：跳过重复 init issue/PR，已同步本地 develop 与仓库保护设置。",
+                "远端 develop 已包含两个标准 workflow 与最新 AI review 资产：跳过重复 init issue/分支/PR，已同步本地 develop 与仓库保护设置。",
                 note,
             ),
         )
@@ -439,6 +498,9 @@ class InitializeRepository:
             steps=tuple(run.steps_run),
             notes=tuple(run.notes),
             ai_review_secret_present=run.ai_review_secret_present,
+            ai_review_workflow_latest=True,
+            ai_review_on_default_branch=run.ai_review_on_default_branch,
+            secret_disable_cleared=run.secret_disable_cleared,
         )
 
     def _emit(self, stage: InitStage, message: str) -> None:
@@ -472,11 +534,24 @@ class LocalInitProbe:
             has_lifecycle = self.files.exists(top, LIFECYCLE_WORKFLOW_REL) or (
                 has_develop and self.git.ref_file_exists(top, develop_ref, LIFECYCLE_WORKFLOW_REL)
             )
+            has_ai_worktree = self.files.exists(top, AI_REVIEW_WORKFLOW_REL)
+            has_ai = has_ai_worktree or (
+                has_develop and self.git.ref_file_exists(top, develop_ref, AI_REVIEW_WORKFLOW_REL)
+            )
+            ai_version: str | None = None
+            if has_ai_worktree:
+                text = self.files.read_text(top, AI_REVIEW_WORKFLOW_REL)
+                if text is not None:
+                    match = AI_REVIEW_VERSION_MARKER_RE.search(text)
+                    if match:
+                        ai_version = match.group(1)
             return LocalInitSnapshot(
                 is_git_repo=True,
                 has_develop=has_develop,
                 has_lint_workflow=has_lint,
                 has_lifecycle_workflow=has_lifecycle,
+                has_ai_review_workflow=has_ai,
+                ai_review_asset_version=ai_version,
             )
         except BootstrapPortError:
             return LocalInitSnapshot(False, False, False, False)

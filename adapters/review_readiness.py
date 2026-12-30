@@ -21,33 +21,26 @@ from review.model import LocalReadiness, ReviewAssetInfo
 
 
 class LocalReviewReadiness:
-    """Probes Git Flow readiness and AI review workflow presence locally and read-only."""
+    """Probes Git Flow and AI review readiness via bootstrap LocalInitProbe (local read-only)."""
 
-    def __init__(self, runner: CommandRunner, ai_asset_version: str = AI_REVIEW_ASSET_VERSION) -> None:
+    def __init__(self, runner: CommandRunner) -> None:
         safe_runner = ReadOnlyGitRunner(runner)
-        self.local_git = LocalInitGit(safe_runner, reader=LocalGitFlowGateway(safe_runner))
-        self.files = LocalRepoFiles()
-        self.probe = LocalInitProbe(self.local_git, self.files)
-        self.ai_asset_version = ai_asset_version
+        local_git = LocalInitGit(safe_runner, reader=LocalGitFlowGateway(safe_runner))
+        self.probe = LocalInitProbe(local_git, LocalRepoFiles())
 
     def inspect_local(self, root: Path) -> LocalReadiness:
         snapshot = self.probe.inspect(root)
-        top = self.local_git.top_level(root) or root
-        ai_present = False
-        if snapshot.is_git_repo:
-            ai_present = (
-                self.files.exists(top, AI_REVIEW_WORKFLOW_REL)
-                or (snapshot.has_develop and self.local_git.ref_file_exists(top, "refs/heads/develop", AI_REVIEW_WORKFLOW_REL))
-                or self.local_git.ref_file_exists(top, "HEAD", AI_REVIEW_WORKFLOW_REL)
-            )
-        detail = f"本地 develop={snapshot.has_develop}, git-flow-lint={snapshot.has_lint_workflow}, issue-branch-lifecycle={snapshot.has_lifecycle_workflow}"
+        detail = (
+            f"本地 develop={snapshot.has_develop}, git-flow-lint={snapshot.has_lint_workflow}, "
+            f"issue-branch-lifecycle={snapshot.has_lifecycle_workflow}"
+        )
         return LocalReadiness(
             is_git_repo=snapshot.is_git_repo,
             git_flow_ready=snapshot.is_git_repo and snapshot.is_ready,
             has_develop=snapshot.has_develop,
-            ai_workflow_present=ai_present,
+            ai_workflow_present=snapshot.has_ai_review_workflow,
             git_flow_detail=detail,
-            ai_asset_version=self.ai_asset_version,
+            ai_asset_version=snapshot.ai_review_asset_version or "",
             workflow_rel_path=AI_REVIEW_WORKFLOW_REL,
         )
 

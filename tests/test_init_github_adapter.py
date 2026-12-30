@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import unittest
 from dataclasses import dataclass
@@ -194,6 +195,25 @@ class GhInitGatewayTest(unittest.TestCase):
         self.assertNotIn("--delete-branch", merge_argv)
         self.assertNotIn("--admin", merge_argv)
         self.assertNotIn("--delete", merge_argv)
+
+    def test_branch_file_content_decodes_base64_and_maps_404_to_none(self) -> None:
+        encoded = base64.b64encode(b"name: claude-review\n# version: 1\n").decode("ascii")
+        gw, runner = self.gateway([
+            self.ok({"type": "file", "encoding": "base64", "content": encoded}),
+            CommandResult(1, b"", b"gh: Not Found (HTTP 404)"),
+        ])
+        content = gw.branch_file_content("acme/demo", "develop", ".github/workflows/claude-review.yml")
+        self.assertEqual("name: claude-review\n# version: 1\n", content)
+        self.assertEqual(
+            ["gh", "api", "repos/acme/demo/contents/.github/workflows/claude-review.yml?ref=develop"],
+            runner.calls[0].args,
+        )
+        self.assertIsNone(gw.branch_file_content("acme/demo", "main", ".github/workflows/claude-review.yml"))
+
+        gw403, _ = self.gateway([CommandResult(1, b"", b"Resource not accessible (HTTP 403)")])
+        with self.assertRaises(BootstrapPortError) as ctx:
+            gw403.branch_file_content("acme/demo", "develop", ".github/workflows/claude-review.yml")
+        self.assertEqual(403, ctx.exception.status_code)
 
     def test_wait_for_check_polls_pending_then_pass_and_detects_fail(self) -> None:
         gw, _ = self.gateway([

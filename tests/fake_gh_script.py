@@ -303,29 +303,21 @@ class FakeGhCli:
             rel_path = unquote(rest.removeprefix("contents/"))
             ref = parse_qs(query).get("ref", [self.doc.get("default_branch", "main")])[0]
             overrides = self.doc.get("remote_file_overrides", {})
-            override = overrides.get(f"{ref}:{rel_path}")
-            if override is False:
-                return 1, "", "gh: Not Found (HTTP 404)"
-            if override is True:
-                return self.emit_json({"path": rel_path, "type": "file"}, jq)
-            if isinstance(override, str):
-                raw_bytes = override.encode("utf-8")
-            else:
-                proc = self.bare_git("cat-file", "blob", f"{ref}:{rel_path}")
-                if proc.returncode != 0:
+            key = f"{ref}:{rel_path}"
+            if key in overrides:
+                override = overrides[key]
+                if override is False:
                     return 1, "", "gh: Not Found (HTTP 404)"
-                raw_bytes = proc.stdout.encode("utf-8")
-            b64 = base64.b64encode(raw_bytes).decode("ascii")
-            return self.emit_json(
-                {
-                    "path": rel_path,
-                    "type": "file",
-                    "encoding": "base64",
-                    "content": b64,
-                    "size": len(raw_bytes),
-                },
-                jq,
-            )
+                if isinstance(override, str):
+                    data = override.encode("utf-8")
+                else:
+                    blob = self.bare_blob_bytes(ref, rel_path)
+                    data = blob if blob is not None else b""
+                return self.emit_json(self.file_payload(rel_path, data), jq)
+            blob = self.bare_blob_bytes(ref, rel_path)
+            if blob is None:
+                return 1, "", "gh: Not Found (HTTP 404)"
+            return self.emit_json(self.file_payload(rel_path, blob), jq)
 
         if rest.startswith("actions/variables/") and method == "GET":
             var_name = rest.removeprefix("actions/variables/")
@@ -505,21 +497,6 @@ class FakeGhCli:
                 result[key] = pr.get(key, defaults.get(key))
         return result
 
-    def normalize_reviews(self, reviews: list) -> list[dict]:
-        out: list[dict] = []
-        for r in reviews:
-            if not isinstance(r, dict):
-                continue
-            ra = r.get("author", r.get("user"))
-            rlogin = str(ra.get("login", "")) if isinstance(ra, dict) else str(ra or "")
-            out.append({
-                "author": {"login": rlogin},
-                "state": str(r.get("state", "COMMENTED")),
-                "body": str(r.get("body", "")),
-                "url": str(r.get("url") or ""),
-            })
-        return out
-
     def handle_graphql(self, method: str, fields: dict[str, str], stdin_text: str, jq: str | None) -> tuple[int, str, str]:
         if method != "POST" and not method == "GET":
             return 1, "", f"unsupported graphql method {method}"
@@ -568,6 +545,23 @@ class FakeGhCli:
             }
         }
         return self.emit_json(payload, jq)
+
+
+    def bare_blob_bytes(self, ref: str, rel_path: str) -> bytes | None:
+        proc = subprocess.run(
+            ["git", "--git-dir", self.bare, "cat-file", "blob", f"{ref}:{rel_path}"],
+            capture_output=True,
+            check=False,
+        )
+        return proc.stdout if proc.returncode == 0 else None
+
+    def file_payload(self, rel_path: str, data: bytes) -> dict:
+        return {
+            "path": rel_path,
+            "type": "file",
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+        }
 
     def handle_issue(self, args: list[str], jq: str | None) -> tuple[int, str, str]:
         if not args:

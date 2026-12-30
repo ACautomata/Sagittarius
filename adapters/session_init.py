@@ -34,7 +34,7 @@ python3 "{cli_path}" init --root <目标仓库根绝对路径>
 - 退出码 0 表示初始化完成（幂等可重入，中断可安全重跑），之后继续原代码任务。
 
 ### init 内部合规序列（插件自动编排，符合 PreToolUse 门禁）
-从最新 `origin/develop` 建 `feature/issue-<N>-init` 分支 → 写入 7 个 CI 资产文件并以 Conventional Commit 提交、合规推送 `feature/issue-<N>-init` → `gh pr create --base develop`（正文含 `Closes #N`）→ 等 `git-flow` 检查通过后 `gh pr merge <N> --squash`（不带 `--delete-branch`），再补关 issue、由生命周期机制回收短期分支并配置保护 rulesets。模型不要手工代跑或改向直推。"""
+从最新 `origin/develop` 建 `feature/issue-<N>-init` 分支 → 写入 CI 资产文件并以 Conventional Commit 提交、合规推送 `feature/issue-<N>-init` → `gh pr create --base develop`（正文含 `Closes #N`）→ 等 `git-flow` 检查通过后 `gh pr merge <N> --squash`（不带 `--delete-branch`），再补关 issue、由生命周期机制回收短期分支并配置保护 rulesets。模型不要手工代跑或改向直推。"""
 
 
 class InitProbePort(Protocol):

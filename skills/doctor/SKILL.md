@@ -30,10 +30,14 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor --root <目标仓库路径>
    - 当存在缺失或待清理旧条目时，输出会建议用户显式运行 **`/sagittarius:sync`**。**不要**自行替用户执行 `/sagittarius:sync`，只向用户说明并给出建议。
    - 若提示用户 settings JSON 解析失败或结构不符：告诉用户 doctor 未改动文件，需先手动修复 settings 文件格式后再考虑同步。
 
-2. **目标仓库本地 git-flow / 初始化状态**（纯本地只读，不联网）：
+2. **本地 Git Flow readiness 分节**（纯本地只读，不联网）：
    - 是否为 git 仓库、当前分支名（或 `detached`）、本地是否存在 `develop` 分支。
    - `.github/workflows/git-flow-lint.yml` 与 `.github/workflows/issue-branch-lifecycle.yml` 两个标准 workflow 是否存在（**工作树或本地 `develop` 分支树内**存在其一即可，与 SessionStart 共用同一本地只读 probe；因此 init 后留在 `main` 不切分支也会判为已就绪）。
    - 「已就绪」表示本地 `develop` 分支存在且两个标准 workflow 均存在（工作树或本地 `develop` 树）；否则把输出中的**合规提示**解释给用户：应通过 `feature/issue-<N>-<slug>` 分支与目标为 `develop` 的 PR（不直推受保护分支）按 Git Flow 流程补齐缺失项。
+
+3. **本地 AI review 资产与启用状态分节**（同样纯本地只读，零 `gh` 调用、零网络请求）：
+   - 本地 AI review workflow（路径来自共享常量与探测快照）在工作树或本地 `develop` 树的存在情况，以及从工作区文件读到的资产版本标记线索（`sagittarius-ai-review-asset-version`；仅在本地 `develop` 树内存在时说明只读白名单只确认存在性）。
+   - 按仓库本地「缺 secret 禁用标记」状态：若存在则展示禁用原因 `secret-missing`，并给出「配好 secret 后重跑 init」指引（请用户自行在 GitHub Settings → Secrets and variables → Actions 配置 `ANTHROPIC_API_KEY`，切勿在对话粘贴 key；配好后重跑 `init` 清除禁用标记启用，此前因 `secret-missing` 暂停的循环仍需显式 `resume`）。若未设置则如实说明本地无禁用标记（`doctor` 不联网查询远端 secret，也不清除标记）。
 
 ## 退出码约定
 
