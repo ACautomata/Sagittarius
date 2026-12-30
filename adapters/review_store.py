@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -68,12 +69,23 @@ class FileLoopStateStore:
                     os.close(fd)
 
     def save_loop(self, loop: ReviewLoop) -> None:
+        self.save_batch((loop,))
+
+    def save_batch(self, loops: Sequence[ReviewLoop]) -> None:
+        """Persist several loop records and session slot mappings in one exclusive-lock replace.
+
+        Applied in sequence order: for the same session, later entries win `session_owners`.
+        """
+
+        batch = tuple(loops)
+
         def apply(doc: dict[str, dict[str, Any]], owners: dict[str, str]) -> None:
-            doc[loop.loop_key] = loop.to_dict()
-            if loop.occupies_slot:
-                owners[loop.session_id] = loop.loop_key
-            elif owners.get(loop.session_id) == loop.loop_key:
-                owners.pop(loop.session_id, None)
+            for loop in batch:
+                doc[loop.loop_key] = loop.to_dict()
+                if loop.occupies_slot:
+                    owners[loop.session_id] = loop.loop_key
+                elif owners.get(loop.session_id) == loop.loop_key:
+                    owners.pop(loop.session_id, None)
 
         self._mutate_exclusive(apply)
 

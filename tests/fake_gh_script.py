@@ -11,12 +11,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 VALUE_FLAGS = ("-X", "--method", "--input", "-H", "--header", "--jq", "-q", "--repo", "-R")
+LEDGER_MARKER_PATTERN = re.compile(r"(<!--\s*claude-review-ledger:v1:)([A-Za-z0-9_-]+={0,2})(\s*-->)")
 
 
 class FakeGhCli:
@@ -218,6 +220,8 @@ class FakeGhCli:
         slug = self.doc.get("repo", repo_slug)
 
         if rest == "":
+            if method == "GET" and self.doc.get("repo_403"):
+                return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
             if method == "PATCH":
                 payload = json.loads(stdin_text or "{}")
                 if "delete_branch_on_merge" in payload:
@@ -342,6 +346,27 @@ class FakeGhCli:
             self.save()
             return 0, "", ""
 
+        if rest.startswith("collaborators/") and rest.endswith("/permission") and method == "GET":
+            if self.doc.get("permission_query_403"):
+                return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
+            login = rest.split("/", 2)[1]
+            perm_map = self.doc.get("collaborator_permissions", {})
+            if login in perm_map:
+                perm = str(perm_map[login]).lower()
+            elif self.doc.get("viewer_permission"):
+                perm = str(self.doc["viewer_permission"]).lower()
+            else:
+                perms = self.doc.get("permissions", {"push": True, "admin": True})
+                if perms.get("admin"):
+                    perm = "admin"
+                elif perms.get("maintain"):
+                    perm = "maintain"
+                elif perms.get("push"):
+                    perm = "write"
+                else:
+                    perm = "read"
+            return self.emit_json({"permission": perm, "role_name": perm, "user": {"login": login}}, jq)
+
         if rest.startswith("issues/") and "/comments" in rest:
             number = str(int(rest.split("/")[1]))
             pr = self.doc.get("pulls", {}).get(number)
@@ -357,6 +382,8 @@ class FakeGhCli:
                 comments = self.normalize_comments(raw_comments)
                 return self.emit_json(comments, jq)
             if method == "POST" and owner_entry is not None:
+                if self.doc.get("comment_write_403"):
+                    return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
                 payload = json.loads(stdin_text or "{}")
                 items = owner_entry.setdefault("comments", [])
                 cid = 1000 + len(items) + 1
@@ -369,6 +396,7 @@ class FakeGhCli:
                     cid,
                 )
                 items.append(comment)
+                self.apply_command_workflow(pr if pr is not None else owner_entry, str(comment.get("body", "")))
                 self.save()
                 return self.emit_json(comment, jq)
 
@@ -377,8 +405,11 @@ class FakeGhCli:
             pr = self.doc.get("pulls", {}).get(number)
             if pr is not None:
                 if method == "GET":
+                    self.tick_pending_label_effects()
                     return self.emit_json(self.label_objects(pr.get("labels", [])), jq)
                 if method == "POST":
+                    if self.doc.get("label_write_403"):
+                        return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
                     payload = json.loads(stdin_text or "{}")
                     incoming = payload.get("labels", payload if isinstance(payload, list) else [])
                     names = self.label_names(pr.get("labels", []))
@@ -390,6 +421,8 @@ class FakeGhCli:
                     self.save()
                     return self.emit_json(self.label_objects(names), jq)
                 if method == "DELETE" and "/labels/" in rest:
+                    if self.doc.get("label_write_403"):
+                        return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
                     target_name = unquote(rest.split("/labels/", 1)[1])
                     names = [n for n in self.label_names(pr.get("labels", [])) if n != target_name]
                     pr["labels"] = names
@@ -480,6 +513,7 @@ class FakeGhCli:
             "reviews": [],
             "comments": [],
             "isCrossRepository": False,
+            "headRepositoryNameWithOwner": head_repo_full,
         }
         result: dict = {}
         for key in fields:
@@ -770,6 +804,7 @@ class FakeGhCli:
             pr = self.find_pr_for_target(target)
             if pr is None:
                 return 1, "", "PR not found (HTTP 404)"
+            self.tick_pending_label_effects()
             if "--json" in args:
                 return self.emit_json(self.project_pr_fields(pr, self._json_fields(args)), None)
             return self.emit_json(pr, None)
@@ -778,13 +813,17 @@ class FakeGhCli:
             pr = self.get_pr(int(positionals[0]))
             if pr is None:
                 return 1, "", "PR not found (HTTP 404)"
+            if self.doc.get("comment_write_403"):
+                return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
             items = pr.setdefault("comments", [])
             cid = 1000 + len(items) + 1
+            body_text = flag_vals.get("--body", "")
             items.append(self.comment_dict({
                 "id": cid,
-                "body": flag_vals.get("--body", ""),
+                "body": body_text,
                 "author": self.doc.get("viewer_login", "github-actions[bot]"),
             }, cid))
+            self.apply_command_workflow(pr, body_text)
             self.save()
             return 0, f"{pr['url']}#issuecomment-{cid}\n", ""
 
@@ -832,6 +871,77 @@ class FakeGhCli:
         if pr.get("mergedAt") or str(pr.get("state")).upper() == "MERGED":
             return "MERGED"
         return str(pr.get("state", "OPEN")).upper()
+
+    def tick_pending_label_effects(self) -> None:
+        pending = self.doc.get("pending_label_adds", [])
+        if not isinstance(pending, list) or not pending:
+            return
+        keep = []
+        changed = False
+        for item in pending:
+            remaining = int(item.get("remaining_reads", 1)) - 1
+            item["remaining_reads"] = remaining
+            if remaining <= 0:
+                pr = self.doc.get("pulls", {}).get(str(item.get("pr_number")))
+                label = str(item.get("label", "claude-review:auto"))
+                if pr is not None and label not in self.label_names(pr.get("labels", [])):
+                    pr.setdefault("labels", []).append(label)
+            else:
+                keep.append(item)
+            changed = True
+        self.doc["pending_label_adds"] = keep
+        if changed:
+            self.save()
+
+    def apply_command_workflow(self, pr: dict, body: str) -> None:
+        wf = self.doc.get("command_workflow")
+        if not isinstance(wf, dict) or not wf:
+            return
+        lines = body.splitlines()
+        first_line = lines[0].strip() if lines else ""
+        if first_line == "@claude review always" and wf.get("on_always_add_label"):
+            label = "claude-review:auto"
+            delay = int(wf.get("always_label_delay_reads", 0))
+            if delay > 0:
+                self.doc.setdefault("pending_label_adds", []).append(
+                    {"pr_number": pr["number"], "label": label, "remaining_reads": delay}
+                )
+            elif label not in self.label_names(pr.get("labels", [])):
+                pr.setdefault("labels", []).append(label)
+        if first_line == "@claude review stop":
+            if wf.get("on_stop_remove_label"):
+                pr["labels"] = [
+                    n for n in self.label_names(pr.get("labels", [])) if n != "claude-review:auto"
+                ]
+            if wf.get("on_stop_sync_ledger"):
+                self.mark_sticky_unsubscribed(pr)
+
+    def mark_sticky_unsubscribed(self, pr: dict) -> None:
+        items = pr.get("comments", [])
+        for item in reversed(items):
+            if not isinstance(item, dict):
+                continue
+            body = str(item.get("body", ""))
+            if not body.startswith("<!-- claude-review-summary:v1 -->"):
+                continue
+            matches = list(LEDGER_MARKER_PATTERN.finditer(body))
+            if not matches:
+                return
+            last = matches[-1]
+            token = last.group(2)
+            padded = token + ("=" * (-len(token) % 4))
+            try:
+                data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            except ValueError:
+                return
+            if not isinstance(data, dict):
+                return
+            data["status"] = "unsubscribed"
+            new_token = base64.urlsafe_b64encode(
+                json.dumps(data, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii").rstrip("=")
+            item["body"] = body[: last.start()] + last.group(1) + new_token + last.group(3) + body[last.end():]
+            return
 
 
 def main() -> int:

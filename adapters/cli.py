@@ -19,7 +19,7 @@ from adapters.workspace import GitWorkspace
 from pythonlint.use_case import LintWorkspace
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, review_cli: ReviewCli | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sagittarius plugin command line interface.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     py_parser = subparsers.add_parser("pythonlint", help="Run Python OOP/composition AST rules lint")
@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
             help="One-click explicit sync of user settings.json followed by repository Git Flow init",
         )
     )
-    review_cli = ReviewCli()
+    review_cli = review_cli or ReviewCli()
     review_cli.configure_parser(
         subparsers.add_parser("review", help="Inspect or control Sagittarius AI review loops (status is read-only)")
     )

@@ -111,6 +111,53 @@ class ReviewStoreTest(unittest.TestCase):
         # Store never writes outside the plugin data directory.
         self.assertFalse((self.base / "repo").exists())
 
+    def test_save_batch_atomic_single_replace_and_owner_ordering(self) -> None:
+        store = FileLoopStateStore(self.data_dir)
+        old_loop = self.make_loop("s1", 10, LoopStatus.WATCHING)
+        old_loop.lease_id = "lease-old"
+        store.save_loop(old_loop)
+        other = self.make_loop("s2", 20, LoopStatus.WATCHING)
+        store.save_loop(other)
+
+        state_file = self.data_dir / "review-loops.json"
+        inode_before = state_file.stat().st_ino
+
+        superseded = store.snapshot().loop_by_key("s1#10")
+        assert superseded is not None
+        superseded.pause(PauseReason.SUPERSEDED_BY_ATTACH, self.now + 10)
+        new_loop = self.make_loop("s1", 11, LoopStatus.PENDING)
+        store.save_batch((superseded, new_loop))
+
+        inode_after = state_file.stat().st_ino
+        self.assertNotEqual(inode_before, inode_after)
+        snap = store.snapshot()
+        self.assertEqual("s1#11", snap.session_owners["s1"])
+        self.assertEqual("s2#20", snap.session_owners["s2"])
+        saved_old = snap.loop_by_key("s1#10")
+        assert saved_old is not None
+        self.assertEqual(LoopStatus.PAUSED, saved_old.status)
+        self.assertEqual(PauseReason.SUPERSEDED_BY_ATTACH, saved_old.pause_reason)
+        self.assertEqual("", saved_old.lease_id)
+        self.assertGreater(saved_old.lease_generation, 0)
+        self.assertEqual(0o600, stat.S_IMODE(state_file.stat().st_mode))
+
+        # A batch whose final entry for a session is terminal releases the slot in the same commit,
+        # and stopping a non-current loop never clears the current owner's mapping.
+        terminal_new = self.make_loop("s1", 11, LoopStatus.PENDING)
+        terminal_new.stop(self.now + 20)
+        store.save_batch((self.make_loop("s1", 12, LoopStatus.WATCHING), terminal_new))
+        snap2 = store.snapshot()
+        self.assertEqual("s1#12", snap2.session_owners["s1"])
+        self.assertIsNotNone(snap2.loop_by_key("s1#11"))
+        store.save_batch((terminal_new,))
+        snap3 = store.snapshot()
+        self.assertEqual("s1#12", snap3.session_owners["s1"])
+        store.save_batch((self.make_loop("s1", 13, LoopStatus.WATCHING), self.make_loop("s1", 13, LoopStatus.STOPPED)))
+        self.assertNotIn("s1", store.snapshot().session_owners)
+        self.assertEqual("s2#20", store.snapshot().session_owners["s2"])
+        leftovers = [p.name for p in self.data_dir.iterdir() if p.name.startswith(".review-loops-")]
+        self.assertEqual([], leftovers)
+
     def test_concurrent_writers_under_exclusive_lock_lose_no_updates(self) -> None:
         def writer(idx: int) -> None:
             store = FileLoopStateStore(self.data_dir)

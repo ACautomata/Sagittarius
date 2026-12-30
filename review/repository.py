@@ -7,6 +7,7 @@ third-party dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -31,6 +32,8 @@ class LoopStateStore(Protocol):
 
     def save_loop(self, loop: ReviewLoop) -> None: ...
 
+    def save_batch(self, loops: Sequence[ReviewLoop]) -> None: ...
+
     def release_session_slot(self, session_id: str) -> None: ...
 
 
@@ -47,7 +50,7 @@ class Sleeper(Protocol):
 
 
 class ReviewGitHubPort(Protocol):
-    """Read-only GitHub review/PR gateway owned by the inner review domain."""
+    """GitHub review/PR gateway; status only calls read methods, attach/stop use explicit writes."""
 
     def review_identity(self, repo: str) -> ReviewIdentity: ...
 
@@ -65,9 +68,19 @@ class ReviewGitHubPort(Protocol):
 
     def default_branch(self, repo: str) -> str: ...
 
+    def check_auth(self) -> ReviewIdentity: ...
+
+    def viewer_permission(self, repo: str, login: str) -> str: ...
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> None: ...
+
+    def add_label(self, repo: str, pr_number: int, label: str) -> None: ...
+
+    def remove_label(self, repo: str, pr_number: int, label: str) -> None: ...
+
 
 class ReviewGitPort(Protocol):
-    """Read-only local git workspace gateway."""
+    """Read-only local git workspace gateway (never mutates refs, index, or working tree)."""
 
     def top_level(self, start: Path) -> Path | None: ...
 
@@ -78,6 +91,12 @@ class ReviewGitPort(Protocol):
     def dirty_entries(self, root: Path) -> list[str]: ...
 
     def remote_urls(self, root: Path) -> list[str]: ...
+
+    def branch_remote(self, root: Path, branch: str) -> str | None: ...
+
+    def branch_merge_ref(self, root: Path, branch: str) -> str | None: ...
+
+    def remote_tracking_sha(self, root: Path, remote_branch: str) -> str | None: ...
 
 
 class LocalReadinessPort(Protocol):

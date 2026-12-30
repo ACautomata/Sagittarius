@@ -24,6 +24,9 @@ LEDGER_MARKER_PREFIX = "claude-review-ledger:v1:"
 LEDGER_MARKER_RE = re.compile(r"<!--\s*claude-review-ledger:v1:([^\r\n<>]*?)\s*-->")
 BASE64URL_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 SUBSCRIPTION_LABEL = "claude-review:auto"
+ALWAYS_COMMAND = "@claude review always"
+STOP_COMMAND = "@claude review stop"
+REVIEW_INIT_MARKER = "<!-- sagittarius-init -->"
 REQUIRED_CHECK_NAME = "git-flow"
 DEFAULT_MAX_ROUNDS = 3
 DEFAULT_MAX_NITS = 5
@@ -906,6 +909,93 @@ class ReviewLoop:
         self.lease_id = ""
         self.lease_generation += 1
 
+    def request_subscription(self, now: float) -> bool:
+        """Record durable subscription intent exactly once (dedup marker for `always`)."""
+
+        if self.is_terminal or self.external_stop_detected or self.status == LoopStatus.PAUSED:
+            return False
+        if self.subscription_requested:
+            return False
+        self.subscription_requested = True
+        self.updated_at = now
+        return True
+
+    def note_subscription_comment_rejected(self, now: float) -> None:
+        """Clear unfulfilled intent only when the server definitively rejected the comment."""
+
+        if not self.is_terminal:
+            self.subscription_requested = False
+            self.updated_at = now
+
+    def prepare_for_attach(
+        self,
+        pr_url: str,
+        head_branch: str,
+        local_branch: str,
+        base_branch: str,
+        head_sha: str,
+        now: float,
+        standard_snapshot: ReviewStandardSnapshot | None = None,
+        worktree: str = "",
+        repo_root: str = "",
+    ) -> bool:
+        """Bind verified PR/worktree context to this loop after explicit attach validation."""
+
+        if not head_sha or not head_branch or not local_branch or not base_branch:
+            return False
+        if self.status not in (LoopStatus.PENDING, LoopStatus.WATCHING):
+            if not self.resume_to(LoopStatus.PENDING, now, context_verified=True, explicit=True):
+                return False
+        head_changed = self.head_sha != head_sha
+        self.pr_url = pr_url
+        self.head_branch = head_branch
+        self.local_branch = local_branch
+        self.base_branch = base_branch
+        self.head_sha = head_sha
+        if worktree:
+            self.worktree = worktree
+        if repo_root:
+            self.repo_root = repo_root
+        if standard_snapshot is not None:
+            self.standard_snapshot = standard_snapshot
+        if head_changed or self.wait_deadline_at is None:
+            self.wait_started_at = now if self.status == LoopStatus.WATCHING else None
+            self.wait_deadline_at = (now + WAIT_BUDGET_SECONDS) if self.status == LoopStatus.WATCHING else None
+        self.updated_at = now
+        return True
+
+    @classmethod
+    def for_attach(
+        cls,
+        session_id: str,
+        repo: str,
+        worktree: str,
+        pr: ReviewPr,
+        local_branch: str,
+        now: float,
+        standard_snapshot: ReviewStandardSnapshot | None = None,
+        agent_id: str = "",
+    ) -> ReviewLoop:
+        """Factory for a freshly attached loop; always starts in `pending` before subscription."""
+
+        return cls(
+            session_id=session_id,
+            repo=repo,
+            repo_root=worktree,
+            worktree=worktree,
+            pr_number=pr.number,
+            head_branch=pr.head_branch,
+            base_branch=pr.base_branch,
+            head_sha=pr.head_sha,
+            created_at=now,
+            updated_at=now,
+            status=LoopStatus.PENDING,
+            pr_url=pr.url,
+            local_branch=local_branch,
+            agent_id=agent_id,
+            standard_snapshot=standard_snapshot,
+        )
+
     def acquire_lease(self, lease_id: str, now: float) -> bool:
         if not self.can_watch or not lease_id:
             return False
@@ -1696,4 +1786,387 @@ class StatusDomainRules:
             lines.append("  可合并概况（与 AI 评审收敛分开报告）: GitHub mergeable 计算中/未知，未发现明确规则阻塞")
         else:
             lines.append("  可合并概况（与 AI 评审收敛分开报告）: 未发现明显合并阻塞因素（仍以分支保护规则与人工审核为准）")
+        return lines
+
+
+@dataclass(frozen=True)
+class BranchMappingFacts:
+    """Pure local git facts used by AttachStopPolicy to verify branch/worktree mapping."""
+
+    local_branch: str | None
+    local_head: str | None
+    upstream_remote: str | None
+    upstream_merge_ref: str | None
+    remote_tracking_sha: str | None
+
+
+@dataclass(frozen=True)
+class AttachQuery:
+    start: Path
+    selector: str
+    session_id: str = ""
+    agent_id: str = ""
+
+
+@dataclass(frozen=True)
+class SubscriptionOutcome:
+    loop: ReviewLoop
+    established: bool
+    comment_sent: bool
+    label_present: bool
+    permission_denied: bool = False
+    label_fallback_used: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AttachReport:
+    exit_code: int
+    repo: str
+    pr_number: int | None
+    pr_url: str
+    head_sha: str
+    loop_status: str
+    worktree: str
+    session_id: str
+    is_draft: bool = False
+    pause_reason: PauseReason | None = None
+    comment_sent: bool = False
+    label_present: bool = False
+    label_fallback_used: bool = False
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    superseded_lines: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        if self.exit_code != 0 and not self.loop_status:
+            lines = [f"review attach 拒绝接管（退出码 {self.exit_code}）：未改代码、未发远端写、未写入本地循环状态"]
+            lines.append("失败原因:")
+            lines.extend(f"  - {item}" for item in self.failures)
+            lines.extend(f"  提示: {item}" for item in self.notes)
+            return lines
+
+        lines = [f"review attach 结果（退出码 {self.exit_code}）：PR #{self.pr_number or '?'} {self.pr_url}"]
+        lines.extend([
+            f"  仓库: {self.repo}；worktree: {self.worktree}；根 session_id: {self.session_id}",
+            f"  接管确切 head_sha: {self.head_sha or '未知'}",
+            f"  初始本地循环状态: {self.loop_status or '未绑定'}",
+        ])
+        if self.pause_reason is not None:
+            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
+        if self.is_draft:
+            lines.append(
+                f"  draft PR 只登记 pending：未发送 {ALWAYS_COMMAND} 订阅评论、未添加 {SUBSCRIPTION_LABEL} label、未启动持续 watcher。"
+            )
+        elif self.loop_status == LoopStatus.WATCHING.value:
+            comment_txt = "本次发送一次精确单行评论" if self.comment_sent else "订阅意图标记已存在，本次未重复发送评论"
+            label_txt = f"{SUBSCRIPTION_LABEL} label 已确认在 PR 上"
+            if self.label_fallback_used:
+                label_txt += "（观察窗口内 label 未出现，已由本地 gh label 接口兜底补齐）"
+            lines.append(f"  评审订阅: {comment_txt}；{label_txt}")
+        if self.failures:
+            lines.append("失败/未满足原因:")
+            lines.extend(f"  - {item}" for item in self.failures)
+        if self.superseded_lines:
+            lines.append("[旧循环接管处置]")
+            lines.extend(f"  {line}" for line in self.superseded_lines)
+        lines.extend(f"  {line}" for line in self.notes)
+        if self.exit_code == 0 and self.loop_status == LoopStatus.WATCHING.value and self.pr_number:
+            lines.append(
+                "  后续公共有界等待入口衔接（单段 ≤540s 轮询由公共等待子命令执行）: "
+                f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review wait {self.pr_number} '
+                f"--root {self.worktree} --session-id {self.session_id}"
+            )
+            lines.append(f'  只读诊断入口: python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review status {self.pr_number} --root {self.worktree}')
+        return lines
+
+
+class SubscriptionPlanKind(StrEnum):
+    SEND_ALWAYS = "send_always"
+    ENSURE_LABEL_ONLY = "ensure_label_only"
+    NOOP_SUBSCRIBED = "noop_subscribed"
+    REFUSE = "refuse"
+
+
+class AttachStopPolicy:
+    """Domain rules for attach/stop validation, mapping, subscription, and bounded windows."""
+
+    COMMENT_AUTHOR_ROLES = frozenset({"write", "maintain", "admin"})
+    ACTIVE_TAKEOVER_STATUSES = (LoopStatus.PENDING, LoopStatus.WATCHING, LoopStatus.FIXING)
+
+    def __init__(
+        self,
+        subscription_label: str = SUBSCRIPTION_LABEL,
+        init_marker: str = REVIEW_INIT_MARKER,
+        label_observe_timeout_seconds: float = 15.0,
+        label_poll_interval_seconds: float = 2.0,
+        stop_observe_timeout_seconds: float = 10.0,
+        stop_poll_interval_seconds: float = 2.0,
+        review_policy: ReviewPolicy | None = None,
+    ) -> None:
+        self.subscription_label_name = subscription_label
+        self.init_marker = init_marker
+        self.label_observe_timeout_seconds = label_observe_timeout_seconds
+        self.label_poll_interval_seconds = label_poll_interval_seconds
+        self.stop_observe_timeout_seconds = stop_observe_timeout_seconds
+        self.stop_poll_interval_seconds = stop_poll_interval_seconds
+        self.review_policy = review_policy or ReviewPolicy(subscription_label=subscription_label)
+
+    def resolve_repo(self, remote_urls: Sequence[str]) -> str | None:
+        return self.review_policy.resolve_repo(remote_urls)
+
+    def build_snapshot(
+        self,
+        asset_info: ReviewAssetInfo,
+        model_override: str | None,
+        rules_text: str | None,
+    ) -> ReviewStandardSnapshot:
+        return self.review_policy.build_snapshot(
+            asset_info.action_sha, model_override, asset_info.default_review_model, rules_text
+        )
+
+    def parse_attach_selector(self, selector: str, origin_repo: str | None) -> PrTarget:
+        clean = (selector or "").strip()
+        match = PR_URL_RE.match(clean)
+        if match:
+            return PrTarget(
+                repo=f"{match.group(1)}/{match.group(2)}",
+                number=int(match.group(3)),
+                url=clean,
+            )
+        if clean.isdigit() and int(clean) >= 1:
+            if not origin_repo:
+                raise ReviewUsageError("无法从本地 origin remote 解析 GitHub 仓库，不能按编号 attach；请用完整 PR URL")
+            number = int(clean)
+            return PrTarget(repo=origin_repo, number=number, url=f"https://github.com/{origin_repo}/pull/{number}")
+        raise ReviewUsageError(
+            f"非法 PR 选择器 {selector!r}：须为 https://github.com/<owner>/<repo>/pull/<N> 或正整数编号"
+        )
+
+    def is_worktree_local_branch(self, branch: str | None) -> bool:
+        if not branch:
+            return False
+        return branch.startswith("worktree-") or branch.startswith("worktree/")
+
+    def is_init_pr(self, pr: ReviewPr) -> bool:
+        head = pr.head_branch
+        branch_is_init = (
+            head.startswith("feature/issue-")
+            and head.endswith("-init")
+            and len(head) > len("feature/issue--init")
+        )
+        return branch_is_init or (self.init_marker in (pr.body or ""))
+
+    def pr_attach_rejections(
+        self, pr: ReviewPr, target_repo: str, origin_repo: str | None
+    ) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if origin_repo and target_repo.lower() != origin_repo.lower():
+            reasons.append(f"PR 所属仓库 {target_repo} 与本地 origin 仓库 {origin_repo} 不一致（非同仓库）")
+        if not pr.is_open:
+            reasons.append(f"PR 状态非 OPEN（当前 state={pr.state}），拒绝接管")
+        if pr.is_cross_repository or not pr.head_repo or pr.head_repo.lower() != target_repo.lower():
+            head_repo_txt = pr.head_repo or "未知"
+            reasons.append(
+                f"fork / 跨仓库 PR 拒绝接管（isCrossRepository={pr.is_cross_repository}，head 仓库={head_repo_txt}，目标仓库={target_repo}）；首版只允许同仓库非 fork PR"
+            )
+        if self.is_init_pr(pr):
+            reasons.append(
+                "init 初始化/资产升级 PR（固定标记或 feature/issue-*-init 分支）已被 AI review 豁免，默认拒绝接管"
+            )
+        if not pr.head_sha or not pr.base_branch:
+            reasons.append("PR 缺少有效 head SHA 或 base 分支，无法建立确切跟踪上下文")
+        return tuple(reasons)
+
+    def branch_mapping_rejection(
+        self, pr: ReviewPr, facts: BranchMappingFacts
+    ) -> str | None:
+        local = facts.local_branch
+        if not local:
+            return "当前 worktree 处于 detached HEAD（无本地分支），分支映射不成立（branch-mismatch）"
+        expected_ref = f"refs/heads/{pr.head_branch}"
+        if self.is_worktree_local_branch(local):
+            if self.is_worktree_local_branch(pr.head_branch) or not pr.head_branch:
+                return f"远端 head 分支 {pr.head_branch!r} 也是本地 worktree 命名，不能作为同源推送目标分支"
+            upstream_ok = (
+                facts.upstream_remote == "origin"
+                and facts.upstream_merge_ref == expected_ref
+            )
+            tracking_sha = facts.remote_tracking_sha
+            tracking_ok = bool(
+                tracking_sha
+                and (tracking_sha == facts.local_head or tracking_sha == pr.head_sha)
+            )
+            if upstream_ok and tracking_ok:
+                return None
+            return (
+                f"本地 {local} 到远端 {pr.head_branch} 的同源推送映射未能核实："
+                "需要 branch.<local>.remote=origin、branch.<local>.merge 指向该远端分支且 origin 远端跟踪 ref 提交吻合，"
+                "拒绝仅凭 worktree 名称猜测（branch-mismatch）"
+            )
+        if local != pr.head_branch:
+            return f"当前本地分支 {local} 与 PR 远端 head 分支 {pr.head_branch} 不同名（branch-mismatch）"
+        if facts.upstream_merge_ref and facts.upstream_merge_ref != expected_ref:
+            return (
+                f"本地分支 {local} 的上游 merge ref {facts.upstream_merge_ref} 与 PR head 分支 {pr.head_branch} 不一致"
+            )
+        return None
+
+    def workspace_context_rejections(
+        self, pr: ReviewPr, facts: BranchMappingFacts, dirty_entries: Sequence[str]
+    ) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if not facts.local_head:
+            reasons.append("本地 HEAD 无法解析（unknown-head），拒绝登记接管")
+            return tuple(reasons)
+        if pr.is_draft:
+            return ()
+        if dirty_entries:
+            reasons.append(
+                f"工作区存在 {len(dirty_entries)} 项未提交改动（dirty-worktree），拒绝非 draft 直接开始修复；请先提交或清理现场（本工具不 stash、不覆盖用户改动）"
+            )
+        if facts.local_head != pr.head_sha:
+            reasons.append(
+                f"本地 HEAD {facts.local_head} 与远端 PR headRefOid {pr.head_sha} 不一致（unknown-head）；请先同步本地分支或核对远端新提交后再 attach"
+            )
+        return tuple(reasons)
+
+    def can_establish_subscription(self, loop: ReviewLoop) -> bool:
+        return (
+            not loop.is_terminal
+            and loop.status != LoopStatus.PAUSED
+            and not loop.external_stop_detected
+        )
+
+    def author_has_command_permission(self, role: str) -> bool:
+        return role.strip().lower() in self.COMMENT_AUTHOR_ROLES
+
+    def select_takeover_targets(
+        self, snapshot: LoopStoreSnapshot, session_id: str, new_pr_number: int
+    ) -> tuple[ReviewLoop, ...]:
+        return tuple(
+            l for l in snapshot.loops
+            if l.session_id == session_id
+            and l.pr_number != new_pr_number
+            and l.status in self.ACTIVE_TAKEOVER_STATUSES
+        )
+
+    def plan_subscription(self, loop: ReviewLoop, label_present: bool) -> SubscriptionPlanKind:
+        if not self.can_establish_subscription(loop):
+            return SubscriptionPlanKind.REFUSE
+        if loop.subscription_requested:
+            if label_present:
+                return SubscriptionPlanKind.NOOP_SUBSCRIBED
+            if loop.status == LoopStatus.WATCHING:
+                return SubscriptionPlanKind.REFUSE
+            return SubscriptionPlanKind.ENSURE_LABEL_ONLY
+        return SubscriptionPlanKind.SEND_ALWAYS
+
+    def subscription_refusal_reason(self, loop: ReviewLoop, label_present: bool) -> str:
+        if not self.can_establish_subscription(loop):
+            return "循环处于暂停/终态/外部停止标记，订阅用例不自动离开暂停或重启终态"
+        return (
+            f"订阅已建立过，但远端 {self.subscription_label_name} label 当前不存在；"
+            "不自动重发 always 或补 label 逆转外部操作"
+        )
+
+    def is_permission_denied_error(self, exc: ReviewPortError) -> bool:
+        return exc.status_code == 403 or exc.kind == ReviewPortErrorKind.PERMISSION_DENIED
+
+    def is_definitive_comment_rejection(self, exc: ReviewPortError) -> bool:
+        return exc.status_code in (400, 403, 404, 422) or exc.kind in (
+            ReviewPortErrorKind.PERMISSION_DENIED,
+            ReviewPortErrorKind.CONFLICT,
+        )
+
+    def observation_expired(self, now: float, deadline: float) -> bool:
+        return now >= deadline
+
+    def resolve_stop_target(
+        self,
+        snapshot: LoopStoreSnapshot,
+        session_id: str,
+        selector: str | None,
+        origin_repo: str | None,
+        worktree_root: Path,
+        current_branch: str | None,
+    ) -> ResolvedTarget:
+        return self.review_policy.resolve_query_target(
+            snapshot, session_id, selector, origin_repo, worktree_root, current_branch
+        )
+
+
+@dataclass(frozen=True)
+class StopQuery:
+    start: Path
+    selector: str | None = None
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class StopReport:
+    exit_code: int
+    repo: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    local_note: str = ""
+    target_note: str = ""
+    comment_sent: bool = False
+    comment_error: str = ""
+    label_removed: bool = False
+    label_error: str = ""
+    ledger_status: LedgerStatus | None = None
+    ledger_read_error: str = ""
+    failures: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        lines = [f"review stop 结果（退出码 {self.exit_code}）"]
+        if self.pr_number is not None:
+            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
+        if self.local_note:
+            lines.append(f"  本地处理: {self.local_note}")
+        if self.target_note:
+            lines.append(f"  目标解析: {self.target_note}")
+        if self.failures:
+            lines.append("  失败原因:")
+            lines.extend(f"    - {item}" for item in self.failures)
+        if self.exit_code != 0 and not self.comment_sent and not self.label_removed and not self.local_note:
+            return lines
+
+        if self.comment_sent:
+            lines.append(f"  远端评论: 已发送一次精确单行顶层评论 {STOP_COMMAND}")
+        elif self.comment_error:
+            lines.append(f"  远端评论发送失败（不重试）: {self.comment_error}")
+
+        label = SUBSCRIPTION_LABEL
+        if self.label_removed:
+            if self.ledger_status == LedgerStatus.UNSUBSCRIBED:
+                lines.append(
+                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；远端 sticky Ledger 已确认为 unsubscribed"
+                )
+            elif self.ledger_status == LedgerStatus.ACTIVE:
+                lines.append(
+                    "  label 已移除、远端增量复审已停止；Ledger 状态文本待命令 workflow 在默认分支可用后同步为 unsubscribed"
+                    "（当前 Action sticky Ledger status=active，未谎报 Ledger 已更新）"
+                )
+            elif self.ledger_status is not None:
+                lines.append(
+                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；"
+                    f"当前 sticky Ledger status={self.ledger_status.value}（非 unsubscribed，如实报告未改写）"
+                )
+            else:
+                lines.append(
+                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；"
+                    f"未检测到 Action 本人发布的有效 sticky Review Ledger，如实报告（不谎称 Ledger 已同步）"
+                )
+        else:
+            lines.append(f"  {label} label 移除未能确认：远端 label 仍可能存在，synchronize 复审风险未解除，请人工核查权限")
+
+        if self.label_error:
+            lines.append(f"  label 接口错误: {self.label_error}")
+        if self.ledger_read_error:
+            lines.append(f"  Ledger 只读核对失败（不影响 label 层结论，如实报告）: {self.ledger_read_error}")
+        lines.append(
+            "  边界声明: stop 绝不关闭/合并 PR、不删除分支、不 revert/reset 提交、不改代码、不 resolve/dismiss 任何 review 线程。"
+        )
         return lines

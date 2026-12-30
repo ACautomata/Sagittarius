@@ -5,32 +5,54 @@ shared-lock reads, queries GitHub read-only endpoints and local read-only git
 state, then delegates all convergence, classification, consistency, target
 selection, and snapshot drift rules to `ReviewPolicy` and domain models. It never
 persists loop state, writes leases, posts comments, or mutates labels.
+
+`EnsureReviewSubscription` is the shared exact-once subscription use case reused by
+`AttachReviewLoop` (#16), later auto-detect, draft `pending` -> ready activation,
+and explicit `resume` (#19/#20/#21).
 """
 
 from __future__ import annotations
 
 from review.model import (
+    ALWAYS_COMMAND,
+    STOP_COMMAND,
+    AttachQuery,
+    AttachReport,
+    BranchMappingFacts,
+    LedgerCodec,
+    LedgerStatus,
+    LoopStatus,
+    LoopStoreSnapshot,
+    PauseReason,
+    ReviewAssetInfo,
     ReviewIdentity,
     ReviewLedger,
     ReviewLoop,
     ReviewPolicy,
+    ReviewPortError,
+    ReviewPortErrorKind,
     ReviewPr,
     ReviewStateCorruptedError,
-    ReviewUsageError,
     ReviewStandardSnapshot,
+    ReviewUsageError,
     StatusQuery,
     StatusReport,
-    LedgerCodec,
-    LoopStoreSnapshot,
+    StopQuery,
+    StopReport,
+    SubscriptionOutcome,
+    SubscriptionPlanKind,
     IssueComment,
+    AttachStopPolicy,
 )
 from review.repository import (
+    Clock,
     LocalReadinessPort,
     LoopStateStore,
     ReviewAssetPort,
     ReviewGitHubPort,
     ReviewGitPort,
     SecretGatePort,
+    Sleeper,
 )
 
 
@@ -209,3 +231,620 @@ class InspectReviewStatus:
             asset_info.action_sha, override, default_model, rules_text
         )
         return snapshot, snapshot.review_model, model_var, default_model
+
+
+class EnsureReviewSubscription:
+    """Shared exact-once `@claude review always` + `claude-review:auto` label use case.
+
+    Contract for reuse by `attach`, auto-detection, draft `pending` -> ready, and `resume`:
+    - Never runs on terminal, `paused` (explicit `resume` must transition first), or
+      externally stopped loops.
+    - Uses `loop.subscription_requested` as durable intent marker persisted before
+      posting, so `@claude review always` is sent at most once per loop.
+    - Posts one exact single-line top-level comment via the user's `gh` identity,
+      observes label read-only over a bounded Clock/Sleeper window, then directly
+      ensures the label via the PR label API only when the comment command was
+      accepted but `issue_comment` did not add the label.
+    - On missing `write`/`maintain`/`admin` author permission or HTTP 403 on comment
+      or label writes, transitions the loop to `paused(command-permission-denied)`
+      and stops without retry storms.
+    """
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        rules: AttachStopPolicy | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.clock = clock
+        self.sleeper = sleeper
+        self.rules = rules or AttachStopPolicy()
+
+    def execute(self, loop: ReviewLoop, viewer_role: str) -> SubscriptionOutcome:
+        label = self.rules.subscription_label_name
+        label_present = False
+        if loop.subscription_requested:
+            pr_now = self.github.pull_request(loop.repo, str(loop.pr_number))
+            label_present = pr_now.has_label(label)
+        plan = self.rules.plan_subscription(loop, label_present)
+
+        if plan == SubscriptionPlanKind.REFUSE:
+            return SubscriptionOutcome(
+                loop=loop,
+                established=False,
+                comment_sent=False,
+                label_present=False,
+                reason=self.rules.subscription_refusal_reason(loop, label_present),
+            )
+        if plan == SubscriptionPlanKind.NOOP_SUBSCRIBED:
+            if loop.status == LoopStatus.PENDING:
+                loop.start_watching(self.clock.now(), self.rules.review_policy.wait_budget_seconds)
+                self.store.save_loop(loop)
+            return SubscriptionOutcome(
+                loop=loop,
+                established=True,
+                comment_sent=False,
+                label_present=True,
+                reason="订阅意图标记已存在且远端 label 已在，未重复发送 always 评论",
+            )
+        if plan == SubscriptionPlanKind.ENSURE_LABEL_ONLY:
+            return self._compensate_label_and_watch(loop)
+
+        if not self.rules.author_has_command_permission(viewer_role):
+            loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+            self.store.save_loop(loop)
+            return SubscriptionOutcome(
+                loop=loop,
+                established=False,
+                comment_sent=False,
+                label_present=False,
+                permission_denied=True,
+                reason=(
+                    f"评论作者权限为 {viewer_role or '未知'}，Action 仅接受 write/maintain/admin 权限的非 bot 作者评论命令；"
+                    "请将当前 gh 账号加入仓库 write/maintain/admin 权限后再重试，本工具绝不重试轰炸"
+                ),
+            )
+
+        loop.request_subscription(self.clock.now())
+        self.store.save_loop(loop)
+
+        try:
+            self.github.post_comment(loop.repo, loop.pr_number, ALWAYS_COMMAND)
+        except ReviewPortError as exc:
+            if self.rules.is_definitive_comment_rejection(exc):
+                loop.note_subscription_comment_rejected(self.clock.now())
+            if self.rules.is_permission_denied_error(exc):
+                loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+                self.store.save_loop(loop)
+                return SubscriptionOutcome(
+                    loop=loop,
+                    established=False,
+                    comment_sent=False,
+                    label_present=False,
+                    permission_denied=True,
+                    reason=self._permission_message(viewer_role, f"发送订阅评论返回权限错误: {exc}"),
+                )
+            return SubscriptionOutcome(
+                loop=loop,
+                established=False,
+                comment_sent=False,
+                label_present=False,
+                reason=f"发送订阅评论失败（未重试，订阅意图已记录防重）: {exc}",
+            )
+
+        if self._observe_label_added(loop.repo, loop.pr_number):
+            loop.start_watching(self.clock.now(), self.rules.review_policy.wait_budget_seconds)
+            self.store.save_loop(loop)
+            return SubscriptionOutcome(
+                loop=loop,
+                established=True,
+                comment_sent=True,
+                label_present=True,
+            )
+
+        return self._ensure_label_after_comment(loop, viewer_role, comment_sent=True)
+
+    def _compensate_label_and_watch(self, loop: ReviewLoop) -> SubscriptionOutcome:
+        label = self.rules.subscription_label_name
+        try:
+            self.github.add_label(loop.repo, loop.pr_number, label)
+            pr_now = self.github.pull_request(loop.repo, str(loop.pr_number))
+            present = pr_now.has_label(label)
+        except ReviewPortError as exc:
+            if self.rules.is_permission_denied_error(exc):
+                loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+                self.store.save_loop(loop)
+                return SubscriptionOutcome(
+                    loop=loop,
+                    established=False,
+                    comment_sent=False,
+                    label_present=False,
+                    permission_denied=True,
+                    reason=self._permission_message("", f"补偿性补齐 label 失败: {exc}"),
+                )
+            return SubscriptionOutcome(
+                loop=loop, established=False, comment_sent=False, label_present=False, reason=str(exc)
+            )
+        if present:
+            loop.start_watching(self.clock.now(), self.rules.review_policy.wait_budget_seconds)
+            self.store.save_loop(loop)
+            return SubscriptionOutcome(
+                loop=loop, established=True, comment_sent=False, label_present=True, label_fallback_used=True
+            )
+        loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+        self.store.save_loop(loop)
+        return SubscriptionOutcome(
+            loop=loop,
+            established=False,
+            comment_sent=False,
+            label_present=False,
+            permission_denied=True,
+            reason=f"{label} label 无法确保存在（补偿性 label 写入后仍未在 PR 上）",
+        )
+
+    def _ensure_label_after_comment(
+        self, loop: ReviewLoop, viewer_role: str, comment_sent: bool
+    ) -> SubscriptionOutcome:
+        label = self.rules.subscription_label_name
+        try:
+            self.github.add_label(loop.repo, loop.pr_number, label)
+        except ReviewPortError as exc:
+            if self.rules.is_permission_denied_error(exc):
+                loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+                self.store.save_loop(loop)
+                return SubscriptionOutcome(
+                    loop=loop,
+                    established=False,
+                    comment_sent=comment_sent,
+                    label_present=False,
+                    permission_denied=True,
+                    label_fallback_used=True,
+                    reason=self._permission_message(viewer_role, f"直接补 label 返回权限错误: {exc}"),
+                )
+            return SubscriptionOutcome(
+                loop=loop,
+                established=False,
+                comment_sent=comment_sent,
+                label_present=False,
+                label_fallback_used=True,
+                reason=f"直接补 label 失败: {exc}",
+            )
+        pr_after = self.github.pull_request(loop.repo, str(loop.pr_number))
+        if pr_after.has_label(label):
+            loop.start_watching(self.clock.now(), self.rules.review_policy.wait_budget_seconds)
+            self.store.save_loop(loop)
+            return SubscriptionOutcome(
+                loop=loop,
+                established=True,
+                comment_sent=comment_sent,
+                label_present=True,
+                label_fallback_used=True,
+            )
+        loop.pause(PauseReason.COMMAND_PERMISSION_DENIED, self.clock.now())
+        self.store.save_loop(loop)
+        return SubscriptionOutcome(
+            loop=loop,
+            established=False,
+            comment_sent=comment_sent,
+            label_present=False,
+            permission_denied=True,
+            label_fallback_used=True,
+            reason=f"{label} label 在兜底补齐后仍未能确认存在（疑似 label 写权限不足）",
+        )
+
+    def _observe_label_added(self, repo: str, pr_number: int) -> bool:
+        label = self.rules.subscription_label_name
+        deadline = self.clock.now() + self.rules.label_observe_timeout_seconds
+        while True:
+            try:
+                pr_now = self.github.pull_request(repo, str(pr_number))
+                if pr_now.has_label(label):
+                    return True
+            except ReviewPortError:
+                pass
+            now = self.clock.now()
+            if self.rules.observation_expired(now, deadline):
+                return False
+            delay = min(self.rules.label_poll_interval_seconds, max(0.0, deadline - now))
+            if delay <= 0:
+                return False
+            self.sleeper.sleep(delay)
+
+    @staticmethod
+    def _permission_message(role: str, detail: str) -> str:
+        role_txt = f"（当前角色={role}）" if role else ""
+        return (
+            f"{detail}；需要评论/label 作者具备仓库 write/maintain/admin 权限{role_txt}（或 fine-grained Issues/Pull requests: Write），"
+            "已暂停为 command-permission-denied，不重试轰炸"
+        )
+
+
+class AttachReviewLoop:
+    """Explicit `review attach` use case: pre-write validation -> atomic slot takeover -> subscription."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        secret_gate: SecretGatePort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        rules: AttachStopPolicy | None = None,
+        subscription: EnsureReviewSubscription | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.secret_gate = secret_gate
+        self.assets = assets
+        self.clock = clock
+        self.sleeper = sleeper
+        self.rules = rules or AttachStopPolicy()
+        self.subscription = subscription or EnsureReviewSubscription(
+            store, github, clock, sleeper, self.rules
+        )
+
+    def execute(self, query: AttachQuery) -> AttachReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+        session_id = query.session_id.strip()
+        if not session_id:
+            raise ReviewUsageError("缺少根 session_id：请传 --session-id 或在 Claude 会话环境变量下执行")
+
+        origin_repo = self.rules.resolve_repo(self.git.remote_urls(root))
+        target = self.rules.parse_attach_selector(query.selector, origin_repo)
+        target_repo = target.repo
+
+        def reject(
+            failures: tuple[str, ...],
+            notes: tuple[str, ...] = (),
+            pr: ReviewPr | None = None,
+            code: int = 1,
+        ) -> AttachReport:
+            return self._failure_report(
+                code, target_repo, pr, query.session_id, str(root), failures, notes
+            )
+
+        identity: ReviewIdentity
+        try:
+            identity = self.github.check_auth()
+            viewer_role = self.github.viewer_permission(target_repo, identity.viewer_login)
+        except ReviewPortError as exc:
+            hint = "请先运行 `gh auth login` 完成 gh 认证后重试。" if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED else ""
+            return reject((f"gh 认证或仓库权限不可用: {exc}",), (hint,) if hint else ())
+
+        if self.secret_gate.is_secret_disabled(target_repo):
+            return reject(
+                ("仓库存在「缺 ANTHROPIC_API_KEY secret 禁用」标记，AI review 当前禁用，attach 拒绝订阅",),
+                (
+                    "请由仓库管理员在 GitHub Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY（切勿在对话粘贴 API key），"
+                    "随后重跑 `init` 清除禁用标记再 attach。",
+                    "本次未发送订阅评论、未改 label、未启动 watcher。",
+                ),
+            )
+
+        try:
+            pr = self.github.pull_request(target_repo, target.query_arg())
+        except ReviewPortError as exc:
+            return reject((f"目标 PR 不存在或无法读取（state==OPEN 校验未通过）: {exc}",))
+
+        pr_rejections = self.rules.pr_attach_rejections(pr, target_repo, origin_repo or "")
+        if origin_repo is None:
+            pr_rejections = (*pr_rejections, "本地 origin remote 不是可识别的 GitHub 仓库，无法确认同仓库边界")
+        if pr_rejections:
+            return reject(pr_rejections, pr=pr)
+
+        current_branch = self.git.current_branch(root)
+        local_head = self.git.head_sha(root)
+        dirty = self.git.dirty_entries(root)
+        local_for_facts = current_branch
+        facts = BranchMappingFacts(
+            local_branch=local_for_facts,
+            local_head=local_head,
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+        )
+        mapping_rej = self.rules.branch_mapping_rejection(pr, facts)
+        ctx_failures: list[str] = []
+        if mapping_rej:
+            ctx_failures.append(mapping_rej)
+        ctx_failures.extend(self.rules.workspace_context_rejections(pr, facts, dirty))
+        if ctx_failures:
+            return reject(tuple(ctx_failures), pr=pr)
+
+        try:
+            snap_now = self._current_snapshot(pr, target_repo)
+        except ReviewPortError as exc:
+            return reject((f"评审标准快照只读读取失败，未接管: {exc}",), pr=pr)
+
+        snap = self.store.snapshot()
+        now = self.clock.now()
+        superseded_loops: list[ReviewLoop] = []
+        for old in self.rules.select_takeover_targets(snap, session_id, pr.number):
+            old.pause(PauseReason.SUPERSEDED_BY_ATTACH, now)
+            superseded_loops.append(old)
+
+        local_branch = current_branch or pr.head_branch
+        existing = snap.loop_by_key(f"{session_id}#{pr.number}")
+        if existing is None:
+            loop = ReviewLoop.for_attach(
+                session_id, target_repo, str(root), pr, local_branch, now, snap_now, query.agent_id
+            )
+        else:
+            loop = existing
+            if query.agent_id:
+                loop.record_agent_source(query.agent_id, now)
+            if not loop.prepare_for_attach(
+                pr.url, pr.head_branch, local_branch, pr.base_branch, pr.head_sha, now, snap_now,
+                worktree=str(root), repo_root=str(root),
+            ):
+                return reject(("模型拒绝绑定接管上下文（prepare_for_attach 守卫未通过），未写入任何状态",), pr=pr)
+
+        self.store.save_batch((*superseded_loops, loop))
+        superseded_lines = self._superseded_notes(superseded_loops)
+
+        if pr.is_draft:
+            notes = (
+                "draft PR 已登记为 pending，占用当前 session 槽位但不建立远端订阅；转 ready 后由显式 resume/订阅激活入口衔接评审。",
+            )
+            return AttachReport(
+                exit_code=0,
+                repo=target_repo,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                head_sha=pr.head_sha,
+                loop_status=loop.status.value,
+                worktree=str(root),
+                session_id=session_id,
+                is_draft=True,
+                label_present=pr.has_label(self.rules.subscription_label_name),
+                superseded_lines=superseded_lines,
+                notes=notes,
+            )
+
+        outcome = self.subscription.execute(loop, viewer_role)
+        if outcome.established and loop.status == LoopStatus.WATCHING:
+            return AttachReport(
+                exit_code=0,
+                repo=target_repo,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                head_sha=pr.head_sha,
+                loop_status=loop.status.value,
+                worktree=str(root),
+                session_id=session_id,
+                comment_sent=outcome.comment_sent,
+                label_present=outcome.label_present,
+                label_fallback_used=outcome.label_fallback_used,
+                superseded_lines=superseded_lines,
+            )
+
+        failures = [outcome.reason or "远端评审订阅未能建立"]
+        return AttachReport(
+            exit_code=1,
+            repo=target_repo,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            head_sha=pr.head_sha,
+            loop_status=loop.status.value,
+            pause_reason=loop.pause_reason,
+            worktree=str(root),
+            session_id=session_id,
+            comment_sent=outcome.comment_sent,
+            label_present=outcome.label_present,
+            label_fallback_used=outcome.label_fallback_used,
+            failures=tuple(failures),
+            superseded_lines=superseded_lines,
+        )
+
+    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
+        info: ReviewAssetInfo = self.assets.info()
+        model_var = info.review_model_variable or self.rules.review_policy.model_variable_name
+        override = self.github.repo_variable(target_repo, model_var)
+        rules_text = self.github.file_text(target_repo, pr.base_branch, self.rules.review_policy.rules_file_name)
+        if rules_text is None:
+            default_branch = self.github.default_branch(target_repo)
+            if default_branch and default_branch != pr.base_branch:
+                rules_text = self.github.file_text(
+                    target_repo, default_branch, self.rules.review_policy.rules_file_name
+                )
+        return self.rules.build_snapshot(info, override, rules_text)
+
+    def _superseded_notes(self, old_loops: tuple[ReviewLoop, ...] | list[ReviewLoop]) -> tuple[str, ...]:
+        label = self.rules.subscription_label_name
+        lines: list[str] = []
+        for old in old_loops:
+            prefix = (
+                f"旧 PR #{old.pr_number} 已本地转为 paused(superseded-by-attach) 并吊销 watcher 租约/代次（不再后台改码）；"
+            )
+            try:
+                old_pr = self.github.pull_request(old.repo, str(old.pr_number))
+                has_label = old_pr.has_label(label)
+            except ReviewPortError:
+                has_label = None
+            if has_label is True:
+                lines.append(
+                    prefix
+                    + f"远端只读订阅仍保留：{label} label 未改动、未发远端 stop；后续推送仍可能产生 Anthropic API 评审费用。"
+                    + f"如需停止远端订阅请对该 PR 执行 review stop（PR #{old.pr_number}）。"
+                )
+            elif has_label is False:
+                lines.append(
+                    prefix + f"只读核对确认旧 PR 当前无 {label} label（未保留远端 label 订阅），本地未改动其远端 label。"
+                )
+            else:
+                lines.append(
+                    prefix + "旧 PR 远端 label 只读核对失败；本地未改动其远端 label（若此前已订阅，远端仍可能产生评审费用）。"
+                )
+        return tuple(lines)
+
+    @staticmethod
+    def _failure_report(
+        code: int,
+        repo: str,
+        pr: ReviewPr | None,
+        session_id: str,
+        worktree: str,
+        failures: tuple[str, ...],
+        notes: tuple[str, ...],
+    ) -> AttachReport:
+        return AttachReport(
+            exit_code=code,
+            repo=repo,
+            pr_number=pr.number if pr else None,
+            pr_url=pr.url if pr else "",
+            head_sha=pr.head_sha if pr else "",
+            loop_status="",
+            worktree=worktree,
+            session_id=session_id,
+            failures=failures,
+            notes=notes,
+        )
+
+
+class StopReviewLoop:
+    """Explicit `review stop`: local stop + slot release in lock first, then exact remote stop."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        rules: AttachStopPolicy | None = None,
+        codec: LedgerCodec | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.clock = clock
+        self.sleeper = sleeper
+        self.rules = rules or AttachStopPolicy()
+        self.codec = codec or LedgerCodec()
+
+    def execute(self, query: StopQuery) -> StopReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+
+        origin_repo = self.rules.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        current_branch = self.git.current_branch(root)
+        resolution = self.rules.resolve_stop_target(
+            snap, query.session_id, query.selector, origin_repo, root, current_branch
+        )
+        if resolution.ambiguous:
+            return StopReport(
+                exit_code=1,
+                target_note=resolution.note,
+                failures=("停止目标存在多个候选循环，未做任何远端写；请显式传入 PR URL 或编号",),
+            )
+
+        loop = resolution.loop
+        target_repo = resolution.target.repo or origin_repo or (loop.repo if loop else "")
+        target_num = resolution.target.number or (loop.pr_number if loop else None)
+        if target_num is None or not target_repo:
+            return StopReport(
+                exit_code=1,
+                target_note=resolution.note,
+                failures=("未找到当前 session 拥有的循环或可解析的目标 PR；未做任何远端写，请显式指定 PR URL 或编号",),
+            )
+
+        # 1. Local first: revoke lease/generation, mark stopped (or keep terminal audit status), release slot.
+        local_note: str
+        if loop is not None:
+            prior_status = loop.status
+            loop.stop(self.clock.now())
+            self.store.save_loop(loop)
+            if loop.status == LoopStatus.STOPPED:
+                local_note = (
+                    f"本地循环已在锁内停止并持久化为 stopped（原状态 {prior_status.value}），"
+                    "watcher 租约已吊销、代次已递增，session 槽位已释放，只读审计记录保留"
+                )
+            else:
+                local_note = f"本地循环原已处终态 {prior_status.value}，已确认释放 session 槽位映射，审计记录保留"
+        else:
+            local_note = "本地无对应循环记录（session 槽位无该绑定）；按显式/解析目标继续执行远端取消订阅"
+
+        # 2. Remote: one exact single-line `@claude review stop` comment, then ensure label removed.
+        comment_sent = False
+        comment_error = ""
+        try:
+            self.github.post_comment(target_repo, target_num, STOP_COMMAND)
+            comment_sent = True
+        except ReviewPortError as exc:
+            comment_error = str(exc)
+
+        label_removed = self._observe_label_removed(target_repo, target_num)
+        label_error = ""
+        if not label_removed:
+            try:
+                self.github.remove_label(target_repo, target_num, self.rules.subscription_label_name)
+            except ReviewPortError as exc:
+                label_error = str(exc)
+            label_removed = self._observe_label_removed(target_repo, target_num)
+
+        # 3. Read-only Ledger status check so Ledger text sync is never misreported.
+        ledger = None
+        ledger_read_error = ""
+        try:
+            identity = self.github.review_identity(target_repo)
+            comments = self.github.issue_comments(target_repo, target_num)
+            ledger = self.codec.decode_from_comments(comments, identity)
+        except ReviewPortError as exc:
+            ledger_read_error = str(exc)
+
+        pr_url = f"https://github.com/{target_repo}/pull/{target_num}"
+        if loop is not None and loop.repo == target_repo and loop.pr_number == target_num:
+            pr_url = loop.pr_url or pr_url
+        exit_code = 0 if label_removed else 1
+        failures: tuple[str, ...] = ()
+        if not label_removed:
+            failures = ("远端 claude-review:auto label 移除后仍未确认消失，远端增量复审风险未解除",)
+        return StopReport(
+            exit_code=exit_code,
+            repo=target_repo,
+            pr_number=target_num,
+            pr_url=pr_url,
+            local_note=local_note,
+            comment_sent=comment_sent,
+            comment_error=comment_error,
+            label_removed=label_removed,
+            label_error=label_error,
+            ledger_status=ledger.status if ledger is not None else None,
+            ledger_read_error=ledger_read_error,
+            failures=failures,
+        )
+
+    def _observe_label_removed(self, repo: str, pr_number: int) -> bool:
+        label = self.rules.subscription_label_name
+        deadline = self.clock.now() + self.rules.stop_observe_timeout_seconds
+        while True:
+            try:
+                pr_now = self.github.pull_request(repo, str(pr_number))
+                if not pr_now.has_label(label):
+                    return True
+            except ReviewPortError:
+                pass
+            now = self.clock.now()
+            if now >= deadline:
+                return False
+            delay = min(self.rules.stop_poll_interval_seconds, max(0.0, deadline - now))
+            if delay <= 0:
+                return False
+            self.sleeper.sleep(delay)

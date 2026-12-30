@@ -63,3 +63,33 @@ class LocalReviewGit:
             if cleaned and cleaned not in urls:
                 urls.append(cleaned)
         return urls
+
+    def branch_remote(self, root: Path, branch: str) -> str | None:
+        return self._git_config_value(root, f"branch.{branch}.remote")
+
+    def branch_merge_ref(self, root: Path, branch: str) -> str | None:
+        return self._git_config_value(root, f"branch.{branch}.merge")
+
+    def remote_tracking_sha(self, root: Path, remote_branch: str) -> str | None:
+        result = self.runner.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"refs/remotes/origin/{remote_branch}",
+            ],
+            cwd=root,
+        )
+        if result.returncode != 0:
+            return None
+        text = result.stdout.decode("utf-8", errors="replace").strip()
+        return text or None
+
+    def _git_config_value(self, root: Path, key: str) -> str | None:
+        result = self.runner.run(["git", "--no-optional-locks", "config", "--get", key], cwd=root)
+        if result.returncode != 0:
+            return None
+        text = result.stdout.decode("utf-8", errors="replace").strip()
+        return text or None

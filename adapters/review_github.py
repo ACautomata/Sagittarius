@@ -15,6 +15,7 @@ from review.model import (
     IssueComment,
     ReviewIdentity,
     ReviewPortError,
+    ReviewPortErrorKind,
     ReviewPr,
     ReviewSummary,
     ReviewThread,
@@ -23,7 +24,7 @@ from review.model import (
 PR_VIEW_FIELDS = (
     "number,url,state,isDraft,headRefName,headRefOid,baseRefName,"
     "headRepositoryNameWithOwner,isCrossRepository,labels,mergeable,mergeStateStatus,"
-    "reviewDecision,reviews"
+    "reviewDecision,reviews,body"
 )
 
 THREADS_QUERY = (
@@ -38,7 +39,7 @@ THREADS_QUERY = (
 
 
 class GhReviewGateway:
-    """Implements ReviewGitHubPort using strictly read-only `gh` commands."""
+    """Implements ReviewGitHubPort; `status` only calls read methods, attach/stop own explicit writes."""
 
     def __init__(self, runner: CommandRunner, bot_login: str = DEFAULT_BOT_LOGIN, cwd: Path | None = None) -> None:
         self.runner = runner
@@ -231,8 +232,68 @@ class GhReviewGateway:
             branch = branch.get("name")
         return str(branch or "main")
 
-    def _gh(self, args: list[str], label: str) -> CommandResult:
-        return self.runner.run(["gh", *args], cwd=self.cwd)
+    def check_auth(self) -> ReviewIdentity:
+        status = self._gh(["auth", "status"], "gh auth status")
+        if status.returncode != 0:
+            err = self._error("gh auth status", status)
+            raise ReviewPortError(
+                "gh auth status",
+                err.detail or "gh 未认证",
+                status_code=401,
+                kind=ReviewPortErrorKind.AUTH_REQUIRED,
+            )
+        result = self._gh(["api", "user"], "gh api user (auth identity)")
+        if result.returncode != 0:
+            raise self._error("gh api user", result)
+        data = self._json_dict(result.stdout, "gh api user")
+        login = str(data.get("login") or "").strip()
+        if not login:
+            raise ReviewPortError("gh api user", "gh 认证身份 login 为空", status_code=401)
+        return ReviewIdentity(viewer_login=login, bot_login=self.bot_login)
+
+    def viewer_permission(self, repo: str, login: str) -> str:
+        endpoint = f"repos/{repo}/collaborators/{quote(login, safe='')}/permission"
+        result = self._gh(["api", endpoint], "gh api collaborator permission")
+        if result.returncode != 0:
+            raise self._error("gh api collaborator permission", result)
+        data = self._json_dict(result.stdout, "gh api collaborator permission")
+        perm = data.get("permission")
+        if not isinstance(perm, str) or not perm.strip():
+            raise ReviewPortError("gh api collaborator permission", "响应缺少 permission 字段")
+        return perm.strip().lower()
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> None:
+        result = self._gh(
+            ["pr", "comment", str(pr_number), "--repo", repo, "--body", body],
+            "gh pr comment",
+        )
+        if result.returncode != 0:
+            raise self._error("gh pr comment", result)
+
+    def add_label(self, repo: str, pr_number: int, label: str) -> None:
+        endpoint = f"repos/{repo}/issues/{pr_number}/labels"
+        payload = json.dumps({"labels": [label]}).encode("utf-8")
+        result = self._gh(
+            ["api", "-X", "POST", "--input", "-", endpoint],
+            "gh api add label",
+            input_bytes=payload,
+        )
+        if result.returncode != 0:
+            raise self._error("gh api add label", result)
+
+    def remove_label(self, repo: str, pr_number: int, label: str) -> None:
+        endpoint = f"repos/{repo}/issues/{pr_number}/labels/{quote(label, safe='')}"
+        result = self._gh(["api", "-X", "DELETE", endpoint], "gh api remove label")
+        if result.returncode != 0:
+            err = self._error("gh api remove label", result)
+            if err.status_code == 404:
+                return
+            raise err
+
+    def _gh(
+        self, args: list[str], label: str, input_bytes: bytes | None = None
+    ) -> CommandResult:
+        return self.runner.run(["gh", *args], cwd=self.cwd, input_bytes=input_bytes)
 
     def _error(self, operation: str, result: CommandResult) -> ReviewPortError:
         stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else str(result.stderr)
@@ -242,7 +303,7 @@ class GhReviewGateway:
             status = 404
             detail = f"{operation}: 目标 PR 或资源不存在（{stderr.strip()[:200]}）"
             return ReviewPortError(operation, detail, status_code=status)
-        if "http 401" in lowered or "bad credentials" in lowered or "authentication" in lowered:
+        if "http 401" in lowered or "bad credentials" in lowered or "authentication" in lowered or "not logged in" in lowered:
             status = 401
         elif "http 403" in lowered or "resource not accessible" in lowered:
             status = 403
