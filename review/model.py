@@ -13,6 +13,8 @@ import base64
 import hashlib
 import json
 import re
+import shlex
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -125,6 +127,7 @@ class PauseReason(StrEnum):
     SUPERSEDED_BY_ATTACH = "superseded-by-attach"
     SECRET_MISSING = "secret-missing"
     COMMAND_PERMISSION_DENIED = "command-permission-denied"
+    IMPORTANT_AMBIGUOUS = "important-ambiguous"
 
     def label_zh(self) -> str:
         labels = {
@@ -148,6 +151,7 @@ class PauseReason(StrEnum):
             PauseReason.SUPERSEDED_BY_ATTACH: "被显式 attach 的新 PR 接管（旧循环本地暂停，远端订阅保留）",
             PauseReason.SECRET_MISSING: "仓库缺少 ANTHROPIC_API_KEY secret，AI review 被禁用（配好后重跑 init 并显式 resume）",
             PauseReason.COMMAND_PERMISSION_DENIED: "评论命令作者缺少 write/maintain/admin 权限，订阅命令未生效",
+            PauseReason.IMPORTANT_AMBIGUOUS: "存在含义歧义或相互冲突的开放 Important（需暂停确认，绝不盲目照改）",
         }
         return labels[self]
 
@@ -1197,6 +1201,15 @@ class ReviewSummary:
 
 
 @dataclass(frozen=True)
+class ReviewComment:
+    """One inline review comment node within a review thread."""
+
+    author: str = ""
+    body: str = ""
+    url: str = ""
+
+
+@dataclass(frozen=True)
 class ReviewThread:
     id: str
     is_resolved: bool
@@ -1205,6 +1218,7 @@ class ReviewThread:
     url: str = ""
     body: str = ""
     is_outdated: bool = False
+    replies: tuple[ReviewComment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2168,5 +2182,1073 @@ class StopReport:
             lines.append(f"  Ledger 只读核对失败（不影响 label 层结论，如实报告）: {self.ledger_read_error}")
         lines.append(
             "  边界声明: stop 绝不关闭/合并 PR、不删除分支、不 revert/reset 提交、不改代码、不 resolve/dismiss 任何 review 线程。"
+        )
+        return lines
+
+
+@dataclass(frozen=True)
+class VerificationProcessResult:
+    """Result of one native verification process invocation (argv array execution)."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class VerificationCommand:
+    """One discovered native verification command (executed as an argv array)."""
+
+    argv: tuple[str, ...]
+    source: str
+    reason: str = ""
+
+    def display(self) -> str:
+        return shlex.join(list(self.argv))
+
+
+@dataclass(frozen=True)
+class VerificationPlan:
+    """Ordered native verification plan for the current target repo and relevant files."""
+
+    commands: tuple[VerificationCommand, ...] = ()
+    changed_paths: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.commands
+
+
+@dataclass(frozen=True)
+class VerificationInputs:
+    """Existing declaration file contents and presence flags read from target root."""
+
+    makefile: str | None = None
+    package_json: str | None = None
+    pyproject: str | None = None
+    present_files: tuple[str, ...] = ()
+    changed_paths: tuple[str, ...] = ()
+
+
+class VerificationPolicy:
+    """Pure native verification discovery, relevance ordering, and summary rules."""
+
+    MAKE_TARGET_ORDER = ("test", "check", "lint", "typecheck")
+    PACKAGE_SCRIPT_ORDER = ("test", "lint", "typecheck", "check")
+    VISUAL_SUFFIXES = (
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico",
+        ".psd", ".sketch", ".fig", ".xd", ".ai", ".pdf", ".mp4", ".mov", ".webm",
+    )
+    MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*(?:[ \t]+[A-Za-z0-9][A-Za-z0-9_.-]*)*)[ \t]*::?(?![=])")
+    PACKAGE_MANAGERS = (
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lockb", "bun"),
+        ("bun.lock", "bun"),
+    )
+    PROBE_FILES = (
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        "bun.lock",
+        "package-lock.json",
+        "go.mod",
+        "Cargo.toml",
+        "CMakeLists.txt",
+    )
+    DECLARATION_FILES = ("Makefile", "package.json", "pyproject.toml") + PROBE_FILES
+
+    def __init__(
+        self,
+        per_command_timeout_seconds: float = 180.0,
+        total_timeout_seconds: float = 600.0,
+        tail_max_chars: int = 2000,
+    ) -> None:
+        self.per_command_timeout_seconds = per_command_timeout_seconds
+        self.total_timeout_seconds = total_timeout_seconds
+        self.tail_max_chars = tail_max_chars
+
+    def discover(self, inputs: VerificationInputs) -> VerificationPlan:
+        py_group: list[VerificationCommand] = []
+        py_argv_map = {
+            "pytest": ("pytest",),
+            "ruff": ("ruff", "check", "."),
+            "mypy": ("mypy", "."),
+            "unittest": ("python3", "-m", "unittest"),
+        }
+        for tool_name in self.declared_python_tools(inputs.pyproject):
+            py_group.append(
+                VerificationCommand(
+                    argv=py_argv_map[tool_name],
+                    source="pyproject.toml",
+                    reason=f"pyproject.toml 已声明 {tool_name} 原生工具链",
+                )
+            )
+        make_group: list[VerificationCommand] = []
+        pkg_group: list[VerificationCommand] = []
+        other_group: list[VerificationCommand] = []
+        present_set = set(inputs.present_files)
+        if "go.mod" in present_set:
+            other_group.append(VerificationCommand(("go", "test", "./..."), "go.mod", "go.mod 已声明 Go 模块"))
+        if "Cargo.toml" in present_set:
+            other_group.append(VerificationCommand(("cargo", "test"), "Cargo.toml", "Cargo.toml 已声明 Rust crate"))
+        if "CMakeLists.txt" in present_set:
+            other_group.append(
+                VerificationCommand(("ctest", "--output-on-failure"), "CMakeLists.txt", "CMake/CTest 已声明构建测试入口")
+            )
+
+        for target in self.selected_make_targets(inputs.makefile):
+            make_group.append(
+                VerificationCommand(
+                    argv=("make", target),
+                    source="Makefile",
+                    reason=f"仓库 Makefile 已声明标准目标 {target}",
+                )
+            )
+
+        pm = self.package_manager(inputs.present_files)
+        for script in self.declared_package_scripts(inputs.package_json):
+            pkg_group.append(
+                VerificationCommand(
+                    argv=(pm, "run", script),
+                    source="package.json",
+                    reason=f"package.json scripts.{script}（锁文件识别 {pm} run）",
+                )
+            )
+
+        has_py = self._has_python_paths(inputs.changed_paths)
+        has_ts_js = self._has_ts_js_paths(inputs.changed_paths)
+        if has_ts_js and not has_py:
+            groups = (pkg_group, make_group, py_group, other_group)
+        elif has_py and not has_ts_js:
+            groups = (py_group, make_group, pkg_group, other_group)
+        else:
+            groups = (make_group, pkg_group, py_group, other_group)
+
+        ordered: list[VerificationCommand] = []
+        for group in groups:
+            ordered.extend(group)
+        return VerificationPlan(commands=tuple(ordered), changed_paths=tuple(inputs.changed_paths))
+
+    def makefile_targets(self, text: str | None) -> tuple[str, ...]:
+        if text is None:
+            return ()
+        found: list[str] = []
+        for raw_line in text.splitlines():
+            if raw_line.startswith("\t") or raw_line.lstrip().startswith("#"):
+                continue
+            match = self.MAKEFILE_TARGET_RE.match(raw_line)
+            if not match:
+                continue
+            for token in match.group(1).split():
+                if token.startswith(".") or "%" in token or "$" in token:
+                    continue
+                if token not in found:
+                    found.append(token)
+        return tuple(found)
+
+    def selected_make_targets(self, text: str | None) -> tuple[str, ...]:
+        declared = set(self.makefile_targets(text))
+        return tuple(t for t in self.MAKE_TARGET_ORDER if t in declared)
+
+    def declared_python_tools(self, text: str | None) -> tuple[str, ...]:
+        if not text:
+            return ()
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return ()
+        tool_table = parsed.get("tool") if isinstance(parsed.get("tool"), dict) else {}
+        deps: list[str] = []
+        project = parsed.get("project") if isinstance(parsed.get("project"), dict) else {}
+        raw_deps = project.get("dependencies") if isinstance(project.get("dependencies"), list) else []
+        deps.extend(str(d) for d in raw_deps)
+        opt_deps = project.get("optional-dependencies")
+        if isinstance(opt_deps, dict):
+            for group in opt_deps.values():
+                if isinstance(group, list):
+                    deps.extend(str(d) for d in group)
+        groups = parsed.get("dependency-groups")
+        if isinstance(groups, dict):
+            for group in groups.values():
+                if isinstance(group, list):
+                    deps.extend(str(d) for d in group)
+
+        declared: list[str] = []
+        for name in ("pytest", "ruff", "mypy", "unittest"):
+            in_tool = isinstance(tool_table, dict) and name in tool_table
+            pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
+            if in_tool or any(pat.search(d) for d in deps):
+                declared.append(name)
+        return tuple(declared)
+
+    def package_manager(self, present_files: Sequence[str]) -> str:
+        present = set(present_files)
+        for filename, manager in self.PACKAGE_MANAGERS:
+            if filename in present:
+                return manager
+        return "npm"
+
+    def declared_package_scripts(self, text: str | None) -> tuple[str, ...]:
+        if not text:
+            return ()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return ()
+        if not isinstance(parsed, dict):
+            return ()
+        scripts = parsed.get("scripts")
+        if not isinstance(scripts, dict):
+            return ()
+        selected: list[str] = []
+        for name in self.PACKAGE_SCRIPT_ORDER:
+            val = scripts.get(name)
+            if isinstance(val, str) and val.strip() and "no test specified" not in val:
+                selected.append(name)
+        return tuple(selected)
+
+    def tail_summary(self, stdout: str, stderr: str, max_chars: int | None = None) -> str:
+        limit = self.tail_max_chars if max_chars is None else max_chars
+        parts: list[str] = []
+        clean_out = (stdout or "").strip("\n")
+        clean_err = (stderr or "").strip("\n")
+        if clean_out:
+            parts.append(clean_out)
+        if clean_err:
+            parts.append(clean_err)
+        combined = "\n".join(parts)
+        combined = SecretRedactor().redact(combined)
+        if len(combined) > limit:
+            return "…（尾部截断）…\n" + combined[-max(0, limit - 20) :]
+        return combined
+
+    def non_interactive_env(self) -> dict[str, str]:
+        return {
+            "CI": "true",
+            "GIT_TERMINAL_PROMPT": "0",
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+            "DEBIAN_FRONTEND": "noninteractive",
+        }
+
+    def changed_paths_from_porcelain(self, entries: Sequence[str]) -> tuple[str, ...]:
+        paths: list[str] = []
+        for entry in entries:
+            if len(entry) < 4:
+                continue
+            raw = entry[3:]
+            if " -> " in raw:
+                raw = raw.rsplit(" -> ", 1)[1]
+            cleaned = raw.strip().strip('"')
+            if cleaned and cleaned not in paths:
+                paths.append(cleaned)
+        return tuple(paths)
+
+    def _has_python_paths(self, paths: Sequence[str]) -> bool:
+        return any(p.endswith(".py") for p in paths)
+
+    def _has_ts_js_paths(self, paths: Sequence[str]) -> bool:
+        suffixes = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+        return any(p.endswith(suffixes) for p in paths)
+
+
+@dataclass(frozen=True)
+class PrepareQuery:
+    start: Path
+    selector: str
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class PrepareGateFacts:
+    loop: ReviewLoop
+    pr: ReviewPr
+    root: Path
+    session_id: str
+    current_branch: str | None
+    local_head: str | None
+    branch_facts: BranchMappingFacts
+    dirty_entries: tuple[str, ...]
+    ledger: ReviewLedger | None
+    snapshot_now: ReviewStandardSnapshot | None
+    other_checks: tuple[CheckItem, ...] = ()
+    verification_plan: VerificationPlan = field(default_factory=VerificationPlan)
+    human_signals: HumanSignalAssessment = field(default_factory=lambda: HumanSignalAssessment())
+
+
+@dataclass(frozen=True)
+class PrepareDecision:
+    enter_fixing: bool = False
+    pause_reason: PauseReason | None = None
+    mark_converged: bool = False
+    close_terminal: bool = False
+    code_important: tuple[Finding, ...] = ()
+    non_code_important: tuple[Finding, ...] = ()
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrepareReport:
+    exit_code: int
+    repo: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    head_sha: str = ""
+    loop_status: str = ""
+    pause_reason: PauseReason | None = None
+    worktree: str = ""
+    session_id: str = ""
+    entered_fixing: bool = False
+    code_important: tuple[Finding, ...] = ()
+    non_code_important: tuple[Finding, ...] = ()
+    nit_preview: tuple[Finding, ...] = ()
+    nit_total: int = 0
+    pre_existing: tuple[Finding, ...] = ()
+    other_failing_checks: tuple[CheckItem, ...] = ()
+    human_signals: HumanSignalAssessment = field(default_factory=lambda: HumanSignalAssessment())
+    verification_plan: VerificationPlan = field(default_factory=VerificationPlan)
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        lines = [f"review prepare 结果（退出码 {self.exit_code}）"]
+        if self.pr_number is not None:
+            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
+        lines.extend([
+            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}；head_sha: {self.head_sha or '未知'}",
+            f"  本地循环状态: {self.loop_status or '未绑定'}",
+        ])
+        if self.pause_reason is not None:
+            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
+        lines.append(
+            f"  是否进入 fixing: {'是（仅门禁与计划，未改代码、未提交、未推送）' if self.entered_fixing else '否'}"
+        )
+
+        lines.append("[1. 开放 Important 可执行修复摘要（仅 AI Reviewer 含义明确的 Important）]")
+        if self.code_important:
+            for item in self.code_important:
+                loc = f"[{item.location}] " if item.location else ""
+                fp = f" (fingerprint={item.fingerprint})" if item.fingerprint else ""
+                lines.append(f"  - {loc}{item.brief(240)}{fp}")
+        else:
+            lines.append("  - 无可执行的开放 Important 代码问题")
+        lines.append("[2. 修复范围边界（不自动修改的非代码/非本票范围内容）]")
+        if self.non_code_important:
+            lines.append("  排除的图像/截图/设计稿/视觉稿等非代码产物 Important（绝不自动修改）:")
+            for item in self.non_code_important:
+                loc = f"[{item.location}] " if item.location else ""
+                lines.append(f"  - {loc}{item.brief()}")
+        lines.append(
+            f"  Nit 与 Pre-existing 不触发修复、不进入改码、不单独提交（Nit 展示 {len(self.nit_preview)}/{self.nit_total} 条；Pre-existing {len(self.pre_existing)} 条）:"
+        )
+        for nit in self.nit_preview:
+            lines.append(f"    - Nit: {nit.brief()}")
+        for pe in self.pre_existing[:5]:
+            lines.append(f"    - Pre-existing: {pe.brief()}")
+        lines.append("  人工意见不属于自动修复意见：人工修改要求/反对/歧义会触发 paused(human-review)，绝不照人工意见自动改码。")
+        lines.append("  普通 CI 检查失败只列出诊断、绝不自动修复（修复范围严格限定 AI Reviewer 的 Important 代码问题）:")
+        if self.other_failing_checks:
+            for chk in self.other_failing_checks:
+                url_txt = f" {chk.url}" if chk.url else ""
+                lines.append(f"    - {chk.name}: {chk.display_state()}{url_txt}（普通 CI 失败，非自动修复范围）")
+        else:
+            lines.append("    - 当前未查询到其他失败的普通 CI 检查（git-flow 必需检查亦不属自动改码依据）")
+
+        lines.append("[3. 原生验证计划（严格使用目标仓库既有声明，绝不新建 scripts/ 或改写 Makefile/package.json）]")
+        if self.verification_plan.is_empty:
+            lines.append("  缺少可识别验证方式（未找到仓库已声明的原生验证入口）")
+        else:
+            for idx, cmd in enumerate(self.verification_plan.commands, start=1):
+                lines.append(f"  {idx}. {cmd.display()}  [来源: {cmd.source}；{cmd.reason}]")
+
+        lines.append("[4. 人工评审信号与普通讨论（保护人的权威；人工意见绝不进入自动改码清单）]")
+        if self.human_signals.has_blocking:
+            lines.append("  阻塞性人工评审信号（触发 paused(human-review)，需人工处理并显式 resume，本地绝不 resolve/dismiss）:")
+            for item in self.human_signals.blocking:
+                loc = f" [{item.location}]" if item.location else ""
+                url_txt = f" {item.url}" if item.url else ""
+                lines.append(f"    - {item.kind.value}{loc} ({item.source}) {item.author}: {item.summary}{url_txt}")
+        else:
+            lines.append("  无阻塞性人工评审信号（CHANGES_REQUESTED/修改要求/反对/歧义均为 0）。")
+        if self.human_signals.discussion:
+            lines.append("  普通讨论/背景/问答（只展示，不阻塞，不自动照改）:")
+            for item in self.human_signals.discussion[:10]:
+                lines.append(f"    - [{item.source}] {item.author}: {item.summary}")
+
+        if self.failures:
+            lines.append("  未进入修复/门禁失败原因:")
+            lines.extend(f"    - {item}" for item in self.failures)
+        lines.extend(f"  说明: {note}" for note in self.notes)
+        lines.append(
+            "  下一步（由当前会话模型执行改码，本插件绝不启动后台 LLM 进程改码）: "
+            f"当前会话模型在绑定 worktree 用常规 Edit/Write 修复上述 Important；改码后运行原生验证协作入口: "
+            f"{ReviewFixPolicy().verify_command(self.pr_number or 0, self.worktree, self.session_id)}"
+        )
+        lines.append(
+            "  边界声明: review prepare 绝不 git commit / git push，绝不运行 git stash / git reset --hard / checkout -- . 或 fetch 覆盖，"
+            "绝不写 settings.json / REVIEW.md，绝不调用 resolve thread 或 dismiss review。"
+        )
+        return lines
+
+
+class HumanSignalKind(StrEnum):
+    CHANGES_REQUESTED = "changes_requested"
+    CHANGE_REQUEST = "change_request"
+    OBJECTION = "objection"
+    AMBIGUOUS = "ambiguous"
+    DISCUSSION = "discussion"
+
+
+@dataclass(frozen=True)
+class HumanSignalItem:
+    kind: HumanSignalKind
+    author: str
+    source: str
+    summary: str
+    url: str = ""
+    location: str = ""
+
+    @property
+    def blocks(self) -> bool:
+        return self.kind != HumanSignalKind.DISCUSSION
+
+
+@dataclass(frozen=True)
+class HumanSignalAssessment:
+    blocking: tuple[HumanSignalItem, ...] = ()
+    discussion: tuple[HumanSignalItem, ...] = ()
+
+    @property
+    def has_blocking(self) -> bool:
+        return bool(self.blocking)
+
+
+class HumanReviewPolicy:
+    """Conservative human-review signal classification protecting human authority.
+
+    Excludes Action sticky summaries, Action inline finding markers, bot authors,
+    and pure single-line `@claude review ...` command comments. Human `CHANGES_REQUESTED`
+    (even with empty/short body), explicit change requests, objections, and ambiguous
+    intent block; plain background/discussion/Q&A without change intent only display.
+    """
+
+    COMMAND_COMMENT_RE = re.compile(r"^@claude[ \t]+review(?:[ \t]+[A-Za-z0-9_-]+)*$")
+    FINDING_MARKER = "claude-review-finding:v1:"
+    REQUEST_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (
+            r"请.{0,8}(?:改|修|删|移除|替换|调整|重命名|重写|回退|撤回|换成)",
+            r"(?:需要|必须|应当|应该|建议).{0,12}(?:修改|改动|更改|改成|改为|调整|删除|移除|替换|重构|回退|撤回|换成)",
+            r"(?:改成|改为|换成|替换为|删除这段|删掉|去掉|别这么|不要这样|不应该这样|不能这样)",
+            r"修一下",
+            r"请回退",
+            r"\bplease\s+(?:change|fix|update|rename|remove|delete|revert|refactor|replace|use|avoid)\b",
+            r"\b(?:must|need to|needs to)\s+(?:be\s+)?(?:changed|fixed|updated|renamed|removed|deleted|reverted|refactored|replaced)\b",
+            r"\b(?:rename|replace|delete|revert)\s+(?:this|the|that)\b",
+            r"\b(?:change|fix)\s+(?:this|the)\b",
+            r"\bshould\s+be\s+(?:changed|fixed|renamed|replaced|updated|removed)\b",
+            r"\bshould\s+(?:change|fix|update|rename|remove|replace)\b",
+        )
+    )
+    OBJECTION_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (
+            r"反对", r"不同意", r"不认可", r"不接受", r"不要合并", r"不能合并", r"回退这个方案", r"撤回",
+            r"\bdisagree\b", r"\bobject to\b", r"\bwrong approach\b", r"\bwrong direction\b", r"\brevert this\b",
+        )
+    )
+    AMBIGUOUS_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (
+            r"是不是", r"是否", r"要不要", r"该不该", r"能不能", r"会不会", r"合适吗", r"合理吗", r"对吗",
+            r"稳妥吗", r"安全吗", r"有点问题", r"有问题", r"有点担心", r"担心", r"不太对", r"感觉", r"有点怪",
+            r"不太放心", r"不确定", r"再想想", r"再看看",
+            r"\bnot sure\b", r"\bmaybe\b", r"\bmight be\b", r"\bshould we\b", r"\bshould this\b",
+            r"\bis this\b", r"\bconcern\w*\b", r"\bworried\b", r"\bfeels? off\b", r"\bseems off\b",
+            r"\bsomething seems\b", r"\bhmm\b",
+        )
+    )
+    BACKGROUND_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (r"背景说明", r"背景", r"仅供参考", r"说明一下", r"补充背景", r"\bfyi\b", r"\bfor context\b", r"\bbackground:")
+    )
+    QUESTION_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (
+            r"为什么", r"为何", r"请问", r"是什么", r"做什么用", r"如何理解",
+            r"\bwhy (?:does|is|do|did)\b", r"\bhow (?:does|is|do|did)\b", r"\bwhat (?:does|is|are)\b",
+        )
+    )
+    ACK_PATTERNS = tuple(
+        re.compile(p, re.IGNORECASE)
+        for p in (r"^lgtm\b", r"^looks good\b", r"收到", r"谢谢", r"感谢", r"辛苦了", r"^赞", r"^没问题", r"\bnice work\b")
+    )
+
+    def is_pure_command_comment(self, body: str) -> bool:
+        clean = (body or "").strip()
+        if not clean or "\n" in clean or "\r" in clean:
+            return False
+        return bool(self.COMMAND_COMMENT_RE.fullmatch(clean))
+
+    def is_bot_author(self, author: str, identity: ReviewIdentity) -> bool:
+        if not author:
+            return False
+        return author.endswith("[bot]") or author == identity.bot_login
+
+    def is_excluded_comment(self, author: str, body: str, identity: ReviewIdentity) -> bool:
+        text = body or ""
+        stripped = text.strip()
+        if self.is_bot_author(author, identity):
+            return True
+        if stripped.startswith(SUMMARY_MARKER) or text.startswith(SUMMARY_MARKER):
+            return True
+        if "<!-- " + self.FINDING_MARKER in text:
+            return True
+        if self.is_pure_command_comment(text):
+            return True
+        return False
+
+    def classify_text(self, text: str) -> HumanSignalKind:
+        clean = " ".join((text or "").split())
+        if not clean:
+            return HumanSignalKind.DISCUSSION
+        if self._matches_any(clean, self.REQUEST_PATTERNS):
+            return HumanSignalKind.CHANGE_REQUEST
+        if self._matches_any(clean, self.OBJECTION_PATTERNS):
+            return HumanSignalKind.OBJECTION
+        if self._matches_any(clean, self.AMBIGUOUS_PATTERNS):
+            return HumanSignalKind.AMBIGUOUS
+        if self._matches_any(clean, self.ACK_PATTERNS):
+            return HumanSignalKind.DISCUSSION
+        if self._matches_any(clean, self.BACKGROUND_PATTERNS):
+            return HumanSignalKind.DISCUSSION
+        if self._matches_any(clean, self.QUESTION_PATTERNS):
+            return HumanSignalKind.DISCUSSION
+        return HumanSignalKind.AMBIGUOUS
+
+    def assess(
+        self,
+        reviews: Sequence[ReviewSummary],
+        threads: Sequence[ReviewThread],
+        issue_comments: Sequence[IssueComment],
+        review_decision: str,
+        identity: ReviewIdentity,
+    ) -> HumanSignalAssessment:
+        blocking: list[HumanSignalItem] = []
+        discussion: list[HumanSignalItem] = []
+
+        latest_human: dict[str, ReviewSummary] = {}
+        for r in reviews:
+            if not self.is_bot_author(r.author, identity):
+                latest_human[r.author or "unknown"] = r
+        for author, r in latest_human.items():
+            if r.state_upper == "CHANGES_REQUESTED":
+                brief_body = self._brief(r.body)
+                summary = f"CHANGES_REQUESTED review by {author}"
+                summary += f": {brief_body}" if brief_body else "（正文为空或极短，CHANGES_REQUESTED 状态本身即阻塞）"
+                item = HumanSignalItem(HumanSignalKind.CHANGES_REQUESTED, r.author, "review", summary, r.url)
+                (blocking if item.blocks else discussion).append(item)
+            elif (r.body or "").strip() and not self.is_excluded_comment(r.author, r.body, identity):
+                kind = self.classify_text(r.body)
+                item = HumanSignalItem(kind, r.author, "review", self._brief(r.body), r.url)
+                (blocking if item.blocks else discussion).append(item)
+        if review_decision.upper() == "CHANGES_REQUESTED" and not any(
+            i.kind == HumanSignalKind.CHANGES_REQUESTED for i in blocking
+        ):
+            blocking.append(
+                HumanSignalItem(
+                    HumanSignalKind.CHANGES_REQUESTED,
+                    "human-reviewer",
+                    "reviewDecision",
+                    "GitHub reviewDecision=CHANGES_REQUESTED（存在人工请求修改评审，绝不自动改码）",
+                    reviews[-1].url if reviews else "",
+                )
+            )
+
+        for t in threads:
+            if t.is_resolved:
+                continue
+            candidates: list[tuple[str, str, str]] = [(t.author, t.body, t.url)]
+            for rep in t.replies:
+                candidates.append((rep.author, rep.body, rep.url))
+            for author, body, url in candidates:
+                if self.is_excluded_comment(author, body, identity):
+                    continue
+                if not (body or "").strip():
+                    continue
+                kind = self.classify_text(body)
+                item = HumanSignalItem(
+                    kind, author, "review-thread", self._brief(body), url or t.url, t.path
+                )
+                (blocking if item.blocks else discussion).append(item)
+
+        for c in issue_comments:
+            if self.is_excluded_comment(c.author, c.body, identity):
+                continue
+            if not (c.body or "").strip():
+                continue
+            kind = self.classify_text(c.body)
+            item = HumanSignalItem(kind, c.author, "issue-comment", self._brief(c.body), c.url)
+            (blocking if item.blocks else discussion).append(item)
+
+        return HumanSignalAssessment(blocking=tuple(blocking), discussion=tuple(discussion))
+
+    def _matches_any(self, text: str, patterns: Sequence[re.Pattern[str]]) -> bool:
+        return any(p.search(text) for p in patterns)
+
+    def _brief(self, text: str, limit: int = 200) -> str:
+        clean = " ".join((text or "").split())
+        return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+class ReviewFixPolicy:
+    """Domain rules for pre-fix gates, fix scope, human authority, and verification."""
+
+    def __init__(
+        self,
+        review_policy: ReviewPolicy | None = None,
+        attach_rules: AttachStopPolicy | None = None,
+        verification_rules: VerificationPolicy | None = None,
+        human_rules: HumanReviewPolicy | None = None,
+        max_rounds: int = DEFAULT_MAX_ROUNDS,
+    ) -> None:
+        self.review_policy = review_policy or ReviewPolicy()
+        self.attach_rules = attach_rules or AttachStopPolicy()
+        self.verification_rules = verification_rules or VerificationPolicy()
+        self.human_rules = human_rules or HumanReviewPolicy()
+        self.max_rounds = max_rounds
+
+    def prepare_command(self, pr_number: int, worktree: str, session_id: str) -> str:
+        return (
+            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review prepare {pr_number} '
+            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
+        )
+
+    def open_important_wakeup_guidance(self, pr_number: int, worktree: str, session_id: str) -> str:
+        """Self-contained #17 wakeup instruction naming the pre-fix entry from #18."""
+        return (
+            f"PR #{pr_number} 当前 head 的 Review Ledger 含开放 Important，需要进入本地修复流程（由当前会话模型亲自改码，插件绝不代改）："
+            f"第一步先执行修复前门禁与验证计划入口 `{self.prepare_command(pr_number, worktree, session_id)}`"
+            "（确认 worktree/分支/干净现场/三方 head/非 draft/无冲突/Ledger 未过期未超轮/无阻塞人工意见/评审标准快照未变后进入 fixing）；"
+            f"门禁通过后由当前会话模型按上述 Important 代码问题在绑定 worktree `{worktree}` 修复（排除 Nit/Pre-existing/普通 CI 失败/图像与人工意见）；"
+            f"改码后运行原生验证协作入口 `{self.verify_command(pr_number, worktree, session_id)}`"
+            "（验证缺失或失败不提交不推送并保留现场）；受控提交推送由后续受控提交推送入口负责。"
+        )
+
+    def verify_command(self, pr_number: int, worktree: str, session_id: str) -> str:
+        return (
+            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review verify {pr_number} '
+            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
+        )
+
+    def is_visual_artifact(self, finding: Finding) -> bool:
+        suffixes = VerificationPolicy.VISUAL_SUFFIXES
+        return bool(finding.path) and finding.path.lower().endswith(suffixes)
+
+    def code_actionable(self, ledger: ReviewLedger | None) -> tuple[tuple[Finding, ...], tuple[Finding, ...]]:
+        if ledger is None:
+            return (), ()
+        classification = ledger.classify(max_nits=self.review_policy.max_nits)
+        actionable = tuple(
+            f for f in classification.actionable_important if not self.is_visual_artifact(f)
+        )
+        visual = tuple(
+            f for f in classification.open_important
+            if self.is_visual_artifact(f) and not f.needs_confirmation
+        )
+        return actionable, visual
+
+    def evaluate_prepare(self, facts: PrepareGateFacts) -> PrepareDecision:
+        loop = facts.loop
+        ledger = facts.ledger
+        pr = facts.pr
+        if facts.session_id and loop.session_id != facts.session_id:
+            return PrepareDecision(
+                failures=(
+                    f"循环归属根 session_id={loop.session_id}，与本次请求的 session_id={facts.session_id} 不一致；不改动他人会话循环",
+                )
+            )
+        if loop.status != LoopStatus.WATCHING:
+            if loop.status == LoopStatus.PAUSED:
+                reason = loop.pause_reason.value if loop.pause_reason else "未记录"
+                return PrepareDecision(
+                    failures=(
+                        f"循环处于暂停状态 paused（pause_reason={reason}）；暂停只有显式 resume 并校验通过才能离开，prepare 绝不隐式恢复",
+                    )
+                )
+            return PrepareDecision(
+                failures=(f"循环当前状态为 {loop.status.value}（须为 watching），不进入本地修复",)
+            )
+
+        root_resolved = facts.root.resolve()
+        wt_ok = Path(loop.worktree).resolve() == root_resolved
+        repo_root_ok = (not loop.repo_root) or Path(loop.repo_root).resolve() == root_resolved
+        if not (wt_ok and repo_root_ok):
+            return PrepareDecision(
+                pause_reason=PauseReason.WORKSPACE_MISMATCH,
+                failures=(
+                    f"仓库根/worktree 路径与循环记录不一致（workspace-mismatch）：记录 worktree={loop.worktree} repo_root={loop.repo_root}，"
+                    f"实际 git top_level={root_resolved}；请回到绑定 worktree 执行",
+                ),
+            )
+
+        branch = facts.current_branch
+        mapping_err = self.attach_rules.branch_mapping_rejection(pr, facts.branch_facts)
+        recorded_branches = {b for b in (loop.local_branch, loop.head_branch) if b}
+        if (
+            not branch
+            or branch not in recorded_branches
+            or (mapping_err is not None)
+        ):
+            detail = "当前处于 detached HEAD（无本地分支）" if not branch else (
+                mapping_err or f"当前分支 {branch} 不属于循环记录分支 {sorted(recorded_branches)}"
+            )
+            return PrepareDecision(
+                pause_reason=PauseReason.BRANCH_MISMATCH,
+                failures=(f"当前分支与 PR head 或合法 worktree 映射不符（branch-mismatch）：{detail}",),
+            )
+
+        if facts.dirty_entries:
+            preview = "; ".join(facts.dirty_entries[:5])
+            return PrepareDecision(
+                pause_reason=PauseReason.DIRTY_WORKTREE,
+                failures=(
+                    f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
+                    "绝不运行 git stash / checkout -- . / reset --hard 清理现场，请先人工处理干净",
+                ),
+            )
+
+        local_head = facts.local_head or ""
+        if not local_head or local_head != loop.head_sha or pr.head_sha != loop.head_sha:
+            return PrepareDecision(
+                pause_reason=PauseReason.UNKNOWN_HEAD,
+                failures=(
+                    f"三方 head 不一致（unknown-head）：本地 HEAD={local_head or '未知'}、远端 headRefOid={pr.head_sha or '未知'}、"
+                    f"循环预期 head_sha={loop.head_sha}；绝不 fetch 后强推或覆盖用户提交",
+                ),
+            )
+
+        if not pr.is_open:
+            return PrepareDecision(
+                close_terminal=True,
+                failures=(f"PR 状态非 OPEN（state={pr.state}），本地循环转入对应终态，绝不进入修复",),
+            )
+        if pr.is_draft:
+            return PrepareDecision(
+                pause_reason=PauseReason.CONVERTED_TO_DRAFT,
+                failures=("PR 已重新变为 draft（converted-to-draft）：暂停本地修复，不自动发远端 stop，需显式 resume 恢复",),
+            )
+
+        mergeable = (pr.mergeable or "").upper()
+        merge_state = (pr.merge_state_status or "").upper()
+        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+            return PrepareDecision(
+                pause_reason=PauseReason.MERGE_CONFLICT,
+                failures=(
+                    f"远端报告 PR 与 base 分支存在合并冲突（merge-conflict：mergeable={pr.mergeable} mergeStateStatus={pr.merge_state_status}）；"
+                    "绝不自动 merge base 或 rebase",
+                ),
+            )
+        if merge_state == "BEHIND":
+            return PrepareDecision(
+                pause_reason=PauseReason.NEEDS_REBASE,
+                failures=(
+                    "远端报告分支落后 base 需先同步/rebase（needs-rebase：mergeStateStatus=BEHIND）；"
+                    "绝不自动 merge base、rebase 或改写历史",
+                ),
+            )
+
+        if facts.human_signals.has_blocking:
+            items_preview = "; ".join(
+                f"{item.author}: {item.summary}" + (f" ({item.url})" if item.url else "")
+                for item in facts.human_signals.blocking[:3]
+            )
+            return PrepareDecision(
+                pause_reason=PauseReason.HUMAN_REVIEW,
+                failures=(
+                    f"检测到 {len(facts.human_signals.blocking)} 条人工评审阻塞信号（human-review：CHANGES_REQUESTED/修改要求/反对/歧义保守判定），"
+                    f"立即暂停且绝不自动照改、绝不 resolve/dismiss：{items_preview}",
+                ),
+            )
+
+        if ledger is None:
+            return PrepareDecision(failures=("无有效 Review Ledger，修复前门禁拒绝进入改码",))
+        assessment = self.review_policy.assess_ledger(ledger, pr.head_sha, loop.head_sha)
+        if assessment.freshness != LedgerFreshness.CURRENT:
+            return PrepareDecision(
+                failures=(
+                    "Ledger 为过期评审（last_reviewed_head_sha 不等于预期 head_sha），过期评审不驱动修复",
+                )
+            )
+        if assessment.converged:
+            return PrepareDecision(
+                mark_converged=True,
+                failures=("当前 head 对应 Review Ledger status=converged（已收敛终态），不进入修复",),
+            )
+        if assessment.escalated or assessment.round_limit_reached:
+            return PrepareDecision(
+                pause_reason=PauseReason.ESCALATED,
+                failures=(
+                    f"Ledger 已达轮次/升级上限（escalated：round={ledger.round}，max_rounds={self.max_rounds}，status={ledger.status.value}）；"
+                    "绝不开始新一轮修复、绝不自动重置轮次或重发评审触发",
+                ),
+            )
+        classification = ledger.classify(max_nits=self.review_policy.max_nits)
+        if classification.ambiguous_important:
+            details = "; ".join(
+                f"{('[' + f.location + '] ') if f.location else ''}{f.brief(80)}"
+                for f in classification.ambiguous_important[:5]
+            )
+            return PrepareDecision(
+                pause_reason=PauseReason.IMPORTANT_AMBIGUOUS,
+                failures=(
+                    f"存在 {classification.ambiguous_count} 条含义歧义或冲突的开放 Important，无法安全转为代码更改：{details}；"
+                    "已 paused(important-ambiguous) 等待显式确认/resume",
+                ),
+            )
+
+        snapshot_now = facts.snapshot_now
+        stored_snapshot = loop.standard_snapshot
+        if snapshot_now is None or stored_snapshot is None:
+            drift = ("<snapshot-baseline-missing>",)
+        else:
+            drift = snapshot_now.diff(stored_snapshot)
+        if drift:
+            drift_txt = "、".join(drift)
+            return PrepareDecision(
+                pause_reason=PauseReason.REVIEW_STANDARD_CHANGED,
+                failures=(
+                    f"评审标准快照 {drift_txt} 发生变化（review-standard-changed，含 action_sha/review_model/rules_fingerprint 核对；"
+                    "rules_fingerprint 取 REVIEW.md 内容哈希或固定空值，绝不用 Ledger review_rules_sha）；须显式 resume 校验后按新标准继续",
+                ),
+            )
+
+        code_items, non_code_items = self.code_actionable(ledger)
+        if not code_items:
+            return PrepareDecision(
+                failures=(
+                    f"当前 head 无可执行的 AI Reviewer 开放 Important 代码问题（开放 Important {classification.open_important_count} 条）；"
+                    "Nit 与 Pre-existing 不触发修复、不提交，图像/截图/设计稿/视觉稿等非代码产物亦不自动修改",
+                ),
+                non_code_important=non_code_items,
+            )
+        if facts.verification_plan.is_empty:
+            return PrepareDecision(
+                pause_reason=PauseReason.VERIFICATION_MISSING,
+                code_important=code_items,
+                non_code_important=non_code_items,
+                failures=("缺少可识别验证方式：仓库未声明任何可识别的原生验证工具链/目标，不进入 fixing、不提交不推送",),
+            )
+        return PrepareDecision(
+            enter_fixing=True,
+            code_important=code_items,
+            non_code_important=non_code_items,
+            notes=(
+                "全部修复前门禁通过，循环转入 fixing；本入口不执行任何代码修改或提交推送。",
+            ),
+        )
+
+    def evaluate_verification_outcome(
+        self, kind: VerificationOutcomeKind, records: tuple[CommandExecutionRecord, ...]
+    ) -> tuple[PauseReason | None, tuple[str, ...], tuple[str, ...]]:
+        """Map native verification outcome to pause reason, failure lines, and notes (no I/O)."""
+        if kind == VerificationOutcomeKind.MISSING:
+            return (
+                PauseReason.VERIFICATION_MISSING,
+                (
+                    "缺少可识别验证方式：目标仓库未声明 Makefile 标准目标、package.json 脚本、pyproject 原生工具或其他原生运行器；"
+                    "不提交不推送（paused(verification-missing)），未提交现场保持原样",
+                ),
+                (),
+            )
+        if kind == VerificationOutcomeKind.FAILED:
+            failed_records = [r for r in records if r.returncode != 0 or r.timed_out]
+            first = failed_records[0] if failed_records else None
+            detail = ""
+            if first is not None:
+                detail = f"失败命令 {first.command.display()}，退出码={first.returncode}" + (
+                    "（超时）" if first.timed_out else ""
+                ) + f"；尾部摘要: {first.tail_summary[:400]}"
+            return (
+                PauseReason.VERIFICATION_FAILED,
+                (
+                    f"原生验证非零/超时失败（paused(verification-failed)）：{detail}",
+                    "现场有未提交改动，恢复前需显式处理干净并通过 resume 校验（绝不自动丢弃、checkout 还原或 git stash；本步骤零提交零推送）",
+                    "再次明确：恢复前需显式处理干净并通过 `resume` 校验（paused 只能由显式 resume 离开）。",
+                ),
+                (),
+            )
+        return (
+            None,
+            (),
+            (
+                "原生验证全部通过，未提交现场保持原样；提交与推送由后续受控提交推送步骤负责（本票不实现受控提交推送）。",
+            ),
+        )
+
+    def evaluate_verify_preconditions(self, facts: VerifyGateFacts) -> VerifyGateDecision:
+        loop = facts.loop
+        pr = facts.pr
+        if loop is None:
+            return VerifyGateDecision(failures=("未找到目标 PR 对应的本地评审循环记录（请先 review attach）",))
+        if facts.session_id and loop.session_id != facts.session_id:
+            return VerifyGateDecision(
+                failures=(
+                    f"循环归属根 session_id={loop.session_id} 与本次 session_id={facts.session_id} 不一致；不改动他人会话循环",
+                )
+            )
+        if loop.status != LoopStatus.FIXING:
+            if loop.status == LoopStatus.PAUSED:
+                pr_txt = loop.pause_reason.value if loop.pause_reason else "未知"
+                return VerifyGateDecision(
+                    failures=(
+                        f"循环当前处于 paused（pause_reason={pr_txt}）：暂停只有显式 resume 校验通过才能离开，verify 绝不隐式恢复",
+                    )
+                )
+            return VerifyGateDecision(
+                failures=(
+                    f"循环当前状态为 {loop.status.value}（须为 fixing）：请先运行 review prepare {loop.pr_number} 完成修复前门禁后再执行原生验证",
+                )
+            )
+        if pr is None:
+            return VerifyGateDecision(failures=("目标 PR 远端信息不可用，拒绝执行验证",))
+
+        root_resolved = facts.root.resolve()
+        wt_ok = Path(loop.worktree).resolve() == root_resolved
+        repo_root_ok = (not loop.repo_root) or Path(loop.repo_root).resolve() == root_resolved
+        if not (wt_ok and repo_root_ok):
+            return VerifyGateDecision(
+                pause_reason=PauseReason.WORKSPACE_MISMATCH,
+                failures=(f"验证 worktree 路径与循环记录不一致（workspace-mismatch）：记录={loop.worktree} 实际={root_resolved}",),
+            )
+
+        branch = facts.current_branch
+        mapping_err = self.attach_rules.branch_mapping_rejection(pr, facts.branch_facts)
+        recorded_branches = {b for b in (loop.local_branch, loop.head_branch) if b}
+        if not branch or branch not in recorded_branches or mapping_err is not None:
+            detail = "当前处于 detached HEAD" if not branch else (mapping_err or f"当前分支 {branch} 非记录分支")
+            return VerifyGateDecision(
+                pause_reason=PauseReason.BRANCH_MISMATCH,
+                failures=(f"验证分支与记录不一致（branch-mismatch）：{detail}",),
+            )
+
+        local_head = facts.local_head or ""
+        if not local_head or local_head != loop.head_sha or pr.head_sha != loop.head_sha:
+            return VerifyGateDecision(
+                pause_reason=PauseReason.UNKNOWN_HEAD,
+                failures=(
+                    f"head 三方关系偏离本轮预期（unknown-head）：本地 HEAD={local_head or '未知'}、远端 head={pr.head_sha or '未知'}、"
+                    f"本轮预期 head={loop.head_sha}（原生验证必须先于提交执行；若已本地提交请人工核对，绝不 reset 覆盖）",
+                ),
+            )
+
+        if not pr.is_open:
+            return VerifyGateDecision(
+                close_terminal=True,
+                failures=(f"PR 状态非 OPEN（state={pr.state}），循环转入对应终态，不执行验证",),
+            )
+        if pr.is_draft:
+            return VerifyGateDecision(
+                pause_reason=PauseReason.CONVERTED_TO_DRAFT,
+                failures=("PR 已转为 draft（converted-to-draft），暂停本地修复循环",),
+            )
+        return VerifyGateDecision(proceed=True)
+
+
+class VerificationOutcomeKind(StrEnum):
+    PASSED = "passed"
+    MISSING = "missing"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class CommandExecutionRecord:
+    command: VerificationCommand
+    returncode: int
+    tail_summary: str
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class VerifyQuery:
+    start: Path
+    selector: str | None = None
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class VerifyGateFacts:
+    loop: ReviewLoop | None
+    pr: ReviewPr | None
+    root: Path
+    session_id: str
+    current_branch: str | None
+    local_head: str | None
+    branch_facts: BranchMappingFacts
+
+
+@dataclass(frozen=True)
+class VerifyGateDecision:
+    proceed: bool = False
+    pause_reason: PauseReason | None = None
+    close_terminal: bool = False
+    failures: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    exit_code: int
+    repo: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    head_sha: str = ""
+    loop_status: str = ""
+    pause_reason: PauseReason | None = None
+    worktree: str = ""
+    session_id: str = ""
+    verification_passed: bool = False
+    plan: VerificationPlan = field(default_factory=VerificationPlan)
+    records: tuple[CommandExecutionRecord, ...] = ()
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        lines = [f"review verify 结果（退出码 {self.exit_code}）"]
+        if self.pr_number is not None:
+            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
+        lines.extend([
+            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}；head_sha: {self.head_sha or '未知'}",
+            f"  本地循环状态: {self.loop_status or '未绑定'}",
+        ])
+        if self.pause_reason is not None:
+            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
+        lines.append(f"  原生验证结论: {'全部通过' if self.verification_passed else '未通过/未执行'}")
+
+        lines.append("[原生验证计划与执行记录（参数数组执行、非交互环境、带单项与总超时）]")
+        if self.plan.is_empty:
+            lines.append("  计划: 缺少可识别验证方式")
+        else:
+            lines.append("  计划命令: " + ", ".join(c.display() for c in self.plan.commands))
+        for rec in self.records:
+            timeout_tag = "（超时终止）" if rec.timed_out else ""
+            lines.append(f"  - 命令: {rec.command.display()} -> 退出码={rec.returncode}{timeout_tag} [来源 {rec.command.source}]")
+            lines.append("    截断尾部摘要:")
+            if rec.tail_summary:
+                for line in rec.tail_summary.splitlines() or [rec.tail_summary]:
+                    lines.append(f"      {line}")
+            else:
+                lines.append("      （无输出）")
+
+        if self.failures:
+            lines.append("  失败/暂停原因:")
+            lines.extend(f"    - {item}" for item in self.failures)
+        lines.extend(f"  说明: {note}" for note in self.notes)
+        lines.append(
+            "  边界声明: review verify 绝不执行 git add/git commit/git push（成功亦未执行 git commit、未执行 git push），"
+            "绝不 stash/丢弃/覆盖未提交现场，绝不新建 scripts/ 或临时任务脚本，绝不改写 Makefile/package.json，"
+            "绝不写 settings.json/REVIEW.md，绝不 resolve/dismiss。"
         )
         return lines

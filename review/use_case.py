@@ -16,8 +16,20 @@ from __future__ import annotations
 from review.model import (
     ALWAYS_COMMAND,
     STOP_COMMAND,
+    PrepareGateFacts,
+    PrepareQuery,
+    PrepareReport,
+    ReviewFixPolicy,
+    VerificationInputs,
+    VerificationPlan,
+    VerificationPolicy,
     AttachQuery,
     AttachReport,
+    CommandExecutionRecord,
+    VerifyGateFacts,
+    VerifyQuery,
+    VerifyReport,
+    VerificationOutcomeKind,
     BranchMappingFacts,
     LedgerCodec,
     LedgerStatus,
@@ -53,6 +65,8 @@ from review.repository import (
     ReviewGitPort,
     SecretGatePort,
     Sleeper,
+    VerificationFilePort,
+    VerificationProcessPort,
 )
 
 
@@ -848,3 +862,358 @@ class StopReviewLoop:
             if delay <= 0:
                 return False
             self.sleeper.sleep(delay)
+
+
+class VerificationExecutor:
+    """Reads target native declarations via port and runs planned argv via process port."""
+
+    def __init__(
+        self,
+        files: VerificationFilePort,
+        process: VerificationProcessPort,
+        clock: Clock,
+        policy: VerificationPolicy | None = None,
+    ) -> None:
+        self.files = files
+        self.process = process
+        self.clock = clock
+        self.policy = policy or VerificationPolicy()
+
+    def plan(self, root: Path, changed_paths: Sequence[str]) -> VerificationPlan:
+        makefile = self.files.read_text(root, "Makefile")
+        package_json = self.files.read_text(root, "package.json")
+        pyproject = self.files.read_text(root, "pyproject.toml")
+        present = tuple(
+            name
+            for name in self.policy.PROBE_FILES
+            if self.files.read_text(root, name) is not None
+        )
+        inputs = VerificationInputs(
+            makefile=makefile,
+            package_json=package_json,
+            pyproject=pyproject,
+            present_files=present,
+            changed_paths=tuple(changed_paths),
+        )
+        return self.policy.discover(inputs)
+
+    def execute(
+        self, root: Path, plan: VerificationPlan
+    ) -> tuple[tuple[CommandExecutionRecord, ...], VerificationOutcomeKind]:
+        if plan.is_empty:
+            return (), VerificationOutcomeKind.MISSING
+        started = self.clock.now()
+        records: list[CommandExecutionRecord] = []
+        for cmd in plan.commands:
+            elapsed = max(0.0, self.clock.now() - started)
+            remaining = self.policy.total_timeout_seconds - elapsed
+            if remaining <= 0:
+                records.append(
+                    CommandExecutionRecord(
+                        command=cmd,
+                        returncode=124,
+                        tail_summary="总验证超时预算已耗尽，该命令未启动（不提交不推送）",
+                        timed_out=True,
+                    )
+                )
+                return tuple(records), VerificationOutcomeKind.FAILED
+            timeout_seconds = min(self.policy.per_command_timeout_seconds, remaining)
+            result = self.process.run(
+                list(cmd.argv),
+                cwd=root,
+                extra_env=self.policy.non_interactive_env(),
+                timeout_seconds=timeout_seconds,
+            )
+            records.append(
+                CommandExecutionRecord(
+                    command=cmd,
+                    returncode=result.returncode,
+                    tail_summary=self.policy.tail_summary(result.stdout, result.stderr),
+                    timed_out=result.timed_out,
+                )
+            )
+            if result.returncode != 0 or result.timed_out:
+                return tuple(records), VerificationOutcomeKind.FAILED
+        return tuple(records), VerificationOutcomeKind.PASSED
+
+
+class PrepareReviewFix:
+    """Pre-fix gate and verification-plan use case (`review prepare`)."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        executor: VerificationExecutor,
+        rules: ReviewFixPolicy | None = None,
+        codec: LedgerCodec | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.assets = assets
+        self.clock = clock
+        self.executor = executor
+        self.rules = rules or ReviewFixPolicy()
+        self.codec = codec or LedgerCodec()
+
+    def execute(self, query: PrepareQuery) -> PrepareReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+        session_id = query.session_id.strip()
+        if not session_id:
+            raise ReviewUsageError("缺少根 session_id：请传 --session-id 或在 Claude 会话环境变量下执行")
+        if not (query.selector or "").strip():
+            raise ReviewUsageError("review prepare 需要显式 PR URL 或正整数编号")
+
+        review_policy = self.rules.review_policy
+        origin_repo = review_policy.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        current_branch = self.git.current_branch(root)
+        resolution = review_policy.resolve_query_target(
+            snap, session_id, query.selector, origin_repo, root, current_branch
+        )
+        loop = resolution.loop
+        if loop is None:
+            return PrepareReport(
+                exit_code=1,
+                repo=resolution.target.repo or origin_repo or "",
+                session_id=session_id,
+                worktree=str(root),
+                failures=("未找到目标 PR 对应的本地已登记评审循环记录（请先 review attach 接管）",),
+            )
+        target_repo = resolution.target.repo or loop.repo
+        target_arg = resolution.target.query_arg() or str(loop.pr_number)
+        pr = self.github.pull_request(target_repo, target_arg)
+        identity = self.github.review_identity(target_repo)
+        comments = self.github.issue_comments(target_repo, pr.number)
+        threads = self.github.review_threads(target_repo, pr.number)
+        human_signals = self.rules.human_rules.assess(
+            pr.reviews, threads, comments, pr.review_decision, identity
+        )
+        ledger = self.codec.decode_from_comments(comments, identity)
+        code_items, non_code_items = self.rules.code_actionable(ledger)
+        relevant_paths = tuple(f.path for f in code_items if f.path)
+        plan = self.executor.plan(root, relevant_paths)
+        checks = self.github.pr_checks(target_repo, pr.number)
+        _, other_checks = review_policy.partition_checks(checks)
+        classification = ledger.classify(max_nits=review_policy.max_nits) if ledger is not None else None
+        snapshot_now = self._current_snapshot(pr, target_repo)
+
+        branch_facts = BranchMappingFacts(
+            local_branch=current_branch,
+            local_head=self.git.head_sha(root),
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+        )
+        facts = PrepareGateFacts(
+            loop=loop,
+            pr=pr,
+            root=root,
+            session_id=session_id,
+            current_branch=current_branch,
+            local_head=branch_facts.local_head,
+            branch_facts=branch_facts,
+            dirty_entries=tuple(self.git.dirty_entries(root)),
+            ledger=ledger,
+            snapshot_now=snapshot_now,
+            other_checks=tuple(other_checks),
+            verification_plan=plan,
+            human_signals=human_signals,
+        )
+        decision = self.rules.evaluate_prepare(facts)
+        now = self.clock.now()
+        if decision.pause_reason is not None:
+            loop.pause(decision.pause_reason, now)
+            self.store.save_loop(loop)
+        elif decision.close_terminal:
+            loop.close(pr.is_merged, now)
+            self.store.save_loop(loop)
+        elif decision.mark_converged:
+            loop.mark_converged(now)
+            self.store.save_loop(loop)
+        elif decision.enter_fixing and decision.code_important:
+            if ledger is not None:
+                loop.advance_cursor(ledger, now)
+            loop.revoke_lease()
+            if loop.begin_fixing(now):
+                self.store.save_loop(loop)
+            else:
+                return PrepareReport(
+                    exit_code=1,
+                    repo=target_repo,
+                    pr_number=pr.number,
+                    pr_url=pr.url,
+                    head_sha=pr.head_sha,
+                    loop_status=loop.status.value,
+                    worktree=str(root),
+                    session_id=session_id,
+                    code_important=code_items,
+                    verification_plan=plan,
+                    failures=("模型 begin_fixing 守卫拒绝转换，未进入 fixing",),
+                )
+
+        failing_other = tuple(c for c in other_checks if c.is_failing)
+        return PrepareReport(
+            exit_code=0 if decision.enter_fixing else 1,
+            repo=target_repo,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            head_sha=pr.head_sha,
+            loop_status=loop.status.value,
+            pause_reason=loop.pause_reason,
+            worktree=str(root),
+            session_id=session_id,
+            entered_fixing=decision.enter_fixing,
+            code_important=decision.code_important or code_items,
+            non_code_important=decision.non_code_important or non_code_items,
+            nit_preview=classification.nits if classification else (),
+            nit_total=classification.nit_total if classification else 0,
+            pre_existing=classification.pre_existing if classification else (),
+            other_failing_checks=failing_other,
+            human_signals=human_signals,
+            verification_plan=plan,
+            failures=decision.failures,
+            notes=decision.notes,
+        )
+
+    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
+        info = self.assets.info()
+        policy = self.rules.review_policy
+        model_var = info.review_model_variable or policy.model_variable_name
+        override = self.github.repo_variable(target_repo, model_var)
+        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
+        if rules_text is None:
+            default_branch = self.github.default_branch(target_repo)
+            if default_branch and default_branch != pr.base_branch:
+                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
+        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
+
+
+class VerifyReviewFix:
+    """Native verification collaboration entry (`review verify`) after model edits.
+
+    Never commits or pushes, never stashes or cleans the dirty worktree. On missing
+    or failing verification transitions the loop to paused(verification-missing) or
+    paused(verification-failed) and leaves the uncommitted scene byte-for-byte intact.
+    """
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        clock: Clock,
+        executor: VerificationExecutor,
+        rules: ReviewFixPolicy | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.clock = clock
+        self.executor = executor
+        self.rules = rules or ReviewFixPolicy()
+
+    def execute(self, query: VerifyQuery) -> VerifyReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+        session_id = query.session_id.strip()
+        if not session_id:
+            raise ReviewUsageError("缺少根 session_id：请传 --session-id 或在 Claude 会话环境变量下执行")
+
+        review_policy = self.rules.review_policy
+        origin_repo = review_policy.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        current_branch = self.git.current_branch(root)
+        resolution = review_policy.resolve_query_target(
+            snap, session_id, query.selector, origin_repo, root, current_branch
+        )
+        loop = resolution.loop
+        now = self.clock.now()
+        if loop is None:
+            return VerifyReport(
+                exit_code=1,
+                repo=resolution.target.repo or origin_repo or "",
+                worktree=str(root),
+                session_id=session_id,
+                failures=("未找到可验证的本地评审循环记录（请先 review attach 并 review prepare）",),
+            )
+
+        target_repo = loop.repo
+        pr = self.github.pull_request(target_repo, str(loop.pr_number))
+        local_head = self.git.head_sha(root)
+        branch_facts = BranchMappingFacts(
+            local_branch=current_branch,
+            local_head=local_head,
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+        )
+        pre = self.rules.evaluate_verify_preconditions(
+            VerifyGateFacts(
+                loop=loop,
+                pr=pr,
+                root=root,
+                session_id=session_id,
+                current_branch=current_branch,
+                local_head=local_head,
+                branch_facts=branch_facts,
+            )
+        )
+        if not pre.proceed:
+            if pre.pause_reason is not None:
+                loop.pause(pre.pause_reason, now)
+                self.store.save_loop(loop)
+            elif pre.close_terminal:
+                loop.close(pr.is_merged, now)
+                self.store.save_loop(loop)
+            return VerifyReport(
+                exit_code=1,
+                repo=target_repo,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                head_sha=pr.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                worktree=str(root),
+                session_id=session_id,
+                failures=pre.failures,
+            )
+
+        dirty = tuple(self.git.dirty_entries(root))
+        changed_paths = self.rules.verification_rules.changed_paths_from_porcelain(dirty)
+        plan = self.executor.plan(root, changed_paths)
+        records, kind = self.executor.execute(root, plan)
+
+        pause_reason, failures, notes = self.rules.evaluate_verification_outcome(kind, records)
+        if pause_reason is not None:
+            loop.pause(pause_reason, now)
+            self.store.save_loop(loop)
+        return VerifyReport(
+            exit_code=0 if pause_reason is None else 1,
+            repo=target_repo,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            head_sha=pr.head_sha,
+            loop_status=loop.status.value,
+            pause_reason=loop.pause_reason if pause_reason is not None else None,
+            worktree=str(root),
+            session_id=session_id,
+            verification_passed=pause_reason is None,
+            plan=plan,
+            records=records,
+            failures=failures,
+            notes=notes + ((f"当前修复循环仍处于 fixing；只读核对请运行 review status {pr.number}。",) if pause_reason is None else ()),
+        )

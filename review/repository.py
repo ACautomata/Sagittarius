@@ -21,6 +21,7 @@ from review.model import (
     ReviewLoop,
     ReviewPr,
     ReviewThread,
+    VerificationProcessResult,
 )
 
 
@@ -115,3 +116,21 @@ class ReviewAssetPort(Protocol):
     """Supplies injected Action ref and default model snapshot (mirror-switch seam)."""
 
     def info(self) -> ReviewAssetInfo: ...
+
+
+class VerificationFilePort(Protocol):
+    """Read-only reader of existing native verification declaration files in target repo."""
+
+    def read_text(self, root: Path, rel_path: str) -> str | None: ...
+
+
+class VerificationProcessPort(Protocol):
+    """Executes native verification argv arrays (never shell strings) with non-interactive env."""
+
+    def run(
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        extra_env: Mapping[str, str],
+        timeout_seconds: float,
+    ) -> VerificationProcessResult: ...

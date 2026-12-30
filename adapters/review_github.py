@@ -13,6 +13,7 @@ from review.model import (
     CheckItem,
     DEFAULT_BOT_LOGIN,
     IssueComment,
+    ReviewComment,
     ReviewIdentity,
     ReviewPortError,
     ReviewPortErrorKind,
@@ -32,7 +33,7 @@ THREADS_QUERY = (
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "reviewThreads(first: 100) { "
-    "nodes { id isResolved isOutdated path url comments(first: 1) { nodes { author { login } body url } } } "
+    "nodes { id isResolved isOutdated path url comments(first: 50) { nodes { author { login } body url } } } "
     "pageInfo { hasNextPage endCursor } "
     "} } } }"
 )
@@ -180,6 +181,15 @@ class GhReviewGateway:
             c_nodes = comments.get("nodes") if isinstance(comments.get("nodes"), list) else []
             first = c_nodes[0] if c_nodes and isinstance(c_nodes[0], dict) else {}
             author = self._login_of(first.get("author")) if isinstance(first, dict) else ""
+            replies = tuple(
+                ReviewComment(
+                    author=self._login_of(c.get("author")),
+                    body=str(c.get("body") or ""),
+                    url=str(c.get("url") or ""),
+                )
+                for c in c_nodes[1:]
+                if isinstance(c, dict)
+            )
             out.append(
                 ReviewThread(
                     id=str(node.get("id") or ""),
@@ -189,6 +199,7 @@ class GhReviewGateway:
                     url=str(first.get("url") or node.get("url") or "") if isinstance(first, dict) else "",
                     body=str(first.get("body") or "") if isinstance(first, dict) else "",
                     is_outdated=node.get("isOutdated") is True,
+                    replies=replies,
                 )
             )
         return out

@@ -14,6 +14,7 @@ from adapters.review_github import GhReviewGateway
 from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
 from adapters.review_store import FileLoopStateStore
+from adapters.review_verify import LocalVerificationFiles, LocalVerificationProcess
 from adapters.secret_gate import FileSecretGateStore
 from review.model import (
     AttachQuery,
@@ -21,13 +22,22 @@ from review.model import (
     ReviewError,
     ReviewPortError,
     ReviewPortErrorKind,
+    PrepareQuery,
+    VerifyQuery,
     ReviewUsageError,
     SecretRedactor,
     StatusQuery,
     StopQuery,
 )
 from review.repository import Clock, Sleeper
-from review.use_case import AttachReviewLoop, InspectReviewStatus, StopReviewLoop
+from review.use_case import (
+    AttachReviewLoop,
+    InspectReviewStatus,
+    PrepareReviewFix,
+    StopReviewLoop,
+    VerificationExecutor,
+    VerifyReviewFix,
+)
 
 
 class SystemClock:
@@ -134,6 +144,46 @@ class ReviewCli:
             help="root session id owning the loop (default: session env var)",
         )
 
+        prepare_parser = sub.add_parser(
+            "prepare",
+            help="Run full pre-fix gates, enter fixing, and print open Important summary + native verification plan (never commits/pushes)",
+        )
+        prepare_parser.add_argument(
+            "selector",
+            help="required PR URL (https://github.com/<owner>/<repo>/pull/<N>) or positive PR number",
+        )
+        prepare_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        prepare_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+
+        verify_parser = sub.add_parser(
+            "verify",
+            help="Run discovered native verification in fixing loop without committing/pushing (preserves scene on failure)",
+        )
+        verify_parser.add_argument(
+            "selector",
+            nargs="?",
+            default=None,
+            help="optional PR URL or positive PR number (default: loop owned by current root session)",
+        )
+        verify_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        verify_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+
     def execute(self, args: argparse.Namespace) -> int:
         verb = getattr(args, "review_command", None)
         if verb == "status":
@@ -142,6 +192,10 @@ class ReviewCli:
             return self.run_attach(args)
         if verb == "stop":
             return self.run_stop(args)
+        if verb == "prepare":
+            return self.run_prepare(args)
+        if verb == "verify":
+            return self.run_verify(args)
         return 2
 
     @staticmethod
@@ -260,6 +314,92 @@ class ReviewCli:
             return 1
         except OSError as exc:
             print(f"review stop 本地 I/O 失败: {exc}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        return report.exit_code
+    def run_prepare(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = SubprocessRunner()
+        clock = self.clock
+        executor = VerificationExecutor(
+            files=LocalVerificationFiles(),
+            process=LocalVerificationProcess(),
+            clock=clock,
+            policy=None,
+        )
+        use_case = PrepareReviewFix(
+            store=FileLoopStateStore.from_environment(),
+            github=GhReviewGateway(runner, cwd=start),
+            git=LocalReviewGit(runner),
+            assets=CiReviewAssets(self.asset_catalog),
+            clock=clock,
+            executor=executor,
+        )
+        try:
+            report = use_case.execute(
+                PrepareQuery(start=start, selector=args.selector, session_id=session_id)
+            )
+        except ReviewUsageError as exc:
+            print(f"review prepare 参数错误: {exc}", file=sys.stderr)
+            return 2
+        except ReviewPortError as exc:
+            print(f"review prepare 远端/权限失败: {exc}", file=sys.stderr)
+            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            return 1
+        except ReviewError as exc:
+            print(f"review prepare 失败: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"review prepare 本地 I/O 失败: {exc}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        return report.exit_code
+
+
+    def run_verify(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = SubprocessRunner()
+        executor = VerificationExecutor(
+            files=LocalVerificationFiles(),
+            process=LocalVerificationProcess(),
+            clock=self.clock,
+            policy=None,
+        )
+        use_case = VerifyReviewFix(
+            store=FileLoopStateStore.from_environment(),
+            github=GhReviewGateway(runner, cwd=start),
+            git=LocalReviewGit(runner),
+            clock=self.clock,
+            executor=executor,
+        )
+        try:
+            report = use_case.execute(
+                VerifyQuery(
+                    start=start,
+                    selector=getattr(args, "selector", None),
+                    session_id=session_id,
+                )
+            )
+        except ReviewUsageError as exc:
+            print(f"review verify 参数错误: {exc}", file=sys.stderr)
+            return 2
+        except ReviewPortError as exc:
+            print(f"review verify 远端/权限失败: {exc}", file=sys.stderr)
+            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            return 1
+        except ReviewError as exc:
+            print(f"review verify 失败: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"review verify 本地 I/O 失败: {exc}", file=sys.stderr)
             return 1
 
         redactor = SecretRedactor()

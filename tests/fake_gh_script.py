@@ -176,8 +176,9 @@ class FakeGhCli:
             if token.startswith("-"):
                 i += 1
                 continue
-            endpoint = token
-            break
+            if not endpoint:
+                endpoint = token
+            i += 1
 
         query = endpoint.partition("?")[2]
         path = unquote(endpoint.partition("?")[0]).lstrip("/")
