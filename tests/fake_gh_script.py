@@ -961,6 +961,43 @@ class FakeGhCli:
                 ]
             if wf.get("on_stop_sync_ledger"):
                 self.mark_sticky_unsubscribed(pr)
+        if body == "@claude review" and wf.get("on_review_run_ledger"):
+            self.apply_review_ledger_transition(pr, wf)
+
+    def apply_review_ledger_transition(self, pr: dict, wf: dict) -> None:
+        items = pr.get("comments", [])
+        for item in reversed(items):
+            if not isinstance(item, dict):
+                continue
+            body = str(item.get("body", ""))
+            if not body.startswith("<!-- claude-review-summary:v1 -->"):
+                continue
+            matches = list(LEDGER_MARKER_PATTERN.finditer(body))
+            if not matches:
+                return
+            last = matches[-1]
+            token = last.group(2)
+            padded = token + ("=" * (-len(token) % 4))
+            try:
+                data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            except ValueError:
+                return
+            if not isinstance(data, dict):
+                return
+            prior_status = data.get("status")
+            data["status"] = "active"
+            if prior_status == "escalated":
+                data["round"] = 1
+            else:
+                data["round"] = int(data.get("round", 1))
+            data["last_reviewed_head_sha"] = pr.get("headRefOid", data.get("last_reviewed_head_sha", ""))
+            if "review_command_findings" in wf:
+                data["findings"] = wf["review_command_findings"]
+            new_token = base64.urlsafe_b64encode(
+                json.dumps(data, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii").rstrip("=")
+            item["body"] = body[: last.start()] + last.group(1) + new_token + last.group(3) + body[last.end():]
+            return
 
     def mark_sticky_unsubscribed(self, pr: dict) -> None:
         items = pr.get("comments", [])
