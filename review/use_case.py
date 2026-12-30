@@ -77,6 +77,12 @@ from review.model import (
     ResumeQuery,
     ResumeReport,
     ResumePolicy,
+    ReconcileQuery,
+    ReconcileReport,
+    ReviewLifecyclePolicy,
+    SessionEndQuery,
+    SessionEndReport,
+    SESSION_CLOSED_COST_NOTICE,
 )
 from review.repository import (
     Clock,
@@ -1255,6 +1261,7 @@ class WaitReviewLoop:
         locks: WaitLockPort,
         policy: ReviewWaitPolicy | None = None,
         codec: LedgerCodec | None = None,
+        assets: ReviewAssetPort | None = None,
     ) -> None:
         self.store = store
         self.github = github
@@ -1264,6 +1271,7 @@ class WaitReviewLoop:
         self.locks = locks
         self.policy = policy or ReviewWaitPolicy()
         self.codec = codec or LedgerCodec()
+        self.assets = assets
 
     def execute(self, query: WaitQuery) -> WaitReport:
         start = query.start.expanduser().resolve()
@@ -1358,7 +1366,17 @@ class WaitReviewLoop:
             sticky = self.codec.select_sticky_comment(comments, identity)
             ledger = self.codec.decode_from_comments(comments, identity)
 
-            decision = self.policy.evaluate(loop, pr, ledger, sticky, comments, (), identity, now)
+            decision = self.policy.evaluate(
+                loop,
+                pr,
+                ledger,
+                sticky,
+                comments,
+                (),
+                identity,
+                now,
+                snapshot_now=self._current_snapshot(loop, pr),
+            )
             if decision.action == WaitActionKind.SILENT_EXIT:
                 if decision.persist:
                     self.policy.apply_decision(loop, decision, now)
@@ -1395,6 +1413,29 @@ class WaitReviewLoop:
                 continue
             self.sleeper.sleep(delay)
             interval = self.policy.next_interval(interval)
+
+    def _current_snapshot(
+        self, loop: ReviewLoop, pr: ReviewPr
+    ) -> ReviewStandardSnapshot | None:
+        if self.assets is None or loop.standard_snapshot is None:
+            return None
+        rules = self.policy.review_policy
+        try:
+            info = self.assets.info()
+            model_var = info.review_model_variable or rules.model_variable_name
+            override = self.github.repo_variable(loop.repo, model_var)
+            rules_text = self.github.file_text(loop.repo, pr.base_branch, rules.rules_file_name)
+            if rules_text is None:
+                default_branch = self.github.default_branch(loop.repo)
+                if default_branch and default_branch != pr.base_branch:
+                    rules_text = self.github.file_text(
+                        loop.repo, default_branch, rules.rules_file_name
+                    )
+            return rules.build_snapshot(
+                info.action_sha, override, info.default_review_model, rules_text
+            )
+        except (ReviewPortError, OSError):
+            return None
 
     def _read_with_retry(
         self,
@@ -1554,7 +1595,7 @@ class AutoRegisterReviewLoop:
             store, github, clock, sleeper, self.policy.attach_rules
         )
         self.waiter = waiter or WaitReviewLoop(
-            store, github, git, clock, sleeper, locks, self.policy.wait_policy
+            store, github, git, clock, sleeper, locks, self.policy.wait_policy, assets=assets
         )
 
     def execute(self, query: AutoRegisterQuery) -> AutoRegisterReport:
@@ -2204,3 +2245,415 @@ class ResumeReviewLoop:
             if default_branch and default_branch != pr.base_branch:
                 rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
         return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
+
+
+class EndSessionReviewLoops:
+    """One-time local SessionEnd cleanup: pauses local loops and revokes leases without any remote port."""
+
+    def __init__(self, store: LoopStateStore, clock: Clock) -> None:
+        self.store = store
+        self.clock = clock
+
+    def execute(self, query: SessionEndQuery) -> SessionEndReport:
+        session_id = (query.session_id or "").strip()
+        if not session_id:
+            return SessionEndReport(exit_code=0)
+        snap = self.store.snapshot()
+        now = self.clock.now()
+        touched: list[ReviewLoop] = []
+        paused_numbers: list[int] = []
+        for loop in snap.loops:
+            if loop.session_id != session_id or loop.is_terminal:
+                continue
+            was_active_local = loop.status in (
+                LoopStatus.PENDING,
+                LoopStatus.WATCHING,
+                LoopStatus.FIXING,
+            )
+            if loop.end_session(now):
+                touched.append(loop)
+                if was_active_local:
+                    paused_numbers.append(loop.pr_number)
+        if touched:
+            self.store.save_batch(touched)
+        notice = ""
+        if paused_numbers or touched:
+            notice = (
+                f"Sagittarius 评审会话结束本地清理：已将本会话 {len(paused_numbers)} 个非终态循环"
+                f"（PR {', '.join(f'#{n}' for n in paused_numbers) if paused_numbers else '见 status'}）转为 paused(session-closed)"
+                f"并吊销 watcher 租约（睡眠中的后台等待将在下次唤醒时自行退出 0，不占槽位外资源）；"
+                f"未发送 `{STOP_COMMAND}`、未移除远端 label、未调用任何网络接口。{SESSION_CLOSED_COST_NOTICE}。"
+                f"恢复该会话后可用 `review reconcile` 或显式 `review resume`（须上下文严格对齐）继续本地等待。"
+            )
+        return SessionEndReport(
+            exit_code=0,
+            session_id=session_id,
+            paused_count=len(paused_numbers),
+            pr_numbers=tuple(sorted(paused_numbers)),
+            notice=notice,
+        )
+
+
+class ReconcileReviewLoop:
+    """Local lifecycle reconcile: throttled draft pending->ready activation and aligned session-closed resume.
+
+    Never auto-resumes paused loops other than `session-closed`, never resurrects terminal
+    loops, never auto-fixes `converged`, and performs local context checks before any
+    remote read so pure local mismatches cause zero network calls and zero state writes.
+    """
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        secret_gate: SecretGatePort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        subscription: EnsureReviewSubscription,
+        waiter: WaitReviewLoop,
+        policy: ReviewLifecyclePolicy | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.secret_gate = secret_gate
+        self.assets = assets
+        self.clock = clock
+        self.subscription = subscription
+        self.waiter = waiter
+        self.policy = policy or ReviewLifecyclePolicy()
+
+    def execute(self, query: ReconcileQuery) -> ReconcileReport:
+        session_id = (query.session_id or "").strip()
+        if not session_id:
+            return ReconcileReport(exit_code=0)
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            if query.explicit:
+                raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+            return ReconcileReport(exit_code=0)
+
+        try:
+            snap = self.store.snapshot()
+        except (ReviewPortError, OSError):
+            return ReconcileReport(exit_code=0)
+        candidates = [
+            loop for loop in snap.loops
+            if loop.session_id == session_id and self.policy.is_reconcile_candidate(loop)
+        ]
+        if query.selector is not None and str(query.selector).strip():
+            target_num = self._selector_number(str(query.selector).strip())
+            candidates = [loop for loop in candidates if loop.pr_number == target_num]
+        if not candidates:
+            return ReconcileReport(exit_code=0)
+
+        lock_key = f"{session_id}#lifecycle-reconcile"
+        try:
+            acquired = self.waiter.locks.acquire(lock_key)
+        except ReviewPortError:
+            return ReconcileReport(exit_code=0)
+        if not acquired:
+            return ReconcileReport(exit_code=0)
+        try:
+            return self._reconcile_locked(candidates, query, session_id, start)
+        except (ReviewPortError, OSError):
+            return ReconcileReport(exit_code=0)
+        finally:
+            try:
+                self.waiter.locks.release(lock_key)
+            except Exception:
+                pass
+
+    def _selector_number(self, clean: str) -> int:
+        if clean.isdigit() and int(clean) >= 1:
+            return int(clean)
+        match = PR_URL_RE.match(clean)
+        if match:
+            return int(match.group(3))
+        raise ReviewUsageError(f"非法 PR 选择器 {clean!r}：须为 PR URL 或正整数编号")
+
+    def _pick_loop(
+        self, candidates: list[ReviewLoop], snap: LoopStoreSnapshot, session_id: str
+    ) -> ReviewLoop:
+        if len(candidates) == 1:
+            return candidates[0]
+        owned = snap.owner_loop(session_id)
+        if owned is not None and any(c.loop_key == owned.loop_key for c in candidates):
+            return next(c for c in candidates if c.loop_key == owned.loop_key)
+        return max(candidates, key=lambda item: (item.updated_at, item.pr_number))
+
+    def _reconcile_locked(
+        self,
+        candidates: list[ReviewLoop],
+        query: ReconcileQuery,
+        session_id: str,
+        start: Path,
+    ) -> ReconcileReport:
+        snap = self.store.snapshot()
+        fresh_candidates = []
+        for candidate in candidates:
+            fresh = snap.loop_by_key(candidate.loop_key)
+            if fresh is not None and fresh.session_id == session_id and self.policy.is_reconcile_candidate(fresh):
+                fresh_candidates.append(fresh)
+        if not fresh_candidates:
+            return ReconcileReport(exit_code=0)
+        target = self._pick_loop(fresh_candidates, snap, session_id)
+        loop_key = target.loop_key
+
+        root = self.git.top_level(start)
+        if root is None:
+            return self._kept_report(target, query, "无法解析本地 git 仓库根（零网络调用）")
+        now = self.clock.now()
+        current_branch = self.git.current_branch(root)
+        if not self.policy.local_reconcile_allowed(
+            target, root, current_branch, now, query.tool_use_id, query.explicit
+        ):
+            detail = (
+                f"本地上下文/最小间隔未满足（本地路径或当前分支 {current_branch or 'detached'} 不匹配，"
+                f"或距上次轻量核对不足 {int(self.policy.min_check_interval_seconds)} 秒或 tool_use_id 重复；零网络调用）"
+            )
+            return self._kept_report(target, query, detail)
+
+        origin_repo = self.policy.review_policy.resolve_repo(self.git.remote_urls(root))
+        if origin_repo and target.repo.lower() != origin_repo.lower():
+            return self._kept_report(target, query, "本地 origin 仓库与循环绑定仓库不一致（零网络调用）")
+        if self.secret_gate.is_secret_disabled(target.repo):
+            return self._kept_report(target, query, "仓库处于 secret-missing 禁用状态（未发网络查询）")
+
+        try:
+            pr = self.github.pull_request(target.repo, str(target.pr_number))
+        except ReviewPortError:
+            return ReconcileReport(exit_code=0, action="read-failed")
+
+        if target.status == LoopStatus.PENDING:
+            return self._reconcile_pending(loop_key, pr, query, session_id, now)
+        return self._reconcile_session_closed(loop_key, pr, query, session_id, root, current_branch, now)
+
+    def _reconcile_pending(
+        self,
+        loop_key: str,
+        pr: ReviewPr,
+        query: ReconcileQuery,
+        session_id: str,
+        now: float,
+    ) -> ReconcileReport:
+        fresh = self.store.snapshot().loop_by_key(loop_key)
+        if fresh is None or fresh.status != LoopStatus.PENDING or fresh.session_id != session_id:
+            return ReconcileReport(exit_code=0)
+        loop = fresh
+        loop.note_lightweight_check(now, query.tool_use_id)
+        if not pr.is_open:
+            loop.close(pr.is_merged, now)
+            self.store.save_batch((loop,))
+            return ReconcileReport(
+                exit_code=0,
+                action="closed",
+                loop_status=loop.status.value,
+                pr_number=loop.pr_number,
+                stdout_lines=(f"PR #{pr.number} 已关闭（merged={pr.is_merged}），pending 循环转终态 {loop.status.value}，未做任何远端写。",) if query.explicit else (),
+            )
+        if pr.head_branch != loop.head_branch:
+            self.store.save_loop(loop)
+            return self._kept_report(loop, query, f"远端 PR head 分支 {pr.head_branch} 与记录 {loop.head_branch} 不一致")
+        if pr.is_draft:
+            loop.align_pending_head(pr.head_sha, now)
+            self.store.save_loop(loop)
+            return self._kept_report(
+                loop,
+                query,
+                f"PR 仍为 draft，保持 pending 本地登记（不做订阅、不加 label、不进入后台自旋；仅更新最近轻量核对时间与 head）",
+            )
+
+        loop.align_pending_head(pr.head_sha, now)
+        self.store.save_loop(loop)
+        try:
+            auth_identity = self.github.check_auth()
+            viewer_role = self.github.viewer_permission(loop.repo, auth_identity.viewer_login)
+        except ReviewPortError:
+            return ReconcileReport(
+                exit_code=0,
+                action="auth-unavailable",
+                loop_status=loop.status.value,
+                pr_number=loop.pr_number,
+                notice=self.policy.reconcile_notice(loop, "已确认 draft 转 ready，但 gh 认证/权限查询暂不可用，保持 pending 待下次轻量核对或显式 resume") if not query.explicit else "",
+            )
+        outcome = self.subscription.execute(loop, viewer_role)
+        after = self.store.snapshot().loop_by_key(loop_key) or loop
+        if after.status == LoopStatus.PAUSED:
+            if after.pause_reason is not None and after.notified_pause_reason != after.pause_reason.value:
+                after.mark_pause_notified(after.pause_reason, self.clock.now())
+                self.store.save_batch((after,))
+            return ReconcileReport(
+                exit_code=0,
+                action="subscribe-paused",
+                loop_status=after.status.value,
+                pause_reason=after.pause_reason,
+                pr_number=after.pr_number,
+                notice=self.policy.reconcile_notice(loop, f"ready 自动订阅未建立：{outcome.reason}；已进入 {after.pause_reason.value if after.pause_reason else 'paused'} 暂停"),
+            )
+        if outcome.established and after.can_watch:
+            if not query.enter_wait:
+                lines = (
+                    f"draft 已转 ready：pending 自动订阅完成（established=True，发送 always={outcome.comment_sent}，兜底补 label={outcome.label_fallback_used}），"
+                    f"循环进入 watching（PR #{after.pr_number}）。衔接有界等待请运行 `review wait {after.pr_number} --root {loop.worktree} --session-id {session_id}`。",
+                )
+                return ReconcileReport(
+                    exit_code=0,
+                    action="subscribed",
+                    loop_status=after.status.value,
+                    pr_number=after.pr_number,
+                    stdout_lines=lines,
+                )
+            return self._enter_wait(after, session_id)
+        return ReconcileReport(
+            exit_code=0,
+            action="pending-kept",
+            loop_status=after.status.value,
+            pr_number=after.pr_number,
+            notice=self.policy.reconcile_notice(after, f"draft 转 ready 核对后暂未建立订阅（{outcome.reason}），保持当前状态"),
+        )
+
+    def _reconcile_session_closed(
+        self,
+        loop_key: str,
+        pr: ReviewPr,
+        query: ReconcileQuery,
+        session_id: str,
+        root: Path,
+        current_branch: str | None,
+        now: float,
+    ) -> ReconcileReport:
+        fresh = self.store.snapshot().loop_by_key(loop_key)
+        if fresh is None or fresh.session_id != session_id or not self.policy.is_auto_resumable_candidate(fresh):
+            return ReconcileReport(exit_code=0)
+        loop = fresh
+        label_present = pr.has_label(self.policy.review_policy.subscription_label_name)
+        ledger: ReviewLedger | None = None
+        remote_stop_present = True
+        comments: list[IssueComment] = []
+        try:
+            identity = self.github.review_identity(loop.repo)
+            comments = self.github.issue_comments(loop.repo, loop.pr_number)
+            ledger = self.policy.codec.decode_from_comments(comments, identity)
+            remote_stop_present = self.policy.wait_rules.find_remote_stop_comment(loop, comments, identity) is not None
+        except ReviewPortError:
+            return ReconcileReport(exit_code=0, action="read-failed")
+
+        snapshot_now = self._snapshot_now(loop.repo, pr)
+        local_head = self.git.head_sha(root)
+        branch_facts = BranchMappingFacts(
+            local_branch=current_branch,
+            local_head=local_head,
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+        )
+        mapping_error = self.policy.attach_rules.branch_mapping_rejection(pr, branch_facts)
+        reasons = self.policy.session_resume_rejections(
+            loop=loop,
+            root=root,
+            branch_facts=branch_facts,
+            pr=pr,
+            ledger=ledger,
+            label_present=label_present,
+            remote_stop_present=remote_stop_present,
+            snapshot_now=snapshot_now,
+            mapping_error=mapping_error,
+            secret_disabled=False,
+        )
+        if reasons or snapshot_now is None:
+            reason_items = tuple(reasons) or ("评审标准快照计算失败",)
+            lines = tuple(
+                [
+                    f"review reconcile 保持暂停（PR #{loop.pr_number}，pause_reason={loop.pause_reason.value if loop.pause_reason else '无'}，未改本地状态、未发远端写）："
+                ]
+                + [f"  - {item}" for item in reason_items]
+                + [f"  可显式恢复（通过全量只读校验后才恢复）: {self.policy.resume_command(loop)}", f"  只读状态: {self.policy.reconcile_notice(loop, SESSION_CLOSED_COST_NOTICE)}"]
+            )
+            return ReconcileReport(
+                exit_code=0,
+                action="kept-paused",
+                loop_status=loop.status.value,
+                pr_number=loop.pr_number,
+                pause_reason=loop.pause_reason,
+                failures=reason_items,
+                stdout_lines=lines if query.explicit else (),
+            )
+
+        if not loop.complete_resume(
+            pr.head_sha,
+            snapshot_now,
+            now,
+            self.policy.review_policy.wait_budget_seconds,
+            ledger=ledger,
+            trigger_review=False,
+            stop_comment_ids=loop.acknowledged_stop_comment_ids,
+        ):
+            return ReconcileReport(exit_code=0, action="kept-paused")
+        self.store.save_batch((loop,))
+
+        if not query.enter_wait:
+            lines = (
+                f"review reconcile 已在严格上下文对齐后恢复 session-closed 循环：PR #{loop.pr_number} 进入 watching（head={loop.head_sha}，cursor_round={loop.cursor_round}，未发远端评论/label 写）。",
+                f'进入有界等待: python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review wait {loop.pr_number} --root {loop.worktree} --session-id {session_id}',
+            )
+            return ReconcileReport(
+                exit_code=0,
+                action="resumed",
+                loop_status=loop.status.value,
+                pr_number=loop.pr_number,
+                stdout_lines=lines,
+            )
+        return self._enter_wait(loop, session_id)
+
+    def _enter_wait(self, loop: ReviewLoop, session_id: str) -> ReconcileReport:
+        try:
+            wait_report = self.waiter.execute(
+                WaitQuery(
+                    start=Path(loop.worktree),
+                    selector=str(loop.pr_number),
+                    session_id=session_id,
+                )
+            )
+        except (ReviewError, OSError):
+            return ReconcileReport(exit_code=0, action="wait-error", pr_number=loop.pr_number)
+        code = 2 if wait_report.exit_code == 2 else 0
+        after = self.store.snapshot().loop_by_key(loop.loop_key) or loop
+        return ReconcileReport(
+            exit_code=code,
+            stderr_lines=wait_report.stderr_lines if code == 2 else (),
+            action="wait-wake" if code == 2 else "wait-exit",
+            loop_status=after.status.value,
+            pr_number=after.pr_number,
+            pause_reason=after.pause_reason,
+        )
+
+    def _snapshot_now(self, repo: str, pr: ReviewPr) -> ReviewStandardSnapshot | None:
+        rules = self.policy.review_policy
+        try:
+            info = self.assets.info()
+            model_var = info.review_model_variable or rules.model_variable_name
+            override = self.github.repo_variable(repo, model_var)
+            rules_text = self.github.file_text(repo, pr.base_branch, rules.rules_file_name)
+            if rules_text is None:
+                default_branch = self.github.default_branch(repo)
+                if default_branch and default_branch != pr.base_branch:
+                    rules_text = self.github.file_text(repo, default_branch, rules.rules_file_name)
+            return rules.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
+        except (ReviewPortError, OSError):
+            return None
+
+    def _kept_report(self, loop: ReviewLoop, query: ReconcileQuery, detail: str) -> ReconcileReport:
+        lines = (
+            f"review reconcile 未恢复/未订阅（PR #{loop.pr_number}，status={loop.status.value}）：{detail}",
+            f"只读查看: python3 \"${{CLAUDE_PLUGIN_ROOT}}/cli.py\" review status {loop.pr_number} --root {loop.worktree} --session-id {loop.session_id}",
+        ) if query.explicit else ()
+        return ReconcileReport(
+            exit_code=0,
+            action="kept",
+            loop_status=loop.status.value,
+            pr_number=loop.pr_number,
+            pause_reason=loop.pause_reason,
+            stdout_lines=lines,
+        )

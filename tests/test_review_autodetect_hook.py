@@ -340,7 +340,14 @@ class PrReviewHookStaticContractTest(unittest.TestCase):
     def test_no_stop_spin_or_sessionend_in_this_slice_and_hook_entry_is_thin_bootstrap(self) -> None:
         hooks = self.config["hooks"]
         self.assertNotIn("Stop", hooks)
-        self.assertNotIn("SessionEnd", hooks)
+        self.assertIn("SessionEnd", hooks)
+        for entry in hooks["SessionEnd"]:
+            self.assertNotEqual("Stop", entry.get("matcher"))
+            for cmd in entry["hooks"]:
+                self.assertEqual("command", cmd["type"])
+                self.assertNotIn("asyncRewake", cmd)
+                self.assertNotIn("async", cmd)
+                self.assertIn("sessionend.py", " ".join(cmd.get("args", [])))
         self.assertTrue(HOOK_ENTRY.is_file(), "hooks/prreview.py must exist")
         source = HOOK_ENTRY.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(HOOK_ENTRY))

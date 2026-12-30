@@ -19,7 +19,9 @@ from adapters.secret_gate import FileSecretGateStore
 from review.model import (
     AttachQuery,
     AttachStopPolicy,
+    ReconcileQuery,
     ReviewError,
+    ReviewLifecyclePolicy,
     ReviewPortError,
     ReviewPortErrorKind,
     PrepareQuery,
@@ -35,8 +37,10 @@ from review.model import (
 from review.repository import Clock, LoopStateStore, Sleeper, WaitLockPort
 from review.use_case import (
     AttachReviewLoop,
+    EnsureReviewSubscription,
     InspectReviewStatus,
     PrepareReviewFix,
+    ReconcileReviewLoop,
     ResumeReviewLoop,
     StopReviewLoop,
     VerificationExecutor,
@@ -250,6 +254,35 @@ class ReviewCli:
             help="root session id owning the loop (default: session env var)",
         )
 
+        reconcile_parser = sub.add_parser(
+            "reconcile",
+            help=(
+                "Lightweight local lifecycle reconcile: throttled draft pending->ready subscription or "
+                "strictly context-aligned session-closed auto-resume (never auto-resumes other pause reasons)"
+            ),
+        )
+        reconcile_parser.add_argument(
+            "selector",
+            nargs="?",
+            default=None,
+            help="optional PR URL or positive PR number (default: session's bound reconcile candidate)",
+        )
+        reconcile_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        reconcile_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+        reconcile_parser.add_argument(
+            "--no-wait",
+            action="store_true",
+            help="only align/verify and restore watching without entering bounded review wait",
+        )
+
     def execute(self, args: argparse.Namespace) -> int:
         verb = getattr(args, "review_command", None)
         if verb == "status":
@@ -266,6 +299,8 @@ class ReviewCli:
             return self.run_wait(args)
         if verb == "resume":
             return self.run_resume(args)
+        if verb == "reconcile":
+            return self.run_reconcile(args)
         return 2
 
     @staticmethod
@@ -489,6 +524,7 @@ class ReviewCli:
             sleeper=self.sleeper,
             locks=self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment(),
             policy=self.wait_policy,
+            assets=CiReviewAssets(self.asset_catalog),
         )
         try:
             report = use_case.execute(
@@ -553,3 +589,62 @@ class ReviewCli:
         redactor = SecretRedactor()
         print("\n".join(redactor.redact(line) for line in report.format_lines()))
         return report.exit_code
+
+    def run_reconcile(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = SubprocessRunner()
+        active_store = self.store if self.store is not None else FileLoopStateStore.from_environment()
+        github = GhReviewGateway(runner, cwd=start)
+        git = LocalReviewGit(runner)
+        clock = self.clock
+        sleeper = self.sleeper
+        locks = self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment()
+        lifecycle = ReviewLifecyclePolicy()
+        waiter = WaitReviewLoop(
+            store=active_store,
+            github=github,
+            git=git,
+            clock=clock,
+            sleeper=sleeper,
+            locks=locks,
+            policy=self.wait_policy,
+            assets=CiReviewAssets(self.asset_catalog),
+        )
+        use_case = ReconcileReviewLoop(
+            store=active_store,
+            github=github,
+            git=git,
+            secret_gate=FileSecretGateStore.from_environment(),
+            assets=CiReviewAssets(self.asset_catalog),
+            clock=clock,
+            subscription=EnsureReviewSubscription(active_store, github, clock, sleeper, self.rules),
+            waiter=waiter,
+            policy=lifecycle,
+        )
+        try:
+            report = use_case.execute(
+                ReconcileQuery(
+                    start=start,
+                    session_id=session_id,
+                    selector=getattr(args, "selector", None),
+                    explicit=True,
+                    enter_wait=not getattr(args, "no_wait", False),
+                )
+            )
+        except ReviewUsageError as exc:
+            print(f"review reconcile 参数错误: {exc}", file=sys.stderr)
+            return 2
+        except (ReviewPortError, ReviewError, OSError) as exc:
+            print(f"review reconcile 只读/本地失败（非 exit 2 唤醒）: {SecretRedactor().redact(str(exc))}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        lines = list(report.stdout_lines)
+        if report.notice:
+            lines.append(report.notice)
+        if lines:
+            print("\n".join(redactor.redact(line) for line in lines))
+        if report.exit_code == 2 and report.stderr_lines:
+            print("\n".join(redactor.redact(line) for line in report.stderr_lines), file=sys.stderr)
+        return 2 if report.exit_code == 2 else 0

@@ -258,6 +258,7 @@ class ReviewLoopStateMachineTest(unittest.TestCase):
             "external_stop_detected",
             "wait_started_at",
             "wait_deadline_at",
+            "last_lightweight_check_at",
             "lease_id",
             "lease_generation",
             "standard_snapshot",

@@ -20,11 +20,19 @@ from review.model import (
     AutoDetectPolicy,
     AutoRegisterQuery,
     AutoRegisterReport,
+    ReconcileQuery,
+    ReconcileReport,
+    ReviewLifecyclePolicy,
     SecretRedactor,
     ShellSimpleCommand,
 )
 from review.repository import Clock, LoopStateStore, Sleeper, WaitLockPort
-from review.use_case import AutoRegisterReviewLoop
+from review.use_case import (
+    AutoRegisterReviewLoop,
+    EnsureReviewSubscription,
+    ReconcileReviewLoop,
+    WaitReviewLoop,
+)
 
 
 class AutoRegisterUseCasePort(Protocol):
@@ -33,6 +41,12 @@ class AutoRegisterUseCasePort(Protocol):
     def execute(self, query: AutoRegisterQuery) -> AutoRegisterReport: ...
 
     def pause_for_safety(self, session_id: str) -> None: ...
+
+
+class ReconcileUseCasePort(Protocol):
+    """Interface of the lightweight lifecycle reconcile use case invoked by the hook."""
+
+    def execute(self, query: ReconcileQuery) -> ReconcileReport: ...
 
 
 @dataclass(frozen=True)
@@ -53,11 +67,13 @@ class PrCreateReviewHook:
         policy: AutoDetectPolicy | None = None,
         shell: ShellCommandParser | None = None,
         redactor: SecretRedactor | None = None,
+        reconcile_use_case: ReconcileUseCasePort | None = None,
     ) -> None:
         self.use_case = use_case
         self.policy = policy or AutoDetectPolicy()
         self.shell = shell or ShellCommandParser()
         self.redactor = redactor or SecretRedactor()
+        self.reconcile_use_case = reconcile_use_case
 
     def run(self, raw_stdin: str) -> HookProcessResult:
         payload = self._decode(raw_stdin)
@@ -65,13 +81,73 @@ class PrCreateReviewHook:
             return HookProcessResult(exit_code=0)
         query = self._extract_query(payload)
         if query is None:
-            return HookProcessResult(exit_code=0)
+            return self._run_reconcile(payload)
         try:
             report = self.use_case.execute(query)
         except Exception:
             self._best_effort_pause(query.session_id)
             return HookProcessResult(exit_code=0)
         return self._format(report)
+
+    def _run_reconcile(self, payload: dict[str, Any]) -> HookProcessResult:
+        if self.reconcile_use_case is None:
+            return HookProcessResult(exit_code=0)
+        tool_name = payload.get("tool_name")
+        if tool_name is not None and tool_name != "Bash":
+            return HookProcessResult(exit_code=0)
+        if not self.policy.bash_succeeded(payload.get("tool_response")):
+            return HookProcessResult(exit_code=0)
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return HookProcessResult(exit_code=0)
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict):
+            return HookProcessResult(exit_code=0)
+        command = tool_input.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return HookProcessResult(exit_code=0)
+        if "gh pr create" in command:
+            return HookProcessResult(exit_code=0)
+        raw_cwd = payload.get("cwd")
+        base_cwd = (
+            Path(raw_cwd).expanduser()
+            if isinstance(raw_cwd, str) and raw_cwd.strip()
+            else Path.cwd()
+        )
+        tool_use_id = payload.get("tool_use_id")
+        reconcile_query = ReconcileQuery(
+            start=base_cwd,
+            session_id=session_id.strip(),
+            tool_use_id=tool_use_id.strip() if isinstance(tool_use_id, str) else "",
+            explicit=False,
+            enter_wait=True,
+        )
+        try:
+            report = self.reconcile_use_case.execute(reconcile_query)
+        except Exception:
+            return HookProcessResult(exit_code=0)
+        return self._format_reconcile(report)
+
+    def _format_reconcile(self, report: ReconcileReport) -> HookProcessResult:
+        if report.exit_code == 2:
+            text = self.redactor.redact("\n".join(report.stderr_lines)).strip("\n")
+            stderr = f"{text}\n" if text else ""
+            return HookProcessResult(exit_code=2, stdout="", stderr=stderr)
+        notice = self.redactor.redact(report.notice).strip()
+        if notice:
+            out = {
+                "systemMessage": notice,
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": notice,
+                },
+            }
+            return HookProcessResult(
+                exit_code=0,
+                stdout=json.dumps(out, ensure_ascii=False) + "\n",
+                stderr="",
+            )
+        return HookProcessResult(exit_code=0, stdout="", stderr="")
 
     def _decode(self, raw_stdin: str) -> dict[str, Any] | None:
         if not raw_stdin or not raw_stdin.strip():
@@ -177,17 +253,43 @@ def main(
         active_store: LoopStateStore = store if store is not None else FileLoopStateStore.from_environment()
         active_locks: WaitLockPort = locks if locks is not None else FileWaitLockStore.from_environment()
         runner = SubprocessRunner()
+        github = GhReviewGateway(runner, cwd=Path.cwd())
+        git = LocalReviewGit(runner)
+        secret_gate = FileSecretGateStore.from_environment()
+        assets = CiReviewAssets()
         use_case = AutoRegisterReviewLoop(
             store=active_store,
-            github=GhReviewGateway(runner, cwd=Path.cwd()),
-            git=LocalReviewGit(runner),
-            secret_gate=FileSecretGateStore.from_environment(),
-            assets=CiReviewAssets(),
+            github=github,
+            git=git,
+            secret_gate=secret_gate,
+            assets=assets,
             clock=active_clock,
             sleeper=active_sleeper,
             locks=active_locks,
         )
-        hook = PrCreateReviewHook(use_case)
+        lifecycle_rules = ReviewLifecyclePolicy()
+        waiter = WaitReviewLoop(
+            store=active_store,
+            github=github,
+            git=git,
+            clock=active_clock,
+            sleeper=active_sleeper,
+            locks=active_locks,
+            policy=lifecycle_rules.wait_rules,
+            assets=assets,
+        )
+        reconcile_use_case = ReconcileReviewLoop(
+            store=active_store,
+            github=github,
+            git=git,
+            secret_gate=secret_gate,
+            assets=assets,
+            clock=active_clock,
+            subscription=EnsureReviewSubscription(active_store, github, active_clock, active_sleeper),
+            waiter=waiter,
+            policy=lifecycle_rules,
+        )
+        hook = PrCreateReviewHook(use_case, reconcile_use_case=reconcile_use_case)
         result = hook.run(sys.stdin.read())
         if result.stdout:
             sys.stdout.write(result.stdout)

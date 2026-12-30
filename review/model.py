@@ -49,6 +49,13 @@ ABSENT_RULES_FINGERPRINT = "absent"
 WAIT_BUDGET_SECONDS = 30 * 60
 SEGMENT_BUDGET_SECONDS = 540
 MAX_PROCESSED_TOOL_USES = 256
+PENDING_CHECK_MIN_INTERVAL_SECONDS = 60.0
+PENDING_RETENTION_SECONDS = 24 * 3600
+PENDING_INACTIVITY_NOTICE_SECONDS = 60 * 60
+SESSION_CLOSED_COST_NOTICE = (
+    "本地自动化已暂停，远端评审订阅仍保留，后续推送仍可能产生 Anthropic API 费用；"
+    "如需彻底停止请用 `review stop` 或在 GitHub 评论 `@claude review stop`"
+)
 PR_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$"
 )
@@ -773,6 +780,7 @@ class ReviewLoop:
     processed_tool_use_ids: tuple[str, ...] = ()
     acknowledged_ledger_fingerprint: str = ""
     acknowledged_stop_comment_ids: tuple[int, ...] = ()
+    last_lightweight_check_at: float | None = None
 
     @property
     def loop_key(self) -> str:
@@ -1018,6 +1026,52 @@ class ReviewLoop:
         self.lease_id = ""
         self.lease_generation += 1
 
+    def end_session(self, now: float) -> bool:
+        """SessionEnd cleanup: pause local loop, revoke lease generation, never touch remote."""
+        if self.is_terminal:
+            return False
+        if self.status in (LoopStatus.PENDING, LoopStatus.WATCHING, LoopStatus.FIXING):
+            self.status = LoopStatus.PAUSED
+            self.pause_reason = PauseReason.SESSION_CLOSED
+            self.wait_started_at = None
+            self.wait_deadline_at = None
+        self.revoke_lease()
+        self.updated_at = now
+        return True
+
+    def should_lightweight_check(
+        self,
+        now: float,
+        min_interval_seconds: float = PENDING_CHECK_MIN_INTERVAL_SECONDS,
+        tool_use_id: str = "",
+    ) -> bool:
+        if self.is_terminal or self.external_stop_detected or self.status != LoopStatus.PENDING:
+            return False
+        clean_tool = tool_use_id.strip()
+        if clean_tool and clean_tool in self.processed_tool_use_ids:
+            return False
+        if self.last_lightweight_check_at is not None and now - self.last_lightweight_check_at < min_interval_seconds:
+            return False
+        return True
+
+    def note_lightweight_check(self, now: float, tool_use_id: str = "") -> None:
+        self.last_lightweight_check_at = now
+        if tool_use_id.strip():
+            self.record_tool_use(tool_use_id.strip())
+        self.updated_at = now
+
+    def align_pending_head(self, new_head: str, now: float) -> bool:
+        if self.status != LoopStatus.PENDING or not new_head:
+            return False
+        if new_head != self.head_sha:
+            self.head_sha = new_head
+            self.cursor_round = 0
+            self.cursor_head_sha = ""
+            self.cursor_fingerprint = ""
+            self.cursor_generation += 1
+        self.updated_at = now
+        return True
+
     def request_subscription(self, now: float) -> bool:
         """Record durable subscription intent exactly once (dedup marker for `always`)."""
 
@@ -1240,6 +1294,7 @@ class ReviewLoop:
             "processed_tool_use_ids": list(self.processed_tool_use_ids),
             "acknowledged_ledger_fingerprint": self.acknowledged_ledger_fingerprint,
             "acknowledged_stop_comment_ids": list(self.acknowledged_stop_comment_ids),
+            "last_lightweight_check_at": self.last_lightweight_check_at,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -1284,7 +1339,7 @@ class ReviewLoop:
             val = raw.get(key)
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(f"ReviewLoop.{key} must be a number")
-        for key in ("wait_started_at", "wait_deadline_at"):
+        for key in ("wait_started_at", "wait_deadline_at", "last_lightweight_check_at"):
             val = raw.get(key)
             if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))):
                 raise ValueError(f"ReviewLoop.{key} must be a number or null")
@@ -1306,6 +1361,7 @@ class ReviewLoop:
         updated_at = float(raw["updated_at"])
         ws = raw["wait_started_at"]
         wd = raw["wait_deadline_at"]
+        llc = raw.get("last_lightweight_check_at")
         return cls(
             session_id=str(raw["session_id"]),
             repo=str(raw["repo"]),
@@ -1337,6 +1393,7 @@ class ReviewLoop:
             processed_tool_use_ids=tuple(tool_ids),
             acknowledged_ledger_fingerprint=ack_fp,
             acknowledged_stop_comment_ids=tuple(ack_stop_raw),
+            last_lightweight_check_at=float(llc) if llc is not None else None,
         )
 
 
@@ -1668,6 +1725,25 @@ class StatusReport:
             f"等待窗口: start={loop.wait_started_at} deadline={loop.wait_deadline_at}",
             f"  订阅意图标记={loop.subscription_requested}，外部停止标记={loop.external_stop_detected}",
         ])
+        if loop.status == LoopStatus.PENDING:
+            lines.append(
+                f"  pending 本地保留与不活跃提示: draft 待就绪登记时间 created_at={loop.created_at}，"
+                f"最近轻量核对 last_lightweight_check_at={loop.last_lightweight_check_at}；"
+                f"本地保留期参考 {int(PENDING_RETENTION_SECONDS)} 秒（24h），超过 {int(PENDING_INACTIVITY_NOTICE_SECONDS)} 秒未就绪提醒用户关注不活跃 draft；"
+                "status 只报告不清理，无后台常驻自旋或驻留进程。"
+            )
+            if self.pr is not None and self.pr.is_open and not self.pr.is_draft:
+                lines.append(
+                    "  提示: draft 已转 ready 待订阅（status 严格只读，不写状态、不发订阅评论、不改 label、不启动等待；"
+                    "后续本会话 Bash 轻量核对或显式 resume/attach 发现 ready 后自动经共享订阅用例衔接）"
+                )
+        if loop.status == LoopStatus.PAUSED:
+            lines.append(f"  费用与远端订阅提示: {SESSION_CLOSED_COST_NOTICE}")
+        elif loop.subscription_requested:
+            lines.append(
+                f"  远端订阅与费用提示: 远端 {self.subscription_label} 评审订阅仍保留，后续推送仍可能产生 Anthropic API 费用；"
+                f"如需彻底停止远端订阅请用 `review stop` 或在 GitHub 评论 `{STOP_COMMAND}`。"
+            )
         return lines
 
     def _ledger_lines(self) -> list[str]:
@@ -3614,6 +3690,7 @@ class ReviewWaitPolicy:
         checks: Sequence[CheckItem],
         identity: ReviewIdentity,
         now: float,
+        snapshot_now: ReviewStandardSnapshot | None = None,
     ) -> WaitDecision:
         if not loop.can_watch or loop.is_terminal:
             return WaitDecision(WaitActionKind.SILENT_EXIT)
@@ -3639,6 +3716,17 @@ class ReviewWaitPolicy:
                 PauseReason.CONVERTED_TO_DRAFT,
                 "PR 由 ready 转为 draft：按契约停止本地等待/修复/推送（未向远端发送 stop，远端订阅保持不变）",
             )
+
+        if snapshot_now is not None and loop.standard_snapshot is not None:
+            drift_fields = snapshot_now.diff(loop.standard_snapshot)
+            if drift_fields:
+                return self.pause_decision(
+                    loop,
+                    PauseReason.REVIEW_STANDARD_CHANGED,
+                    f"评审标准三项指纹漂移（变更项={', '.join(drift_fields)}）：Action SHA、生效评审模型或 base/默认分支根 "
+                    f"{self.review_policy.rules_file_name} 内容哈希发生变化（绝不使用 Ledger review_rules_sha 判漂移，普通 base 提交不误伤，"
+                    "纯本地 watcher/存储/租约升级不触发）；已停止自动修复与等待，须显式 review resume 通过全量校验写入新快照后恢复",
+                )
 
         stop_comment = self.find_remote_stop_comment(loop, comments, identity)
         if stop_comment is not None:
@@ -4565,4 +4653,179 @@ class ResumePolicy:
             escalated_reset=escalated,
             failures=tuple(failures),
             notes=tuple(notes),
+        )
+
+
+@dataclass(frozen=True)
+class SessionEndQuery:
+    session_id: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class SessionEndReport:
+    exit_code: int = 0
+    session_id: str = ""
+    paused_count: int = 0
+    pr_numbers: tuple[int, ...] = ()
+    notice: str = ""
+
+
+@dataclass(frozen=True)
+class ReconcileQuery:
+    start: Path
+    session_id: str = ""
+    selector: str | None = None
+    tool_use_id: str = ""
+    explicit: bool = False
+    enter_wait: bool = True
+
+
+@dataclass(frozen=True)
+class ReconcileReport:
+    exit_code: int = 0
+    stderr_lines: tuple[str, ...] = ()
+    stdout_lines: tuple[str, ...] = ()
+    notice: str = ""
+    loop_status: str = ""
+    pr_number: int | None = None
+    pause_reason: PauseReason | None = None
+    action: str = "none"
+    failures: tuple[str, ...] = ()
+
+
+class ReviewLifecyclePolicy:
+    """Domain guards for local-only lifecycle reconcile (draft pending checks and session-closed auto-resume)."""
+
+    def __init__(
+        self,
+        review_policy: ReviewPolicy | None = None,
+        attach_rules: AttachStopPolicy | None = None,
+        wait_rules: ReviewWaitPolicy | None = None,
+        codec: LedgerCodec | None = None,
+        min_check_interval_seconds: float = PENDING_CHECK_MIN_INTERVAL_SECONDS,
+    ) -> None:
+        self.review_policy = review_policy or ReviewPolicy()
+        self.attach_rules = attach_rules or AttachStopPolicy(review_policy=self.review_policy)
+        self.wait_rules = wait_rules or ReviewWaitPolicy(review_policy=self.review_policy)
+        self.codec = codec or LedgerCodec()
+        self.min_check_interval_seconds = min_check_interval_seconds
+
+    def is_auto_resumable_candidate(self, loop: ReviewLoop) -> bool:
+        return (
+            loop.status == LoopStatus.PAUSED
+            and loop.pause_reason == PauseReason.SESSION_CLOSED
+            and not loop.external_stop_detected
+            and not loop.is_terminal
+        )
+
+    def is_reconcile_candidate(self, loop: ReviewLoop) -> bool:
+        return loop.status == LoopStatus.PENDING or self.is_auto_resumable_candidate(loop)
+
+    def local_path_branch_match(
+        self, loop: ReviewLoop, root: Path, current_branch: str | None
+    ) -> bool:
+        root_resolved = root.expanduser().resolve()
+        wt_ok = Path(loop.worktree).expanduser().resolve() == root_resolved
+        repo_root_ok = (not loop.repo_root) or Path(loop.repo_root).expanduser().resolve() == root_resolved
+        recorded_branches = {b for b in (loop.local_branch, loop.head_branch) if b}
+        branch_ok = bool(current_branch) and current_branch in recorded_branches
+        return bool(wt_ok and repo_root_ok and branch_ok)
+
+    def local_reconcile_allowed(
+        self,
+        loop: ReviewLoop,
+        root: Path,
+        current_branch: str | None,
+        now: float,
+        tool_use_id: str = "",
+        explicit: bool = False,
+    ) -> bool:
+        if not self.is_reconcile_candidate(loop):
+            return False
+        if not self.local_path_branch_match(loop, root, current_branch):
+            return False
+        if loop.status == LoopStatus.PENDING:
+            min_interval = 0.0 if explicit else self.min_check_interval_seconds
+            return loop.should_lightweight_check(now, min_interval, tool_use_id)
+        return self.is_auto_resumable_candidate(loop)
+
+    def session_resume_rejections(
+        self,
+        loop: ReviewLoop,
+        root: Path,
+        branch_facts: BranchMappingFacts,
+        pr: ReviewPr,
+        ledger: ReviewLedger | None,
+        label_present: bool,
+        remote_stop_present: bool,
+        snapshot_now: ReviewStandardSnapshot | None,
+        mapping_error: str | None,
+        secret_disabled: bool = False,
+    ) -> tuple[str, ...]:
+        reasons: list[str] = []
+        if not self.is_auto_resumable_candidate(loop):
+            reasons.append(
+                f"循环当前状态 {loop.status.value} / pause_reason={loop.pause_reason.value if loop.pause_reason else '无'} "
+                "不属于 session-closed 可自动恢复范围；其他暂停原因或终态绝不自动恢复，须显式 review resume 或 review attach"
+            )
+        if secret_disabled:
+            reasons.append("仓库存在缺 ANTHROPIC_API_KEY secret 禁用标记（secret-missing），拒绝自动恢复")
+        if loop.external_stop_detected:
+            reasons.append("本地记录外部停止标记（external_stop_detected=True），拒绝自动恢复")
+        if not loop.subscription_requested or not label_present:
+            reasons.append(
+                f"远端订阅未保留（subscription_requested={loop.subscription_requested}，"
+                f"{self.review_policy.subscription_label_name} label 存在={label_present}），不自动补订阅，须显式 review resume"
+            )
+        if ledger is not None and ledger.status in (LedgerStatus.UNSUBSCRIBED, LedgerStatus.ESCALATED):
+            reasons.append(f"远端 Review Ledger status={ledger.status.value}，不允许自动恢复旧循环（须显式知情 review resume）")
+        if remote_stop_present:
+            reasons.append(f"检测到远端未确认的 `{STOP_COMMAND}` 评论，尊重人工停止绝不自动恢复")
+
+        if not self.local_path_branch_match(loop, root, branch_facts.local_branch):
+            reasons.append(
+                f"本地仓库根/worktree 或当前分支与循环记录不一致（workspace-mismatch / branch-mismatch）："
+                f"worktree={loop.worktree} repo_root={loop.repo_root}，当前分支={branch_facts.local_branch or 'detached'}"
+            )
+        if mapping_error is not None or pr.head_branch != loop.head_branch:
+            reasons.append(
+                f"PR head 分支映射不符（branch-mismatch）：远端 {pr.head_branch} vs 记录 {loop.head_branch}；"
+                f"{mapping_error or ''}".rstrip()
+            )
+        if not pr.is_open or pr.is_draft:
+            reasons.append(
+                f"PR 非 ready OPEN 状态（state={pr.state}, isDraft={pr.is_draft}），不自动恢复等待；"
+                "closed/merged 终态须 reopened 后显式 resume，draft 须转 ready"
+            )
+        local_head = branch_facts.local_head or ""
+        if not local_head or pr.head_sha != loop.head_sha or local_head != loop.head_sha:
+            reasons.append(
+                f"headRefOid 未对齐（recorded={loop.head_sha} remote={pr.head_sha or '未知'} local={local_head or '未知'}）："
+                "恢复会话后的首次核对要求远端 PR headRefOid、本地 HEAD 与本地记录三者一致，绝不自动对齐新提交后恢复旧游标"
+            )
+        if loop.standard_snapshot is None or snapshot_now is None:
+            reasons.append("评审标准快照缺失或当前标准只读计算失败，拒绝在未知标准下自动恢复")
+        elif snapshot_now.diff(loop.standard_snapshot):
+            changed = ", ".join(snapshot_now.diff(loop.standard_snapshot))
+            reasons.append(
+                f"评审标准快照漂移（{changed}）：保持暂停并须显式 review resume 写入新标准快照（不属自动恢复）"
+            )
+        return tuple(reasons)
+
+    def reconcile_notice(self, loop: ReviewLoop, outcome_text: str) -> str:
+        return (
+            f"Sagittarius 评审轻量核对（PR #{loop.pr_number}）：{outcome_text}"
+        )
+
+    def resume_command(self, loop: ReviewLoop) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} resume {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id}"
+        )
+
+    def reconcile_command(self, loop: ReviewLoop) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} reconcile {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id}"
         )
