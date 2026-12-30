@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 SUMMARY_MARKER = "<!-- claude-review-summary:v1 -->"
@@ -145,6 +145,7 @@ class PauseReason(StrEnum):
     SECRET_MISSING = "secret-missing"
     COMMAND_PERMISSION_DENIED = "command-permission-denied"
     IMPORTANT_AMBIGUOUS = "important-ambiguous"
+    INVALID_FIX_FILES = "invalid-fix-files"
     INTERNAL_ERROR = "internal-error"
 
     def label_zh(self) -> str:
@@ -171,6 +172,7 @@ class PauseReason(StrEnum):
             PauseReason.SECRET_MISSING: "仓库缺少 ANTHROPIC_API_KEY secret，AI review 被禁用（配好后重跑 init 并显式 resume）",
             PauseReason.COMMAND_PERMISSION_DENIED: "评论命令作者缺少 write/maintain/admin 权限，订阅命令未生效",
             PauseReason.IMPORTANT_AMBIGUOUS: "存在含义歧义或相互冲突的开放 Important（需暂停确认，绝不盲目照改）",
+            PauseReason.INVALID_FIX_FILES: "显式修复文件列表为空、越出仓库或为禁止/视觉路径（零提交零推送）",
             PauseReason.INTERNAL_ERROR: "钩子内部异常或无法确认安全性（已保守停止自动写，需人工检查并显式 resume）",
         }
         return labels[self]
@@ -901,14 +903,19 @@ class ReviewLoop:
     def finish_fixing(
         self, new_head: str, now: float, wait_budget_seconds: int = WAIT_BUDGET_SECONDS
     ) -> bool:
-        if self.status != LoopStatus.FIXING or not new_head:
+        if self.status != LoopStatus.FIXING or not new_head or new_head == self.head_sha:
             return False
         self.head_sha = new_head
         self.status = LoopStatus.WATCHING
         self.pause_reason = None
+        self.cursor_head_sha = ""
+        self.cursor_fingerprint = ""
+        self.cursor_generation += 1
+        self.notified_pause_reason = ""
         self.wait_started_at = now
         self.wait_deadline_at = now + wait_budget_seconds
         self.updated_at = now
+        self.revoke_lease()
         return True
 
     def pause(self, reason: PauseReason, now: float) -> bool:
@@ -3077,19 +3084,27 @@ class ReviewFixPolicy:
         )
 
     def open_important_wakeup_guidance(self, pr_number: int, worktree: str, session_id: str) -> str:
-        """Self-contained #17 wakeup instruction naming the pre-fix entry from #18."""
+        """Self-contained wakeup instruction naming #18 prepare/verify and #22 controlled publish entries."""
         return (
             f"PR #{pr_number} 当前 head 的 Review Ledger 含开放 Important，需要进入本地修复流程（由当前会话模型亲自改码，插件绝不代改）："
             f"第一步先执行修复前门禁与验证计划入口 `{self.prepare_command(pr_number, worktree, session_id)}`"
             "（确认 worktree/分支/干净现场/三方 head/非 draft/无冲突/Ledger 未过期未超轮/无阻塞人工意见/评审标准快照未变后进入 fixing）；"
             f"门禁通过后由当前会话模型按上述 Important 代码问题在绑定 worktree `{worktree}` 修复（排除 Nit/Pre-existing/普通 CI 失败/图像与人工意见）；"
             f"改码后运行原生验证协作入口 `{self.verify_command(pr_number, worktree, session_id)}`"
-            "（验证缺失或失败不提交不推送并保留现场）；受控提交推送由后续受控提交推送入口负责。"
+            f"（验证缺失或失败不提交不推送并保留现场）；随后调用受控提交推送入口 `{self.publish_command(pr_number, worktree, session_id)}`"
+            "（另传 `--files <本轮明确修复文件相对路径>` 与 `--message \"fix: ...\"`；内部重跑全部门禁与原生验证，"
+            "验证通过后只暂存显式文件、至多一个 Conventional Commit，复核远端 head 后用 HEAD:refs/heads/<PR远端head分支> 推送并自动回 watching 续等）。"
         )
 
     def verify_command(self, pr_number: int, worktree: str, session_id: str) -> str:
         return (
             f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review verify {pr_number} '
+            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
+        )
+
+    def publish_command(self, pr_number: int, worktree: str, session_id: str) -> str:
+        return (
+            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review publish {pr_number} '
             f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
         )
 
@@ -3315,7 +3330,8 @@ class ReviewFixPolicy:
                 PauseReason.VERIFICATION_MISSING,
                 (
                     "缺少可识别验证方式：目标仓库未声明 Makefile 标准目标、package.json 脚本、pyproject 原生工具或其他原生运行器；"
-                    "不提交不推送（paused(verification-missing)），未提交现场保持原样",
+                    "不提交不推送（paused(verification-missing)），未提交现场保持原样；"
+                    "恢复前需显式处理干净并通过 resume 校验（绝不自动丢弃、checkout 还原或 git stash）",
                 ),
                 (),
             )
@@ -3867,7 +3883,7 @@ class ReviewWaitPolicy:
             "修复流程指引（当前会话模型执行，不自动合并、不碰普通 CI 或人工意见）:",
             "  1. 先执行修复前门禁命令核对工作区/分支/三方 head/Ledger 轮次与快照；",
             "  2. 门禁通过后由当前会话模型只修改 AI Reviewer 的可执行 Important 代码问题；",
-            "  3. 最后经插件受控入口完成原生验证、验证通过后 Conventional Commit 提交与显式 refspec 推送（验证失败绝不提交推送）。",
+            "  3. 最后调用受控提交推送入口 `review publish <PR> --files <明确修复文件> --message \"fix: ...\"` 完成原生验证、验证通过后 Conventional Commit 提交与显式 refspec 推送（验证失败绝不提交推送）。",
             "第一步请原样执行以下修复前门禁命令:",
             f"  {self.prepare_command(loop)}",
             "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
@@ -3953,6 +3969,46 @@ class ReviewWaitPolicy:
             f"  {self.rewait_command(loop, wait_generation)}",
             "若届时会话已关闭、循环已暂停/被接管或该 wait_generation 已过期，续等命令将立即 exit 0 no-op 静默退出。",
         ]
+
+
+@dataclass(frozen=True)
+class PublishQuery:
+    """Input for the controlled verify -> stage -> commit -> push -> watch sub-step."""
+
+    start: Path
+    selector: str | None = None
+    session_id: str = ""
+    files: tuple[str, ...] = ()
+    message: str = ""
+    enter_wait: bool = True
+
+
+@dataclass(frozen=True)
+class PublishGateFacts:
+    loop: ReviewLoop
+    pr: ReviewPr
+    root: Path
+    session_id: str
+    current_branch: str | None
+    local_head: str | None
+    branch_facts: BranchMappingFacts
+    staged_files: tuple[str, ...]
+    raw_files: tuple[str, ...]
+    files_in_repo: bool
+    ledger: ReviewLedger | None
+    snapshot_now: ReviewStandardSnapshot | None
+    human_signals: HumanSignalAssessment
+
+
+@dataclass(frozen=True)
+class PublishDecision:
+    proceed: bool = False
+    pause_reason: PauseReason | None = None
+    close_terminal: bool = False
+    mark_converged: bool = False
+    files: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
 
 
 PR_STDOUT_URL_RE = re.compile(
@@ -4365,6 +4421,317 @@ class ResumeGateDecision:
     escalated_reset: bool = False
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PublishReport:
+    exit_code: int
+    repo: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    head_sha: str = ""
+    previous_head: str = ""
+    commit_sha: str = ""
+    refspec: str = ""
+    loop_status: str = ""
+    pause_reason: PauseReason | None = None
+    worktree: str = ""
+    session_id: str = ""
+    published: bool = False
+    already_completed: bool = False
+    empty_change: bool = False
+    files: tuple[str, ...] = ()
+    verification_passed: bool = False
+    plan: VerificationPlan = field(default_factory=VerificationPlan)
+    records: tuple[CommandExecutionRecord, ...] = ()
+    wait_report: WaitReport | None = None
+    failures: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def format_lines(self) -> list[str]:
+        lines = [f"review publish 结果（退出码 {self.exit_code}）"]
+        if self.pr_number is not None:
+            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
+        lines.extend([
+            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}",
+            f"  本轮预期旧 head: {self.previous_head or '未知'}；循环当前跟踪 head: {self.head_sha or '未知'}",
+            f"  本地循环状态: {self.loop_status or '未绑定'}",
+        ])
+        if self.pause_reason is not None:
+            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
+        outcome = "已提交并推送"
+        if self.already_completed:
+            outcome = "幂等已完成结果（未重复提交或推送）"
+        elif self.empty_change:
+            outcome = "显式文件无相对 HEAD 改动（未制造空提交/空推送）"
+        elif not self.published:
+            outcome = "未提交/未推送"
+        lines.append(f"  提交推送结论: {outcome}")
+        if self.commit_sha:
+            lines.append(f"  commit SHA: {self.commit_sha}")
+        if self.refspec:
+            lines.append(f"  显式 refspec: git push origin {self.refspec}")
+        if self.files:
+            lines.append("  显式修复文件: " + ", ".join(self.files))
+        lines.append(f"  原生验证结论: {'全部通过' if self.verification_passed else '未通过/未执行'}")
+        for rec in self.records:
+            timeout_tag = "（超时终止）" if rec.timed_out else ""
+            lines.append(f"  - 验证命令: {rec.command.display()} -> 退出码={rec.returncode}{timeout_tag} [来源 {rec.command.source}]")
+            if rec.tail_summary:
+                for line in rec.tail_summary.splitlines()[:8]:
+                    lines.append(f"      {line}")
+        if self.wait_report is not None:
+            lines.append(
+                f"[共享有界等待用例衔接（review wait 同一用例）] 返回码={self.wait_report.exit_code}（已回 watching 并立即进入共享有界等待）"
+            )
+            err = self.wait_report.format_stderr()
+            if err:
+                lines.append("  等待段唤醒/续等指令:")
+                lines.extend(f"    {line}" for line in err.splitlines())
+            elif self.wait_report.format_stdout():
+                lines.extend(f"  {line}" for line in self.wait_report.format_stdout().splitlines())
+        if self.failures:
+            lines.append("  失败/暂停原因:")
+            lines.extend(f"    - {item}" for item in self.failures)
+        lines.extend(f"  说明: {note}" for note in self.notes)
+        lines.append(
+            "  边界声明: 代码修改始终由当前会话模型用 Edit/Write 完成（插件绝不启动 LLM/agent/后台模型进程）；"
+            "publish 绝不 stash/clean/rebase/merge base/force/delete，不 resolve/dismiss，"
+            "不写 settings.json/REVIEW.md，不建 scripts/ 或临时任务脚本。"
+        )
+        return lines
+
+
+class ReviewPublishPolicy:
+    """Pure domain rules for the controlled #22 commit-and-push sub-step."""
+
+    FORBIDDEN_PATHS = ("REVIEW.md", "settings.json", ".claude/settings.json")
+    PROTECTED_TARGETS = ("main", "develop", "master")
+    REFSPEC_FORBIDDEN_CHARS = ("~", "^", ":", "?", "*", "[", "\\", " ", "\t", "\n", "..", "@{")
+
+    def __init__(self, fix_rules: ReviewFixPolicy | None = None) -> None:
+        self.fix_rules = fix_rules or ReviewFixPolicy()
+
+    def refspec(self, head_branch: str) -> str:
+        """Build explicit `HEAD:refs/heads/<PR remote head branch>` mapping string (never worktree-* remote)."""
+        branch = (head_branch or "").strip()
+        if (
+            not branch
+            or branch != head_branch
+            or branch.startswith(("-", ":", "+", "worktree-", "worktree/"))
+            or branch in self.PROTECTED_TARGETS
+            or branch.endswith(("/", ".lock"))
+            or "/." in branch
+            or any(ch in branch for ch in self.REFSPEC_FORBIDDEN_CHARS)
+        ):
+            raise ReviewError(f"PR 远端 head 分支 {head_branch!r} 不可作为显式 refspec 推送目标（拒绝 worktree-*/保护分支/非法 ref）")
+        return f"HEAD:refs/heads/{branch}"
+
+    def normalize_files(self, raw: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        tokens: list[str] = []
+        for item in raw:
+            if not isinstance(item, str):
+                tokens.append("")
+                continue
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    tokens.append(cleaned)
+        errors: list[str] = []
+        normalized: list[str] = []
+        if not tokens:
+            return (), ("显式修复文件列表非空校验失败：--files 至少给出一个仓库内相对路径",)
+        for token in tokens:
+            posix = PurePosixPath(token)
+            problem = self._file_token_problem(token, posix)
+            if problem:
+                errors.append(problem)
+                continue
+            norm = posix.as_posix()
+            if norm not in normalized:
+                normalized.append(norm)
+        if errors:
+            return tuple(normalized), tuple(errors)
+        return tuple(normalized), ()
+
+    def _file_token_problem(self, token: str, posix: PurePosixPath) -> str:
+        parts = posix.parts
+        if (
+            not token
+            or token.startswith(("-", "/", "~"))
+            or "\\" in token
+            or ".." in parts
+            or ".git" in parts
+            or len(token) >= 2 and token[1] == ":"
+        ):
+            return f"非法修复文件路径（须为仓库内相对路径、非选项且不越出仓库/不触 .git）: {token!r}"
+        norm = posix.as_posix()
+        if norm in ("", ".") or norm in self.FORBIDDEN_PATHS or norm.endswith("/.claude/settings.json"):
+            return f"禁止路径（绝不改 REVIEW.md/settings.json 等）: {token!r}"
+        if norm.lower().endswith(VerificationPolicy.VISUAL_SUFFIXES):
+            return f"视觉/设计产物路径不属于「修复」范围，拒绝提交: {token!r}"
+        return ""
+
+    def evaluate_publish(self, facts: PublishGateFacts) -> PublishDecision:
+        loop = facts.loop
+        pr = facts.pr
+        if facts.session_id and loop.session_id != facts.session_id:
+            return PublishDecision(
+                failures=(
+                    f"循环归属根 session_id={loop.session_id} 与本次请求的 session_id={facts.session_id} 不一致；不改动他人会话循环",
+                )
+            )
+        if loop.is_terminal:
+            return PublishDecision(failures=(f"循环已处于终态 {loop.status.value}，不执行提交推送",))
+        if loop.status == LoopStatus.PAUSED:
+            reason = loop.pause_reason.value if loop.pause_reason else "未记录"
+            return PublishDecision(
+                failures=(
+                    f"循环处于暂停 paused（pause_reason={reason}）：暂停只有显式 resume 并校验通过才能离开，"
+                    "publish 绝不隐式恢复，零提交零推送",
+                )
+            )
+        if loop.status not in (LoopStatus.WATCHING, LoopStatus.FIXING):
+            return PublishDecision(
+                failures=(f"循环当前状态为 {loop.status.value}（须为 watching 或 fixing），不执行提交推送",)
+            )
+
+        root_resolved = facts.root.resolve()
+        if Path(loop.worktree).resolve() != root_resolved or (
+            loop.repo_root and Path(loop.repo_root).resolve() != root_resolved
+        ):
+            return PublishDecision(
+                pause_reason=PauseReason.WORKSPACE_MISMATCH,
+                failures=(
+                    f"仓库根/worktree 路径与循环记录不一致（workspace-mismatch）：记录={loop.worktree} 实际={root_resolved}",
+                ),
+            )
+
+        branch = facts.current_branch
+        recorded = {b for b in (loop.local_branch, loop.head_branch) if b}
+        mapping_err = self.fix_rules.attach_rules.branch_mapping_rejection(pr, facts.branch_facts)
+        if not branch or branch not in recorded or mapping_err is not None:
+            detail = "当前处于 detached HEAD" if not branch else (mapping_err or f"当前分支 {branch} 非记录分支 {sorted(recorded)}")
+            return PublishDecision(
+                pause_reason=PauseReason.BRANCH_MISMATCH,
+                failures=(f"当前分支与 PR head/worktree 映射不符（branch-mismatch）：{detail}",),
+            )
+        if not pr.head_branch or pr.head_branch != loop.head_branch:
+            return PublishDecision(
+                pause_reason=PauseReason.BRANCH_MISMATCH,
+                failures=(
+                    f"PR 远端 head 分支 {pr.head_branch!r} 与循环记录的原始 head 分支 {loop.head_branch!r} 不一致（branch-mismatch），拒绝推送",
+                ),
+            )
+
+        local_head = facts.local_head or ""
+        if not local_head or local_head != loop.head_sha or pr.head_sha != loop.head_sha:
+            return PublishDecision(
+                pause_reason=PauseReason.UNKNOWN_HEAD,
+                failures=(
+                    f"head 偏离本轮预期（unknown-head）：本地 HEAD={local_head or '未知'}、远端 headRefOid={pr.head_sha or '未知'}、"
+                    f"循环预期 head_sha={loop.head_sha}；绝不强推或覆盖他人提交",
+                ),
+            )
+
+        if not pr.is_open:
+            return PublishDecision(
+                close_terminal=True,
+                failures=(f"PR 状态非 OPEN（state={pr.state}），转入终态，不提交不推送",),
+            )
+        if pr.is_draft:
+            return PublishDecision(
+                pause_reason=PauseReason.CONVERTED_TO_DRAFT,
+                failures=("PR 已转为 draft（converted-to-draft），停止本地提交推送",),
+            )
+
+        mergeable = (pr.mergeable or "").upper()
+        merge_state = (pr.merge_state_status or "").upper()
+        if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+            return PublishDecision(
+                pause_reason=PauseReason.MERGE_CONFLICT,
+                failures=(f"远端报告 PR 与 base 合并冲突（merge-conflict：{pr.mergeable}/{pr.merge_state_status}），绝不自动 merge base 或 rebase",),
+            )
+        if merge_state == "BEHIND":
+            return PublishDecision(
+                pause_reason=PauseReason.NEEDS_REBASE,
+                failures=("远端要求先同步/rebase（needs-rebase：BEHIND），绝不自动 rebase 或改写历史",),
+            )
+
+        if facts.human_signals.has_blocking:
+            preview = "; ".join(f"{i.author}: {i.summary}" for i in facts.human_signals.blocking[:3])
+            return PublishDecision(
+                pause_reason=PauseReason.HUMAN_REVIEW,
+                failures=(f"检测到阻塞性人工评审意见（human-review），绝不自动照改或 resolve/dismiss：{preview}",),
+            )
+
+        ledger = facts.ledger
+        if ledger is None:
+            return PublishDecision(failures=("无有效 Review Ledger，Ledger 对应预期 head 门禁不过，零提交零推送",))
+        assessment = self.fix_rules.review_policy.assess_ledger(ledger, pr.head_sha, loop.head_sha)
+        if assessment.freshness != LedgerFreshness.CURRENT:
+            return PublishDecision(
+                failures=(f"Ledger 为过期评审（last_reviewed_head_sha={ledger.last_reviewed_head_sha} != 预期 {loop.head_sha}），过期评审不驱动提交推送",)
+            )
+        if assessment.converged:
+            return PublishDecision(
+                mark_converged=True,
+                failures=("当前 head Ledger 已 converged，转收敛终态，不提交不推送",),
+            )
+        if ledger.status == LedgerStatus.ESCALATED or assessment.escalated or ledger.round >= self.fix_rules.max_rounds:
+            return PublishDecision(
+                pause_reason=PauseReason.ESCALATED,
+                failures=(
+                    f"Ledger 已 escalated 或 round={ledger.round} 达上限 {self.fix_rules.max_rounds}：绝不发起第 4 轮自动修复推送",
+                ),
+            )
+        if ledger.status == LedgerStatus.UNSUBSCRIBED:
+            return PublishDecision(
+                pause_reason=PauseReason.EXTERNAL_UNSUBSCRIBE,
+                failures=("Review Ledger status=unsubscribed（外部取消订阅），不自动逆转，零提交零推送",),
+            )
+        classification = ledger.classify(max_nits=self.fix_rules.review_policy.max_nits)
+        if classification.ambiguous_important:
+            return PublishDecision(
+                pause_reason=PauseReason.IMPORTANT_AMBIGUOUS,
+                failures=("存在含义歧义或冲突的开放 Important，需人工显式确认/resume，不盲目提交推送",),
+            )
+
+        stored = loop.standard_snapshot
+        drift = ("<snapshot-baseline-missing>",) if (facts.snapshot_now is None or stored is None) else facts.snapshot_now.diff(stored)
+        if drift:
+            return PublishDecision(
+                pause_reason=PauseReason.REVIEW_STANDARD_CHANGED,
+                failures=(f"评审标准快照变化（review-standard-changed）：{'、'.join(drift)}，须显式 resume 后按新标准继续",),
+            )
+
+        files, file_errors = self.normalize_files(facts.raw_files)
+        if file_errors or not files:
+            return PublishDecision(
+                pause_reason=PauseReason.INVALID_FIX_FILES,
+                failures=tuple(file_errors) or ("显式修复文件列表为空",),
+            )
+        if not facts.files_in_repo:
+            return PublishDecision(
+                pause_reason=PauseReason.INVALID_FIX_FILES,
+                failures=("一个或多个显式修复文件不存在于绑定 worktree 内（或越出路径/非受控跟踪文件），paused(invalid-fix-files)",),
+            )
+
+        extra_staged = tuple(sorted(set(facts.staged_files) - set(files)))
+        if extra_staged:
+            return PublishDecision(
+                pause_reason=PauseReason.DIRTY_WORKTREE,
+                failures=(
+                    f"列表外非预期已暂存内容混入风险（dirty-worktree）：已暂存但不在 --files 中的路径 {', '.join(extra_staged)}；"
+                    "暂停报告且不执行 git reset/unstage/clean 清理现场，零提交零推送",
+                ),
+            )
+
+        return PublishDecision(
+            proceed=True,
+            files=files,
+            notes=("提交前门禁全部通过；接下来先运行原生验证，验证通过后才显式 git add 指定文件",),
+        )
 
 
 @dataclass(frozen=True)

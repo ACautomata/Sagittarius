@@ -48,12 +48,17 @@ from review.model import (
     ReviewAssetInfo,
     ReviewError,
     ReviewIdentity,
+    ReviewError,
     ReviewLedger,
     ReviewLoop,
     ReviewPolicy,
     ReviewPortError,
     ReviewPortErrorKind,
     ReviewPr,
+    ReviewPublishPolicy,
+    PublishGateFacts,
+    PublishQuery,
+    PublishReport,
     ReviewStateCorruptedError,
     ReviewStandardSnapshot,
     ReviewUsageError,
@@ -85,12 +90,15 @@ from review.model import (
     SESSION_CLOSED_COST_NOTICE,
 )
 from review.repository import (
+    BoundedWaitPort,
     Clock,
     LocalReadinessPort,
     LoopStateStore,
+    PublishGatePort,
     ReviewAssetPort,
     ReviewGitHubPort,
     ReviewGitPort,
+    ReviewPublishGitPort,
     SecretGatePort,
     Sleeper,
     VerificationFilePort,
@@ -1564,6 +1572,513 @@ class WaitReviewLoop:
             l for l in snap.loops if l.session_id == query.session_id and l.occupies_slot
         ]
         return owned_loops[0] if len(owned_loops) == 1 else None
+
+
+class PublishReviewFix:
+    """Controlled `review publish` sub-step (#22): gates -> verify -> stage -> one commit -> push -> watch -> shared wait.
+
+    Code edits themselves are ALWAYS made by the current session model with Edit/Write;
+    this use case never spawns LLM/agent processes and never stashes, cleans, rebases,
+    merges base, force-pushes, or touches REVIEW.md/settings.json.
+    """
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewPublishGitPort,
+        assets: ReviewAssetPort,
+        clock: Clock,
+        executor: VerificationExecutor,
+        gate: PublishGatePort,
+        waiter: BoundedWaitPort | None = None,
+        rules: ReviewPublishPolicy | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.assets = assets
+        self.clock = clock
+        self.executor = executor
+        self.gate = gate
+        self.waiter = waiter
+        self.rules = rules or ReviewPublishPolicy()
+
+    def execute(self, query: PublishQuery) -> PublishReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+        session_id = query.session_id.strip()
+        if not session_id:
+            raise ReviewUsageError("缺少根 session_id：请传 --session-id 或在 Claude 会话环境变量下执行")
+
+        policy = self.rules.fix_rules.review_policy
+        origin_repo = policy.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        current_branch = self.git.current_branch(root)
+        resolution = policy.resolve_query_target(
+            snap, session_id, query.selector, origin_repo, root, current_branch
+        )
+        loop = resolution.loop
+        if loop is None:
+            return PublishReport(
+                exit_code=1,
+                repo=resolution.target.repo or origin_repo or "",
+                session_id=session_id,
+                worktree=str(root),
+                failures=("未找到目标 PR 对应的本地已登记评审循环记录（请先 review attach 接管）",),
+            )
+
+        target_repo = loop.repo
+        pr = self.github.pull_request(target_repo, str(loop.pr_number))
+        now = self.clock.now()
+        norm_files, norm_errors = self.rules.normalize_files(tuple(query.files))
+        files_in_repo = bool(norm_files) and not norm_errors and all(
+            self.git.path_allowed(root, rel) for rel in norm_files
+        )
+        local_head = self.git.head_sha(root)
+        branch_facts = BranchMappingFacts(
+            local_branch=current_branch,
+            local_head=local_head,
+            upstream_remote=self.git.branch_remote(root, current_branch) if current_branch else None,
+            upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
+            remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
+        )
+        common = dict(
+            repo=target_repo,
+            pr_number=loop.pr_number,
+            pr_url=loop.pr_url or pr.url,
+            previous_head=loop.head_sha,
+            worktree=str(root),
+            session_id=session_id,
+        )
+
+        recorded_branches = {b for b in (loop.local_branch, loop.head_branch) if b}
+        same_workspace = Path(loop.worktree).resolve() == root and (
+            not loop.repo_root or Path(loop.repo_root).resolve() == root
+        )
+        if (
+            loop.status == LoopStatus.WATCHING
+            and loop.session_id == session_id
+            and same_workspace
+            and bool(current_branch)
+            and current_branch in recorded_branches
+            and self.rules.fix_rules.attach_rules.branch_mapping_rejection(pr, branch_facts) is None
+            and bool(norm_files)
+            and not norm_errors
+            and files_in_repo
+            and bool(local_head)
+            and local_head == loop.head_sha == pr.head_sha
+            and self.git.paths_clean(root, norm_files)
+        ):
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=0,
+                head_sha=loop.head_sha,
+                commit_sha=local_head,
+                loop_status=loop.status.value,
+                already_completed=True,
+                files=norm_files,
+                notes=(
+                    "幂等已完成结果：显式修复文件无未提交改动且本地 HEAD、远端 headRefOid、跟踪 head_sha 三者一致；"
+                    "未重复 git add/commit/push，也未制造空提交",
+                ),
+            )
+
+        identity = self.github.review_identity(target_repo)
+        comments = self.github.issue_comments(target_repo, pr.number)
+        threads = self.github.review_threads(target_repo, pr.number)
+        human_signals = self.rules.fix_rules.human_rules.assess(
+            pr.reviews, threads, comments, pr.review_decision, identity
+        )
+        ledger = LedgerCodec().decode_from_comments(comments, identity)
+        plan = self.executor.plan(root, norm_files if norm_files else ())
+        snapshot_now = self._current_snapshot(pr, target_repo)
+        decision = self.rules.evaluate_publish(
+            PublishGateFacts(
+                loop=loop,
+                pr=pr,
+                root=root,
+                session_id=session_id,
+                current_branch=current_branch,
+                local_head=local_head,
+                branch_facts=branch_facts,
+                staged_files=self.git.staged_files(root),
+                raw_files=tuple(query.files),
+                files_in_repo=files_in_repo,
+                ledger=ledger,
+                snapshot_now=snapshot_now,
+                human_signals=human_signals,
+            )
+        )
+
+        if decision.pause_reason is not None:
+            loop.pause(decision.pause_reason, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=decision.files or norm_files,
+                failures=decision.failures,
+            )
+        if decision.close_terminal:
+            loop.close(pr.is_merged, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                failures=decision.failures,
+            )
+        if decision.mark_converged:
+            loop.mark_converged(now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                failures=decision.failures,
+            )
+        if not decision.proceed:
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason if loop.status == LoopStatus.PAUSED else None,
+                failures=decision.failures,
+            )
+
+        files = decision.files
+        message_reasons = self.gate.message_violations(root, query.message)
+        if message_reasons:
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                failures=message_reasons
+                + ("Conventional Commits 提交消息校验未通过：未执行 git add/git commit/git push，暂存区与循环状态未改动",),
+            )
+
+        if loop.status == LoopStatus.WATCHING:
+            if ledger is not None:
+                loop.advance_cursor(ledger, now)
+            loop.begin_fixing(now)
+            self.store.save_loop(loop)
+
+        run_plan = self.executor.plan(root, files)
+        records, kind = self.executor.execute(root, run_plan)
+        if kind != VerificationOutcomeKind.PASSED:
+            pause_reason, v_failures, _notes = self.rules.fix_rules.evaluate_verification_outcome(kind, records)
+            reason = pause_reason or PauseReason.VERIFICATION_FAILED
+            loop.pause(reason, now)
+            self.store.save_loop(loop)
+            extra_note = (
+                "验证先于提交门禁失败：本轮未执行 git add、git commit、git push；模型未提交现场逐字节保留，"
+                "绝不 stash/checkout 还原/reset 丢弃"
+            )
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=reason,
+                files=files,
+                verification_passed=False,
+                plan=run_plan,
+                records=records,
+                failures=v_failures,
+                notes=(extra_note,),
+            )
+
+        try:
+            extra_staged = set(self.git.staged_files(root)) - set(files)
+            if extra_staged:
+                raise ReviewPortError(
+                    "publish staged check",
+                    f"列表外非预期已暂存内容混入风险（{', '.join(sorted(extra_staged))}）；不清理不提交",
+                )
+            self.git.stage_files(root, files)
+            staged_after = set(self.git.staged_files(root))
+        except ReviewPortError as exc:
+            loop.pause(PauseReason.DIRTY_WORKTREE, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=(f"显式暂存检查失败（paused(dirty-worktree)，零提交零推送、不清理现场）: {exc}",),
+            )
+
+        if staged_after - set(files):
+            loop.pause(PauseReason.DIRTY_WORKTREE, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=("暂存后检测到列表外已暂存文件，已暂停且不清理、不提交不推送",),
+            )
+
+        if not self.git.has_staged_changes(root):
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=0,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                verification_passed=True,
+                empty_change=True,
+                plan=run_plan,
+                records=records,
+                notes=(
+                    "显式修复文件相对当前 HEAD 无改动：未制造空提交、未执行 git push；"
+                    "循环保留在当前状态，留后续 Ledger 或显式 resume 推进",
+                ),
+            )
+
+        commit_reasons = self.gate.commit_gate_violations(root, query.message)
+        if commit_reasons:
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=tuple(commit_reasons)
+                + ("PreToolUse 提交门禁（分支/GF201–GF205/Python OOP AST）未通过：未执行 git commit/git push，已暂存现场保留供修正后重试",),
+            )
+
+        expected_old = loop.head_sha
+        try:
+            new_head = self.git.commit(root, query.message)
+        except ReviewPortError as exc:
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=(f"git commit 未成功（零推送、不自动重试）: {exc}",),
+            )
+
+        pr_after = self.github.pull_request(target_repo, str(loop.pr_number))
+        current_local = self.git.head_sha(root)
+        if not pr_after.is_open:
+            loop.close(pr_after.is_merged, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                verification_passed=True,
+                failures=(f"提交后复核发现 PR 已非 OPEN（state={pr_after.state}），本地提交保留未推送",),
+            )
+        if pr_after.head_branch != loop.head_branch:
+            loop.pause(PauseReason.BRANCH_MISMATCH, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                failures=(f"推送前复核发现远端 head 分支变为 {pr_after.head_branch}，拒绝推送（branch-mismatch）",),
+            )
+        if pr_after.is_draft:
+            loop.pause(PauseReason.CONVERTED_TO_DRAFT, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                failures=("推送前复核发现 PR 已转 draft（converted-to-draft），本地提交未推送",),
+            )
+        if pr_after.head_sha != expected_old or current_local != new_head:
+            loop.pause(PauseReason.UNKNOWN_HEAD, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=(
+                    f"推送前 remote head 复核失败（paused(unknown-head)）：本轮预期远端 head={expected_old}，"
+                    f"提交后只读远端 headRefOid={pr_after.head_sha}，本地 HEAD={current_local}；"
+                    "用户/其他 session/bot 已在验证或提交期间推进远端，本地提交保留但绝不推送、绝不强推覆盖",
+                ),
+                notes=("本地未推送提交保留在现场供人工核对；恢复前需显式处理并通过 resume 校验",),
+            )
+
+        try:
+            refspec = self.rules.refspec(loop.head_branch)
+        except ReviewError as exc:
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                files=files,
+                verification_passed=True,
+                failures=(str(exc),),
+            )
+
+        push_reasons = self.gate.push_gate_violations(root, refspec)
+        if push_reasons:
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                refspec=refspec,
+                files=files,
+                verification_passed=True,
+                failures=tuple(push_reasons)
+                + ("显式 refspec 推送门禁未通过（GF105/GF301/GF501 或提交消息规则）：未执行 git push",),
+            )
+
+        try:
+            self.git.push(root, "origin", refspec)
+        except ReviewPortError as exc:
+            loop.pause(PauseReason.UNKNOWN_HEAD, now)
+            self.store.save_loop(loop)
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                refspec=refspec,
+                pause_reason=loop.pause_reason,
+                files=files,
+                verification_passed=True,
+                plan=run_plan,
+                records=records,
+                failures=(
+                    f"git push 被拒绝或失败（已转 paused(unknown-head)，绝不 --force 重试）: {exc}",
+                    f"本地提交 {new_head} 保留在本地分支未覆盖远端；需人工核对远端新提交后显式处理并 resume",
+                ),
+            )
+
+        now_after = self.clock.now()
+        finished = loop.finish_fixing(
+            new_head,
+            now_after,
+            wait_budget_seconds=int(self.rules.fix_rules.review_policy.wait_budget_seconds),
+        )
+        if not finished:
+            return PublishReport(
+                **common,  # type: ignore[arg-type]
+                exit_code=1,
+                commit_sha=new_head,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                refspec=refspec,
+                published=True,
+                failures=("远端推送已完成，但模型 finish_fixing 守卫未通过（未重试推送）",),
+            )
+        self.store.save_loop(loop)
+
+        notes = [
+            "原生验证通过后仅显式 git add 指定修复文件并创建至多一个 Conventional Commit，远端 head 复核一致后显式 refspec 推送成功",
+            "已原子更新跟踪 head_sha 为新提交 SHA、fixing → watching、重置 30 分钟计时与 Ledger 游标并吊销旧租约代次",
+        ]
+        wait_report: WaitReport | None = None
+        if query.enter_wait and self.waiter is not None:
+            try:
+                wait_report = self.waiter.execute(
+                    WaitQuery(
+                        start=root,
+                        selector=str(loop.pr_number),
+                        session_id=session_id,
+                        wait_generation=None,
+                    )
+                )
+            except (ReviewError, OSError) as exc:
+                notes.append(f"共享有界等待入口只读异常（推送已成功，可重跑 review wait）：{exc}")
+            else:
+                notes.append("已通过共享有界等待用例（与 review wait 同一用例）立即进入新 head 下一段等待，受单飞锁与代次围栏保护")
+        else:
+            notes.append("按 --no-wait 跳过进程内衔接等待；循环已是 watching，可显式运行 review wait 进入有界等待")
+
+        return PublishReport(
+            **common,  # type: ignore[arg-type]
+            exit_code=0,
+            commit_sha=new_head,
+            head_sha=new_head,
+            loop_status=loop.status.value,
+            refspec=refspec,
+            published=True,
+            files=files,
+            verification_passed=True,
+            plan=run_plan,
+            records=records,
+            wait_report=wait_report,
+            notes=tuple(notes),
+        )
+
+    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
+        info = self.assets.info()
+        policy = self.rules.fix_rules.review_policy
+        model_var = info.review_model_variable or policy.model_variable_name
+        override = self.github.repo_variable(target_repo, model_var)
+        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
+        if rules_text is None:
+            default_branch = self.github.default_branch(target_repo)
+            if default_branch and default_branch != pr.base_branch:
+                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
+        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
 
 
 class AutoRegisterReviewLoop:
