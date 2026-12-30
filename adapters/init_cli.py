@@ -42,7 +42,8 @@ class InitCli:
         parser.epilog = (
             "Examples: cli.py init [--root PATH] [--timeout 600] ; "
             "after confirming master default branch mapping with the user: cli.py init --confirm-master. "
-            "Delivers 8 CI files including claude-review.yml (gated by ANTHROPIC_API_KEY secret name check). "
+            "First init delivers the 8 CI asset files including claude-review.yml (gated by ANTHROPIC_API_KEY secret name check); "
+            "re-runs converge idempotently on develop or open a compliant PR writing only missing/stale target files. "
             "Never passes --delete-branch or deletes remote short-lived branches via git push --delete."
         )
         parser.add_argument(

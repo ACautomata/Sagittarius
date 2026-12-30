@@ -71,6 +71,8 @@ class FakeState:
     fail_rulesets_403: bool = False
     ref_files: set[tuple[str, str]] = field(default_factory=set)
     remote_default_files: set[tuple[str, str]] = field(default_factory=set)
+    remote_file_contents: dict[tuple[str, str], str] = field(default_factory=dict)
+    last_pushed_checkout: str = ""
     issue_candidates_override: list[IssueInfo] | None = None
     pr_candidates_override: list[PullRequestInfo] | None = None
     has_secret: bool = True
@@ -121,7 +123,7 @@ class FakeGit:
         self.log.record("git", "remove_worktree", str(checkout))
 
     def stage_and_commit(self, checkout: Path, rel_paths: Sequence[str], message: str) -> bool:
-        self.log.record("git", "stage_and_commit", message)
+        self.log.record("git", "stage_and_commit", f"{message}|{','.join(rel_paths)}")
         return True
 
     def push_branch(self, checkout: Path, branch: str, remote: str = "origin") -> None:
@@ -132,6 +134,7 @@ class FakeGit:
                 "HTTP 403: refusing to allow an OAuth App to create or update workflow without `workflow` scope",
                 status_code=403,
             )
+        self.state.last_pushed_checkout = str(checkout)
 
     def sync_local_develop(self, root: Path, develop_branch: str) -> str:
         self.log.record("git", "sync_local_develop", develop_branch)
@@ -143,10 +146,12 @@ class FakeRepoFiles:
         self.log = log
         self.present: set[tuple[str, str]] = set()
         self.written: list[dict[str, str]] = []
+        self.contents_by_checkout: dict[str, dict[str, str]] = {}
 
     def write_files(self, checkout: Path, files: Mapping[str, str]) -> None:
         self.log.record("files", "write_files", ",".join(sorted(files)))
         self.written.append(dict(files))
+        self.contents_by_checkout.setdefault(str(checkout), {}).update(files)
         for rel in files:
             self.present.add((str(checkout), rel))
 
@@ -154,11 +159,21 @@ class FakeRepoFiles:
         self.log.record("files", "exists", rel_path)
         return (str(root), rel_path) in self.present
 
+    def read_text(self, root: Path, rel_path: str) -> str | None:
+        self.log.record("files", "read_text", rel_path)
+        if (str(root), rel_path) not in self.present:
+            return None
+        for files_map in reversed(self.contents_by_checkout.values()):
+            if rel_path in files_map:
+                return files_map[rel_path]
+        return "# sagittarius-ai-review-asset-version: 1\n" if "claude-review" in rel_path else "name: ci\n"
+
 
 class FakeGitHub:
-    def __init__(self, log: CallLog, state: FakeState) -> None:
+    def __init__(self, log: CallLog, state: FakeState, files: FakeRepoFiles) -> None:
         self.log = log
         self.state = state
+        self.files = files
 
     def resolve_repo(self, remote_urls: Sequence[str]) -> str | None:
         self.log.record("github", "resolve_repo", ",".join(remote_urls))
@@ -193,10 +208,21 @@ class FakeGitHub:
         self.state.branch_sha[branch] = sha
         if branch == "develop":
             self.state.develop_sha = sha
+            source = self.state.default_branch
+            copied_files = [rel for (b, rel) in self.state.remote_default_files if b == source]
+            for rel in copied_files:
+                self.state.remote_default_files.add(("develop", rel))
+            for (b, rel), content in list(self.state.remote_file_contents.items()):
+                if b == source:
+                    self.state.remote_file_contents[("develop", rel)] = content
 
     def default_branch_file_exists(self, repo: str, branch: str, rel_path: str) -> bool:
         self.log.record("github", "default_branch_file_exists", f"{branch}:{rel_path}")
         return (branch, rel_path) in self.state.remote_default_files
+
+    def branch_file_content(self, repo: str, branch: str, rel_path: str) -> str | None:
+        self.log.record("github", "branch_file_content", f"{branch}:{rel_path}")
+        return self.state.remote_file_contents.get((branch, rel_path))
 
     def has_actions_secret(self, repo: str, name: str) -> bool:
         self.log.record("github", "has_actions_secret", f"{repo}:{name}")
@@ -272,11 +298,19 @@ class FakeGitHub:
     ) -> None:
         self.log.record("github", "merge_pull_request", f"{number}:{method}:cwd={cwd}")
         pr = self.state.pull_request
-        if pr is not None and pr.number == number:
-            self.state.pull_request = PullRequestInfo(
-                number=pr.number, state=PullRequestState.MERGED, head=pr.head, base=pr.base, url=pr.url
-            )
-            self.state.develop_sha = "sha-merged-develop"
+        head_branch = pr.head if pr is not None and pr.number == number else ""
+        merged = PullRequestInfo(
+            number=number,
+            state=PullRequestState.MERGED,
+            head=head_branch,
+            base="develop",
+            url=pr.url if pr is not None and pr.number == number else "",
+        )
+        self.state.pull_request = merged
+        self.state.develop_sha = "sha-merged-develop"
+        for rel, content in self.files.contents_by_checkout.get(self.state.last_pushed_checkout, {}).items():
+            self.state.remote_default_files.add(("develop", rel))
+            self.state.remote_file_contents[("develop", rel)] = content
 
     def set_delete_branch_on_merge(self, repo: str, enabled: bool) -> None:
         self.log.record("github", "set_delete_branch_on_merge", json.dumps({"delete_branch_on_merge": enabled}))
@@ -366,7 +400,7 @@ class Harness:
         self.state = FakeState()
         self.files = FakeRepoFiles(self.log)
         self.git = FakeGit(self.log, self.state, self.files)
-        self.github = FakeGitHub(self.log, self.state)
+        self.github = FakeGitHub(self.log, self.state, self.files)
         self.runner = FakeCommandRunner(self.log)
         self.catalog = CiAssetCatalog()
         self.secret_gate = FakeSecretGateStore()
@@ -565,16 +599,26 @@ class InitializeRepositoryTest(unittest.TestCase):
         self.assertEqual(InitStage.CHECKS, ctx.exception.stage)
         self.assertEqual(0, self.harness.log.count("github", "merge_pull_request"))
 
-    def test_pr_already_merged_reruns_only_lifecycle_and_settings_steps(self) -> None:
+    def seed_expected_develop_assets(self, h: Harness, include_ai: bool = True) -> None:
+        catalog_files = h.catalog.target_files()
+        for rel, content in catalog_files.items():
+            if rel == ".github/workflows/claude-review.yml" and not include_ai:
+                continue
+            h.state.remote_default_files.add(("develop", rel))
+            if rel == ".github/workflows/claude-review.yml":
+                h.state.remote_file_contents[("develop", rel)] = content
+
+    def test_pr_already_merged_with_assets_on_develop_converges_short_circuit(self) -> None:
         h = self.harness
+        self.seed_expected_develop_assets(h, include_ai=True)
         h.state.develop_sha = "merged-develop-sha"
         h.state.issue = IssueInfo(number=9, state="OPEN")
         h.state.pull_request = PullRequestInfo(
             number=14, state=PullRequestState.MERGED, head="feature/issue-9-init", base="develop"
         )
-        h.state.branch_sha["feature/issue-9-init"] = "tip"
         summary = self.execute()
         self.assertFalse(summary.merged_now)
+        self.assertEqual(0, summary.files_written)
         for forbidden_call in (
             "prepare_feature_checkout",
             "write_files",
@@ -588,9 +632,30 @@ class InitializeRepositoryTest(unittest.TestCase):
             self.assertEqual(0, h.log.count("git", forbidden_call), forbidden_call)
             self.assertEqual(0, h.log.count("github", forbidden_call), forbidden_call)
             self.assertEqual(0, h.log.count("files", forbidden_call), forbidden_call)
-        self.assertEqual(1, h.log.count("runner", "run"))
         self.assertEqual(1, h.log.count("github", "set_delete_branch_on_merge"))
         self.assertEqual(2, h.log.count("github", "create_ruleset"))
+
+    def test_open_issue_with_merged_old_pr_still_runs_full_upgrade_pr_steps(self) -> None:
+        h = self.harness
+        self.seed_expected_develop_assets(h, include_ai=False)
+        h.state.develop_sha = "existing-develop-sha"
+        h.state.issue = IssueInfo(number=9, state="OPEN")
+        h.state.pull_request = PullRequestInfo(
+            number=14, state=PullRequestState.MERGED, head="feature/issue-9-init", base="develop"
+        )
+        h.state.branch_sha["feature/issue-9-init"] = "old-tip"
+        summary = self.execute()
+
+        self.assertTrue(summary.merged_now)
+        self.assertEqual(1, summary.files_written)
+        self.assertEqual({".github/workflows/claude-review.yml"}, set(h.files.written[0]))
+        self.assertEqual(1, h.log.count("git", "prepare_feature_checkout"))
+        self.assertEqual(1, h.log.count("git", "stage_and_commit"))
+        self.assertEqual(1, h.log.count("git", "push_branch"))
+        # Historical MERGED PR on feature/issue-9-init is not reused: a fresh PR is created and merged.
+        self.assertEqual(1, h.log.count("github", "create_pull_request"))
+        self.assertEqual(1, h.log.count("github", "merge_pull_request"))
+        self.assertEqual(9, summary.issue_number)
 
     def test_second_completed_run_is_idempotent_no_post_no_new_issue_or_pr(self) -> None:
         first = self.execute()
@@ -602,8 +667,9 @@ class InitializeRepositoryTest(unittest.TestCase):
         h.log.entries.clear()
 
         summary = self.execute()
-        self.assertEqual(42, summary.issue_number)
+        self.assertEqual(0, summary.issue_number)
         self.assertFalse(summary.merged_now)
+        self.assertEqual(0, summary.files_written)
         self.assertEqual(0, h.log.count("github", "create_issue"))
         self.assertEqual(0, h.log.count("github", "create_pull_request"))
         self.assertEqual(0, h.log.count("github", "create_ruleset"))
@@ -725,10 +791,14 @@ class InitializeRepositoryTest(unittest.TestCase):
     def test_init_skips_duplicate_issue_when_remote_default_already_has_workflows(self) -> None:
         h = self.harness
         h.state.develop_sha = "existing-develop-sha"
+        expected_ai = h.catalog.target_files()[".github/workflows/claude-review.yml"]
         h.state.remote_default_files.update({
             ("main", ".github/workflows/git-flow-lint.yml"),
             ("main", ".github/workflows/issue-branch-lifecycle.yml"),
+            ("develop", ".github/workflows/git-flow-lint.yml"),
+            ("develop", ".github/workflows/issue-branch-lifecycle.yml"),
         })
+        h.state.remote_file_contents[("develop", ".github/workflows/claude-review.yml")] = expected_ai
         summary = self.execute()
         self.assertFalse(summary.merged_now)
         self.assertEqual(0, h.log.count("github", "create_issue"))
@@ -736,6 +806,20 @@ class InitializeRepositoryTest(unittest.TestCase):
         self.assertEqual(0, h.log.count("github", "merge_pull_request"))
         self.assertGreaterEqual(h.log.count("git", "sync_local_develop"), 1)
         self.assertEqual(1, h.log.count("github", "set_delete_branch_on_merge"))
+
+    def test_remote_git_flow_ready_but_missing_ai_review_writes_only_ai_workflow(self) -> None:
+        h = self.harness
+        self.seed_expected_develop_assets(h, include_ai=False)
+        h.state.develop_sha = "existing-develop-sha"
+        h.state.has_secret = False
+        summary = self.execute()
+        self.assertTrue(summary.merged_now)
+        self.assertEqual(1, summary.files_written)
+        self.assertEqual({".github/workflows/claude-review.yml"}, set(h.files.written[0]))
+        stage_details = [d for ch, n, d in h.log.entries if n == "stage_and_commit"]
+        self.assertEqual(1, len(stage_details))
+        self.assertTrue(stage_details[0].endswith("|.github/workflows/claude-review.yml"))
+        self.assertTrue(h.secret_gate.is_secret_disabled("acme/demo"))
 
     def test_model_selects_reused_issue_and_pr_from_unordered_candidates(self) -> None:
         h = self.harness

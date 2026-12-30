@@ -8,6 +8,7 @@ Records every invocation argv and --input stdin body as JSONL for assertions.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -276,15 +277,21 @@ class FakeGhCli:
             rel_path = unquote(rest.removeprefix("contents/"))
             ref = parse_qs(query).get("ref", [self.doc.get("default_branch", "main")])[0]
             overrides = self.doc.get("remote_file_overrides", {})
-            override = overrides.get(f"{ref}:{rel_path}")
-            if override is False:
+            key = f"{ref}:{rel_path}"
+            if key in overrides:
+                override = overrides[key]
+                if override is False:
+                    return 1, "", "gh: Not Found (HTTP 404)"
+                if isinstance(override, str):
+                    data = override.encode("utf-8")
+                else:
+                    blob = self.bare_blob_bytes(ref, rel_path)
+                    data = blob if blob is not None else b""
+                return self.emit_json(self.file_payload(rel_path, data), jq)
+            blob = self.bare_blob_bytes(ref, rel_path)
+            if blob is None:
                 return 1, "", "gh: Not Found (HTTP 404)"
-            if override is True:
-                return self.emit_json({"path": rel_path, "type": "file"}, jq)
-            proc = self.bare_git("cat-file", "-e", f"{ref}:{rel_path}")
-            if proc.returncode != 0:
-                return 1, "", "gh: Not Found (HTTP 404)"
-            return self.emit_json({"path": rel_path, "type": "file"}, jq)
+            return self.emit_json(self.file_payload(rel_path, blob), jq)
 
         if rest == "branches" and method == "GET":
             proc = self.bare_git("for-each-ref", "--format=%(refname:short)", "refs/heads/")
@@ -307,6 +314,22 @@ class FakeGhCli:
             return self.emit_json(comments, jq)
 
         return 1, "", f"unhandled api route {method} {rest} (HTTP 400)"
+
+    def bare_blob_bytes(self, ref: str, rel_path: str) -> bytes | None:
+        proc = subprocess.run(
+            ["git", "--git-dir", self.bare, "cat-file", "blob", f"{ref}:{rel_path}"],
+            capture_output=True,
+            check=False,
+        )
+        return proc.stdout if proc.returncode == 0 else None
+
+    def file_payload(self, rel_path: str, data: bytes) -> dict:
+        return {
+            "path": rel_path,
+            "type": "file",
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+        }
 
     def handle_issue(self, args: list[str], jq: str | None) -> tuple[int, str, str]:
         if not args:

@@ -10,11 +10,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from bootstrap.model import BootstrapPortError
+from bootstrap.model import SECRET_MISSING_REASON, BootstrapPortError
 
 SECRET_GATE_STATE_FILENAME = "ai-review-secret-gate.json"
 SECRET_GATE_LOCK_FILENAME = "ai-review-secret-gate.lock"
-SECRET_MISSING_REASON = "secret-missing"
 
 
 class FileSecretGateStore:
@@ -56,6 +55,19 @@ class FileSecretGateStore:
             return repo in self._read_entries()
         except OSError:
             return False
+
+    def disable_reason(self, repo: str) -> str | None:
+        """Read-only lookup of disable reason (e.g. secret-missing); never writes files."""
+        if self.data_dir is None:
+            return None
+        try:
+            entry = self._read_entries().get(repo)
+        except OSError:
+            return None
+        if not isinstance(entry, dict):
+            return None
+        reason = entry.get("reason")
+        return str(reason) if reason else SECRET_MISSING_REASON
 
     def _read_entries(self) -> dict[str, Any]:
         if self.data_dir is None:

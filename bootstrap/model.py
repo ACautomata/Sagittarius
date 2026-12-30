@@ -8,7 +8,7 @@ No subprocess, filesystem writes, network calls, or outer adapter imports.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -26,6 +26,7 @@ LINT_WORKFLOW_REL = ".github/workflows/git-flow-lint.yml"
 LIFECYCLE_WORKFLOW_REL = ".github/workflows/issue-branch-lifecycle.yml"
 AI_REVIEW_WORKFLOW_REL = ".github/workflows/claude-review.yml"
 AI_REVIEW_SECRET_NAME = "ANTHROPIC_API_KEY"
+SECRET_MISSING_REASON = "secret-missing"
 LIFECYCLE_SCRIPT_REL = ".github/sagittarius/lifecycle.py"
 ALLOWED_ASSET_PREFIXES = (".github/workflows/", ".github/sagittarius/")
 FORBIDDEN_EXACT_PATHS = frozenset({
@@ -304,6 +305,8 @@ class LocalInitSnapshot:
     has_develop: bool
     has_lint_workflow: bool
     has_lifecycle_workflow: bool
+    has_ai_review_workflow: bool = False
+    ai_review_asset_version: str | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -330,6 +333,8 @@ class RunContext:
     worktree: Path | None = None
     asset_files: dict[str, str] = field(default_factory=dict)
     ai_review_secret_present: bool = True
+    ai_review_on_default_branch: bool = True
+    secret_disable_cleared: bool = False
     develop_created: bool = False
     remote_branch_present: bool = False
     merged_now: bool = False
@@ -360,6 +365,9 @@ class InitSummary:
     notes: tuple[str, ...]
     ai_review_workflow_deployed: bool = True
     ai_review_secret_present: bool = True
+    ai_review_workflow_latest: bool = True
+    ai_review_on_default_branch: bool = True
+    secret_disable_cleared: bool = False
 
     @property
     def converged_without_merge(self) -> bool:
@@ -367,25 +375,37 @@ class InitSummary:
 
     @property
     def ai_review_enabled(self) -> bool:
-        return self.ai_review_workflow_deployed and self.ai_review_secret_present
+        return (
+            self.ai_review_workflow_deployed
+            and self.ai_review_workflow_latest
+            and self.ai_review_secret_present
+        )
 
     def readiness_lines(self) -> list[str]:
         git_flow_line = "Git Flow readiness: 已就绪（develop 分支、git-flow-lint 与 issue-branch-lifecycle workflow 已收敛）"
         if not self.ai_review_workflow_deployed:
             ai_line = f"AI review readiness: 资产尚未部署（{AI_REVIEW_WORKFLOW_REL}）"
-        elif self.ai_review_secret_present:
-            ai_line = (
-                f"AI review readiness: 资产已部署（{AI_REVIEW_WORKFLOW_REL}），已启用"
-                "（ANTHROPIC_API_KEY secret 已存在；AI Reviewer 只读评审，本地修复由当前会话模型执行）"
-            )
         else:
-            ai_line = (
-                f"AI review readiness: 资产已部署（{AI_REVIEW_WORKFLOW_REL}），但因缺 ANTHROPIC_API_KEY secret 而禁用"
-                "（已在 CLAUDE_PLUGIN_DATA 写入按仓库禁用标记，远端跳过 AI 评审步骤、本地不启动评审循环。"
-                "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY，"
-                "切勿在对话中粘贴 API key；配置后重跑 init 即可启用）"
+            state_label = "资产已部署且最新" if self.ai_review_workflow_latest else "资产已部署但内容过旧"
+            if self.ai_review_secret_present:
+                ai_line = (
+                    f"AI review readiness: {state_label}（{AI_REVIEW_WORKFLOW_REL}），已启用"
+                    "（ANTHROPIC_API_KEY secret 已存在；AI Reviewer 只读评审，本地修复由当前会话模型执行）"
+                )
+            else:
+                ai_line = (
+                    f"AI review readiness: {state_label}（{AI_REVIEW_WORKFLOW_REL}），但因缺 ANTHROPIC_API_KEY secret 而禁用"
+                    "（已在 CLAUDE_PLUGIN_DATA 写入按仓库禁用标记，远端跳过 AI 评审步骤、本地不启动评审循环。"
+                    "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY，"
+                    "切勿在对话中粘贴 API key；配好 secret 后重跑 init 即可启用）"
+                )
+        lines = [git_flow_line, ai_line]
+        if self.ai_review_workflow_deployed and not self.ai_review_on_default_branch:
+            lines.append(
+                f"默认分支提示: AI review workflow 已合入部署目标分支 {DEVELOP_BRANCH}，但尚未回流默认分支 {self.default_branch}；"
+                "issue_comment 命令工作流待回流默认分支后更完整生效（GitHub 只在默认分支执行 issue_comment 触发的 workflow）。"
             )
-        return [git_flow_line, ai_line]
+        return lines
 
     def format_lines(self) -> list[str]:
         lines = [
@@ -397,6 +417,11 @@ class InitSummary:
             *self.readiness_lines(),
             f"执行步骤: {', '.join(self.steps)}",
         ]
+        if self.secret_disable_cleared:
+            lines.append(
+                "说明: 本次重跑确认 ANTHROPIC_API_KEY secret 已存在，已清除本地缺 secret 禁用标记（无空 PR 即启用）；"
+                "此前因 secret-missing 暂停的既有评审循环不会被 init 自动改为修复中，仍需显式 resume 通过校验后继续。"
+            )
         lines.extend(f"说明: {note}" for note in self.notes)
         lines.append("短期远端分支清理由生命周期脚本负责；本地未执行 push --delete 或 --delete-branch。")
         return lines
@@ -448,8 +473,8 @@ class BootstrapPolicy:
             f"{self.marker}\n"
             "This issue tracks automatic Sagittarius Git Flow initialization.\n\n"
             "Sagittarius will open a pull request into `develop` adding the git-flow lint "
-            "workflow, issue/branch lifecycle workflow, and bundled runner scripts, "
-            "then configure branch protection rulesets.\n"
+            "workflow, issue/branch lifecycle workflow, read-only AI review workflow, and "
+            "bundled runner scripts, then configure branch protection rulesets.\n"
         )
 
     def commit_message(self, issue_number: int) -> str:
@@ -522,11 +547,41 @@ class BootstrapPolicy:
     def already_initialized_on_remote(
         self,
         develop_created: bool,
-        has_lint_on_default: bool,
-        has_lifecycle_on_default: bool,
+        has_lint_on_target: bool,
+        has_lifecycle_on_target: bool,
+        ai_review_current: bool = False,
     ) -> bool:
-        """Full remote facts show init already completed (avoid duplicate init issue)."""
-        return (not develop_created) and has_lint_on_default and has_lifecycle_on_default
+        """Remote short-circuit allowed only when Git Flow and latest AI review are on develop."""
+        del develop_created
+        return has_lint_on_target and has_lifecycle_on_target and ai_review_current
+
+    def ai_review_asset_is_current(self, remote_content: str | None, expected_content: str) -> bool:
+        """Byte-exact freshness of AI review workflow against rendered target asset."""
+        return remote_content is not None and remote_content == expected_content
+
+    def select_open_issue(self, candidates: Sequence[IssueInfo]) -> IssueInfo | None:
+        """Prefer highest-numbered OPEN marker issue; closed historical issues are never reused for PRs."""
+        open_issues = [item for item in candidates if item.state.upper() == "OPEN"]
+        if not open_issues:
+            return None
+        return max(open_issues, key=lambda item: item.number)
+
+    def select_files_to_update(
+        self,
+        target_files: Mapping[str, str],
+        existing_on_develop: Collection[str],
+        ai_review_current: bool,
+    ) -> dict[str, str]:
+        """Select only missing Git Flow files and missing/outdated AI review workflow."""
+        existing = set(existing_on_develop)
+        selected: dict[str, str] = {}
+        for rel, content in target_files.items():
+            if rel == AI_REVIEW_WORKFLOW_REL:
+                if not ai_review_current:
+                    selected[rel] = content
+            elif rel not in existing:
+                selected[rel] = content
+        return selected
 
     def select_issue(self, candidates: Sequence[IssueInfo]) -> IssueInfo | None:
         """Prefer an OPEN marker issue, then the newest (highest number)."""
@@ -567,7 +622,7 @@ class BootstrapPolicy:
             result[rel] = "".join(lines)
         return result
 
-    def check_asset_paths(self, files: Mapping[str, str]) -> None:
+    def check_asset_paths(self, files: Mapping[str, str], require_lifecycle: bool = True) -> None:
         for rel in files:
             pure = PurePosixPath(rel)
             if pure.is_absolute() or ".." in pure.parts or rel.startswith("/") or "\\" in rel:
@@ -585,7 +640,7 @@ class BootstrapPolicy:
                     InitStage.ASSETS,
                     f"资产路径不在允许目录（.github/workflows/、.github/sagittarius/）内: {rel}",
                 )
-        if LIFECYCLE_SCRIPT_REL not in files:
+        if require_lifecycle and LIFECYCLE_SCRIPT_REL not in files:
             raise BootstrapError(
                 InitStage.ASSETS,
                 f"资产目录缺少生命周期入口 {LIFECYCLE_SCRIPT_REL}，无法保证合并后本地补跑",
@@ -632,9 +687,10 @@ class BootstrapPolicy:
         issue: IssueInfo,
         pull_request: PullRequestInfo | None,
         remote_branch_present: bool,
+        needs_asset_update: bool = False,
     ) -> list[InitStep]:
         steps: list[InitStep] = []
-        pr_merged = pull_request is not None and pull_request.is_merged
+        pr_merged = (not needs_asset_update) and pull_request is not None and pull_request.is_merged
         if not pr_merged:
             steps.extend([
                 InitStep(StepKind.PREPARE_BRANCH, InitStage.BRANCH, "准备 feature/issue 分支（基于最新 origin/develop）"),
