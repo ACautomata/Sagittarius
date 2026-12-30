@@ -6,11 +6,11 @@ import base64
 import json
 import unittest
 
+from adapters.review_ledger import LedgerMarkerCodec
 from review.model import (
     ABSENT_RULES_FINGERPRINT,
     DEFAULT_MAX_NITS,
     DEFAULT_MAX_ROUNDS,
-    LedgerCodec,
     LedgerFreshness,
     LedgerStatus,
     LoopStatus,
@@ -31,7 +31,7 @@ class ReviewModelFixture:
 
     def __init__(self, viewer_login: str = BOT, bot_login: str = BOT) -> None:
         self.identity = ReviewIdentity(viewer_login=viewer_login, bot_login=bot_login)
-        self.codec = LedgerCodec()
+        self.codec = LedgerMarkerCodec()
         self.policy = ReviewPolicy()
 
     def payload(self, **overrides: object) -> dict[str, object]:

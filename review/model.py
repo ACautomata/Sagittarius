@@ -9,23 +9,17 @@ No subprocess, filesystem, network, sibling inner package, or adapter imports.
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import json
 import re
 import shlex
-import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 SUMMARY_MARKER = "<!-- claude-review-summary:v1 -->"
-LEDGER_MARKER_PREFIX = "claude-review-ledger:v1:"
-LEDGER_MARKER_RE = re.compile(r"<!--\s*claude-review-ledger:v1:([^\r\n<>]*?)\s*-->")
-BASE64URL_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 REVIEW_ERROR_SIGNAL_RE = re.compile(
     r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：]\s*error\b|claude-review-error)",
     re.IGNORECASE | re.MULTILINE,
@@ -34,6 +28,7 @@ ACTION_RUN_URL_RE = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+"
 )
 SUBSCRIPTION_LABEL = "claude-review:auto"
+REVIEW_WORKFLOW_REL_PATH = ".github/workflows/claude-review.yml"
 ALWAYS_COMMAND = "@claude review always"
 STOP_COMMAND = "@claude review stop"
 REVIEW_COMMAND = "@claude review"
@@ -290,9 +285,21 @@ class IssueComment:
 class ReviewIdentity:
     viewer_login: str
     bot_login: str = DEFAULT_BOT_LOGIN
+    viewer_type: str = ""
+
+    def is_action_viewer(self) -> bool:
+        """Only a bot/App identity or the configured Action login may drive Ledger trust."""
+        if not self.viewer_login:
+            return False
+        if self.viewer_type.strip().lower() == "bot":
+            return True
+        if self.viewer_login == self.bot_login:
+            return True
+        return self.viewer_login.endswith("[bot]") or self.viewer_login.endswith("-bot")
 
     def trusted_logins(self) -> frozenset[str]:
-        return frozenset({x for x in (self.viewer_login, self.bot_login) if x})
+        viewer = self.viewer_login if self.is_action_viewer() else ""
+        return frozenset({x for x in (viewer, self.bot_login) if x})
 
     def accepts(self, login: str) -> bool:
         return bool(login) and login in self.trusted_logins()
@@ -451,8 +458,16 @@ class ReviewLedger:
         )
 
 
+@dataclass(frozen=True)
+class DecodedLedgerMarker:
+    """One decoded Ledger marker fact (raw token plus decoded JSON data or None)."""
+
+    token: str
+    data: Any
+
+
 class LedgerCodec:
-    """Strict decoder for Action-authored sticky Review Ledger hidden markers."""
+    """Domain rules for Action-authored sticky Review Ledger markers and schema."""
 
     def select_sticky_comment(
         self, comments: Sequence[IssueComment], identity: ReviewIdentity
@@ -464,32 +479,16 @@ class LedgerCodec:
             return None
         return max(candidates, key=lambda c: (c.id, c.updated_at))
 
-    def decode_from_comments(
-        self, comments: Sequence[IssueComment], identity: ReviewIdentity
+    def ledger_from_candidates(
+        self, candidates: Sequence[DecodedLedgerMarker]
     ) -> ReviewLedger | None:
-        sticky = self.select_sticky_comment(comments, identity)
-        if sticky is None:
+        """Last marker strictly wins: corrupt last marker returns None, never an earlier one."""
+        if not candidates:
             return None
-        ledger = self.decode_body(sticky.body)
-        if ledger is None:
+        last = candidates[-1]
+        if last.data is None or not last.token:
             return None
-        return replace(ledger, author_login=sticky.author, comment_id=sticky.id, comment_url=sticky.url)
-
-    def decode_body(self, body: str) -> ReviewLedger | None:
-        matches = LEDGER_MARKER_RE.findall(body or "")
-        if not matches:
-            return None
-        token = matches[-1].strip()
-        if not BASE64URL_TOKEN_RE.fullmatch(token):
-            return None
-        padded = token + ("=" * (-len(token) % 4))
-        try:
-            raw_bytes = base64.b64decode(padded, altchars=b"-_", validate=True)
-            text = raw_bytes.decode("utf-8")
-            data = json.loads(text)
-        except (ValueError, UnicodeDecodeError):
-            return None
-        return self.ledger_from_mapping(data, token)
+        return self.ledger_from_mapping(last.data, last.token)
 
     def ledger_from_mapping(self, data: Any, token: str) -> ReviewLedger | None:
         if not isinstance(data, dict):
@@ -2478,11 +2477,12 @@ class VerificationPlan:
 
 @dataclass(frozen=True)
 class VerificationInputs:
-    """Existing declaration file contents and presence flags read from target root."""
+    """Domain facts parsed from existing native verification declarations."""
 
-    makefile: str | None = None
-    package_json: str | None = None
-    pyproject: str | None = None
+    make_targets: tuple[str, ...] = ()
+    pyproject_tool_names: tuple[str, ...] = ()
+    python_requirements: tuple[str, ...] = ()
+    package_scripts: tuple[tuple[str, str], ...] = ()
     present_files: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
 
@@ -2496,7 +2496,6 @@ class VerificationPolicy:
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico",
         ".psd", ".sketch", ".fig", ".xd", ".ai", ".pdf", ".mp4", ".mov", ".webm",
     )
-    MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*(?:[ \t]+[A-Za-z0-9][A-Za-z0-9_.-]*)*)[ \t]*::?(?![=])")
     PACKAGE_MANAGERS = (
         ("pnpm-lock.yaml", "pnpm"),
         ("yarn.lock", "yarn"),
@@ -2533,7 +2532,7 @@ class VerificationPolicy:
             "mypy": ("mypy", "."),
             "unittest": ("python3", "-m", "unittest"),
         }
-        for tool_name in self.declared_python_tools(inputs.pyproject):
+        for tool_name in self.declared_python_tools(inputs):
             py_group.append(
                 VerificationCommand(
                     argv=py_argv_map[tool_name],
@@ -2554,7 +2553,7 @@ class VerificationPolicy:
                 VerificationCommand(("ctest", "--output-on-failure"), "CMakeLists.txt", "CMake/CTest 已声明构建测试入口")
             )
 
-        for target in self.selected_make_targets(inputs.makefile):
+        for target in self.selected_make_targets(inputs.make_targets):
             make_group.append(
                 VerificationCommand(
                     argv=("make", target),
@@ -2564,7 +2563,7 @@ class VerificationPolicy:
             )
 
         pm = self.package_manager(inputs.present_files)
-        for script in self.declared_package_scripts(inputs.package_json):
+        for script in self.selected_package_scripts(inputs.package_scripts):
             pkg_group.append(
                 VerificationCommand(
                     argv=(pm, "run", script),
@@ -2587,55 +2586,16 @@ class VerificationPolicy:
             ordered.extend(group)
         return VerificationPlan(commands=tuple(ordered), changed_paths=tuple(inputs.changed_paths))
 
-    def makefile_targets(self, text: str | None) -> tuple[str, ...]:
-        if text is None:
-            return ()
-        found: list[str] = []
-        for raw_line in text.splitlines():
-            if raw_line.startswith("\t") or raw_line.lstrip().startswith("#"):
-                continue
-            match = self.MAKEFILE_TARGET_RE.match(raw_line)
-            if not match:
-                continue
-            for token in match.group(1).split():
-                if token.startswith(".") or "%" in token or "$" in token:
-                    continue
-                if token not in found:
-                    found.append(token)
-        return tuple(found)
-
-    def selected_make_targets(self, text: str | None) -> tuple[str, ...]:
-        declared = set(self.makefile_targets(text))
+    def selected_make_targets(self, make_targets: Sequence[str]) -> tuple[str, ...]:
+        declared = set(make_targets)
         return tuple(t for t in self.MAKE_TARGET_ORDER if t in declared)
 
-    def declared_python_tools(self, text: str | None) -> tuple[str, ...]:
-        if not text:
-            return ()
-        try:
-            parsed = tomllib.loads(text)
-        except tomllib.TOMLDecodeError:
-            return ()
-        tool_table = parsed.get("tool") if isinstance(parsed.get("tool"), dict) else {}
-        deps: list[str] = []
-        project = parsed.get("project") if isinstance(parsed.get("project"), dict) else {}
-        raw_deps = project.get("dependencies") if isinstance(project.get("dependencies"), list) else []
-        deps.extend(str(d) for d in raw_deps)
-        opt_deps = project.get("optional-dependencies")
-        if isinstance(opt_deps, dict):
-            for group in opt_deps.values():
-                if isinstance(group, list):
-                    deps.extend(str(d) for d in group)
-        groups = parsed.get("dependency-groups")
-        if isinstance(groups, dict):
-            for group in groups.values():
-                if isinstance(group, list):
-                    deps.extend(str(d) for d in group)
-
+    def declared_python_tools(self, inputs: VerificationInputs) -> tuple[str, ...]:
+        tool_set = set(inputs.pyproject_tool_names)
         declared: list[str] = []
         for name in ("pytest", "ruff", "mypy", "unittest"):
-            in_tool = isinstance(tool_table, dict) and name in tool_table
             pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])")
-            if in_tool or any(pat.search(d) for d in deps):
+            if name in tool_set or any(pat.search(req) for req in inputs.python_requirements):
                 declared.append(name)
         return tuple(declared)
 
@@ -2646,21 +2606,13 @@ class VerificationPolicy:
                 return manager
         return "npm"
 
-    def declared_package_scripts(self, text: str | None) -> tuple[str, ...]:
-        if not text:
-            return ()
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            return ()
-        if not isinstance(parsed, dict):
-            return ()
-        scripts = parsed.get("scripts")
-        if not isinstance(scripts, dict):
-            return ()
+    def selected_package_scripts(
+        self, package_scripts: Sequence[tuple[str, str]]
+    ) -> tuple[str, ...]:
+        commands = dict(package_scripts)
         selected: list[str] = []
         for name in self.PACKAGE_SCRIPT_ORDER:
-            val = scripts.get(name)
+            val = commands.get(name)
             if isinstance(val, str) and val.strip() and "no test specified" not in val:
                 selected.append(name)
         return tuple(selected)
@@ -2688,19 +2640,6 @@ class VerificationPolicy:
             "NO_COLOR": "1",
             "DEBIAN_FRONTEND": "noninteractive",
         }
-
-    def changed_paths_from_porcelain(self, entries: Sequence[str]) -> tuple[str, ...]:
-        paths: list[str] = []
-        for entry in entries:
-            if len(entry) < 4:
-                continue
-            raw = entry[3:]
-            if " -> " in raw:
-                raw = raw.rsplit(" -> ", 1)[1]
-            cleaned = raw.strip().strip('"')
-            if cleaned and cleaned not in paths:
-                paths.append(cleaned)
-        return tuple(paths)
 
     def _has_python_paths(self, paths: Sequence[str]) -> bool:
         return any(p.endswith(".py") for p in paths)
@@ -2952,7 +2891,7 @@ class HumanReviewPolicy:
     def is_bot_author(self, author: str, identity: ReviewIdentity) -> bool:
         if not author:
             return False
-        return author.endswith("[bot]") or author == identity.bot_login
+        return author.endswith("[bot]") or identity.accepts(author)
 
     def is_excluded_comment(self, author: str, body: str, identity: ReviewIdentity) -> bool:
         text = body or ""
@@ -3587,6 +3526,7 @@ class ReviewWaitPolicy:
         backoff_factor: float = 2.0,
         review_policy: ReviewPolicy | None = None,
         retry_delays_seconds: tuple[float, ...] = (2.0, 4.0, 8.0),
+        human_rules: HumanReviewPolicy | None = None,
     ) -> None:
         self.subscription_label = subscription_label
         self.max_rounds = max_rounds
@@ -3598,6 +3538,7 @@ class ReviewWaitPolicy:
             subscription_label=subscription_label, max_rounds=max_rounds
         )
         self.retry_delays_seconds = retry_delays_seconds
+        self.human_rules = human_rules or HumanReviewPolicy()
 
     def is_retryable_error(self, exc: ReviewPortError) -> bool:
         return exc.kind in (ReviewPortErrorKind.TRANSIENT, ReviewPortErrorKind.RATE_LIMIT)
@@ -3707,6 +3648,7 @@ class ReviewWaitPolicy:
         identity: ReviewIdentity,
         now: float,
         snapshot_now: ReviewStandardSnapshot | None = None,
+        threads: Sequence[ReviewThread] = (),
     ) -> WaitDecision:
         if not loop.can_watch or loop.is_terminal:
             return WaitDecision(WaitActionKind.SILENT_EXIT)
@@ -3772,6 +3714,20 @@ class ReviewWaitPolicy:
                 PauseReason.EXTERNAL_UNSUBSCRIBE,
                 f"本地已建立订阅后，外部移除了 {self.subscription_label} label（绝不自动补 label 或重发 always）",
                 mark_external_stop=True,
+            )
+
+        signals = self.human_rules.assess(
+            pr.reviews, threads, comments, pr.review_decision, identity
+        )
+        if signals.has_blocking:
+            preview = "; ".join(f"{i.author}: {i.summary}" for i in signals.blocking[:3])
+            urls = ", ".join(u for u in (i.url for i in signals.blocking[:3]) if u)
+            url_part = f"；来源={urls}" if urls else ""
+            return self.pause_decision(
+                loop,
+                PauseReason.HUMAN_REVIEW,
+                f"检测到阻塞性人工评审信号（human-review：CHANGES_REQUESTED/具体修改要求/反对/歧义共 {len(signals.blocking)} 条），"
+                f"绝不自动照人工意见改码、绝不 resolve/dismiss：{preview}{url_part}",
             )
 
         if superseded:
@@ -3944,6 +3900,8 @@ class ReviewWaitPolicy:
             lines.append("边界与建议: ready→draft 仅停止本地等待与后续修复推送，未向远端发送 stop；恢复需显式 `resume` 或就绪确认。")
         if reason == PauseReason.NETWORK_ERROR:
             lines.append("边界与建议: 只读请求重试已计入当前 540 秒单段预算；暂停期间不再自旋重试、不做任何远端写操作，需显式恢复后重新核对。")
+        if reason == PauseReason.HUMAN_REVIEW:
+            lines.append("边界与建议: 人工评审意见由人工优先处理；绝不照人工意见自动改码、绝不 resolve/dismiss 线程或 dismiss review；人工处理后须显式 `resume` 恢复。")
         lines.extend([
             "暂停期间停止一切后台等待/修复/推送；按 GLOSSARY「暂停」定义，只有显式 `resume` 并通过上下文校验后才能恢复。",
             f"只读状态查看: {self.status_command(loop)}",
@@ -4014,9 +3972,6 @@ class PublishDecision:
 PR_STDOUT_URL_RE = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*/?(?=$|[\s\"'<>)])"
 )
-SHELL_GH_FUNCTION_RE = re.compile(r"(?:^|[\s;|&()])gh\s*\(\s*\)")
-SHELL_FUNCTION_KEYWORD_RE = re.compile(r"(?:^|[\s;|&()])function\s+gh(?:\s*\(\s*\)|\s)")
-SHELL_ALIAS_RE = re.compile(r"(?:^|[\s;|&()])alias\s+gh\s*=")
 PR_CREATE_VALUE_FLAGS = frozenset({
     "-b", "--body", "-t", "--title", "-F", "--body-file",
     "-B", "--base", "-H", "--head", "-R", "--repo",
@@ -4062,23 +4017,29 @@ class AutoDetectPolicy:
         self.attach_rules = attach_rules or AttachStopPolicy()
         self.wait_policy = wait_policy or ReviewWaitPolicy()
 
-    def bash_succeeded(self, tool_response: object) -> bool:
-        if not isinstance(tool_response, Mapping):
-            return False
-        for flag in ("interrupted", "is_error", "isError"):
-            if tool_response.get(flag) is True:
-                return False
-        for key in ("exitCode", "exit_code", "returncode", "code"):
-            if key in tool_response and tool_response[key] is not None:
-                raw = tool_response[key]
-                if isinstance(raw, bool):
-                    return False
-                if isinstance(raw, int):
-                    return raw == 0
-                if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
-                    return int(raw.strip()) == 0
-                return False
-        return True
+    @property
+    def review_policy(self) -> ReviewPolicy:
+        return self.attach_rules.review_policy
+
+    def resolve_repo(self, remote_urls: Sequence[str]) -> str | None:
+        return self.attach_rules.resolve_repo(remote_urls)
+
+    def activity_overview(
+        self,
+        reviews: Sequence[ReviewSummary],
+        threads: Sequence[ReviewThread],
+        identity: ReviewIdentity,
+    ) -> ReviewActivityOverview:
+        return self.wait_policy.review_policy.activity_overview(reviews, threads, identity)
+
+    def merge_overview_summary(
+        self,
+        pr: ReviewPr,
+        ledger: ReviewLedger | None,
+        checks: Sequence[CheckItem],
+        activity: ReviewActivityOverview | None,
+    ) -> list[str]:
+        return self.wait_policy.merge_overview_summary(pr, ledger, checks, activity)
 
     def extract_unique_pr_url(self, stdout: str) -> str | None:
         if not stdout:
@@ -4108,83 +4069,6 @@ class AutoDetectPolicy:
         if not REPO_SLUG_RE.match(clean):
             return None
         return clean
-
-    def strip_shell_comments(self, command: str) -> str:
-        out: list[str] = []
-        i = 0
-        n = len(command)
-        in_single = False
-        in_double = False
-        while i < n:
-            ch = command[i]
-            if in_single:
-                out.append(ch)
-                if ch == "'":
-                    in_single = False
-                i += 1
-                continue
-            if in_double:
-                out.append(ch)
-                if ch == "\\" and i + 1 < n:
-                    out.append(command[i + 1])
-                    i += 2
-                    continue
-                if ch == '"':
-                    in_double = False
-                i += 1
-                continue
-            if ch == "\\" and i + 1 < n:
-                out.append(ch)
-                out.append(command[i + 1])
-                i += 2
-                continue
-            if ch == "'":
-                in_single = True
-                out.append(ch)
-                i += 1
-                continue
-            if ch == '"':
-                in_double = True
-                out.append(ch)
-                i += 1
-                continue
-            if ch == "#" and (i == 0 or command[i - 1] in " \t\r\n;&|()"):
-                while i < n and command[i] != "\n":
-                    i += 1
-                continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
-
-    def has_shell_gh_override(self, command: str) -> bool:
-        unquoted: list[str] = []
-        i = 0
-        n = len(command)
-        while i < n:
-            ch = command[i]
-            if ch == "'":
-                end = command.find("'", i + 1)
-                i = n if end == -1 else end + 1
-                unquoted.append(" ")
-                continue
-            if ch == '"':
-                i += 1
-                while i < n and command[i] != '"':
-                    if command[i] == "\\":
-                        i += 2
-                    else:
-                        i += 1
-                i = min(n, i + 1)
-                unquoted.append(" ")
-                continue
-            unquoted.append(ch)
-            i += 1
-        plain = "".join(unquoted)
-        return bool(
-            SHELL_GH_FUNCTION_RE.search(plain)
-            or SHELL_FUNCTION_KEYWORD_RE.search(plain)
-            or SHELL_ALIAS_RE.search(plain)
-        )
 
     def parse_pr_create_invocation(self, commands: Sequence[ShellSimpleCommand]) -> PrCreateMatch | None:
         for command in commands:
@@ -4512,6 +4396,32 @@ class ReviewPublishPolicy:
     def __init__(self, fix_rules: ReviewFixPolicy | None = None) -> None:
         self.fix_rules = fix_rules or ReviewFixPolicy()
 
+    @property
+    def review_policy(self) -> ReviewPolicy:
+        return self.fix_rules.review_policy
+
+    def branch_mapping_rejection(
+        self, pr: ReviewPr, branch_facts: BranchMappingFacts
+    ) -> str | None:
+        return self.fix_rules.attach_rules.branch_mapping_rejection(pr, branch_facts)
+
+    def assess_human_signals(
+        self,
+        reviews: Sequence[ReviewSummary],
+        threads: Sequence[ReviewThread],
+        comments: Sequence[IssueComment],
+        review_decision: str,
+        identity: ReviewIdentity,
+    ) -> HumanSignalAssessment:
+        return self.fix_rules.human_rules.assess(
+            reviews, threads, comments, review_decision, identity
+        )
+
+    def evaluate_verification_outcome(
+        self, kind: VerificationOutcomeKind, records: tuple[CommandExecutionRecord, ...]
+    ) -> tuple[PauseReason | None, tuple[str, ...], tuple[str, ...]]:
+        return self.fix_rules.evaluate_verification_outcome(kind, records)
+
     def refspec(self, head_branch: str) -> str:
         """Build explicit `HEAD:refs/heads/<PR remote head branch>` mapping string (never worktree-* remote)."""
         branch = (head_branch or "").strip()
@@ -4696,6 +4606,15 @@ class ReviewPublishPolicy:
                 pause_reason=PauseReason.IMPORTANT_AMBIGUOUS,
                 failures=("存在含义歧义或冲突的开放 Important，需人工显式确认/resume，不盲目提交推送",),
             )
+        code_items, _non_code = self.fix_rules.code_actionable(ledger)
+        if not code_items or not assessment.can_drive_fix:
+            return PublishDecision(
+                failures=(
+                    f"当前 head 无可执行的 AI Reviewer 开放 Important 代码问题（代码可执行 {len(code_items)} 条，"
+                    f"can_drive_fix={assessment.can_drive_fix}）；Nit/Pre-existing/视觉项/普通 CI 绝不驱动提交推送，"
+                    "必须有当前 head 未超轮次且非歧义/冲突的可执行 Important",
+                ),
+            )
 
         stored = loop.standard_snapshot
         drift = ("<snapshot-baseline-missing>",) if (facts.snapshot_now is None or stored is None) else facts.snapshot_now.diff(stored)
@@ -4814,7 +4733,6 @@ class ResumePolicy:
         attach_rules: AttachStopPolicy | None = None,
         fix_rules: ReviewFixPolicy | None = None,
         human_rules: HumanReviewPolicy | None = None,
-        codec: LedgerCodec | None = None,
     ) -> None:
         self.subscription_label = subscription_label
         self.max_rounds = max_rounds
@@ -4831,7 +4749,9 @@ class ResumePolicy:
             human_rules=self.human_rules,
             max_rounds=max_rounds,
         )
-        self.codec = codec or LedgerCodec()
+
+    def is_permission_denied_error(self, exc: ReviewPortError) -> bool:
+        return self.attach_rules.is_permission_denied_error(exc)
 
     def plan_review_trigger(
         self, initial_pause_reason: PauseReason | None, ledger: ReviewLedger | None, head_sha: str
@@ -5069,14 +4989,17 @@ class ReviewLifecyclePolicy:
         review_policy: ReviewPolicy | None = None,
         attach_rules: AttachStopPolicy | None = None,
         wait_rules: ReviewWaitPolicy | None = None,
-        codec: LedgerCodec | None = None,
         min_check_interval_seconds: float = PENDING_CHECK_MIN_INTERVAL_SECONDS,
     ) -> None:
         self.review_policy = review_policy or ReviewPolicy()
         self.attach_rules = attach_rules or AttachStopPolicy(review_policy=self.review_policy)
         self.wait_rules = wait_rules or ReviewWaitPolicy(review_policy=self.review_policy)
-        self.codec = codec or LedgerCodec()
         self.min_check_interval_seconds = min_check_interval_seconds
+
+    def branch_mapping_rejection(
+        self, pr: ReviewPr, branch_facts: BranchMappingFacts
+    ) -> str | None:
+        return self.attach_rules.branch_mapping_rejection(pr, branch_facts)
 
     def is_auto_resumable_candidate(self, loop: ReviewLoop) -> bool:
         return (

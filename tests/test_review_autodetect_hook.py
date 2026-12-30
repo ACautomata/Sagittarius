@@ -23,6 +23,7 @@ from typing import Any
 from adapters.prreview import PrCreateReviewHook
 from adapters.process import SubprocessRunner
 from adapters.review_github import GhReviewGateway
+from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
@@ -36,7 +37,11 @@ from review.model import (
     ReviewPr,
     ShellSimpleCommand,
 )
-from review.use_case import AutoRegisterReviewLoop
+from review.use_case import (
+    AutoRegisterReviewLoop,
+    EnsureReviewSubscription,
+    WaitReviewLoop,
+)
 from tests.test_init_end_to_end import PLUGIN_ROOT
 from tests.test_review_attach_stop_cli import (
     LABEL,
@@ -363,6 +368,7 @@ import ast
 class AutoDetectPolicyModelTest(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = AutoDetectPolicy()
+        self.parser = ShellCommandParser()
 
     def test_unique_pr_url_extraction_is_strict(self) -> None:
         url = "https://github.com/acme/demo/pull/42"
@@ -413,14 +419,14 @@ class AutoDetectPolicyModelTest(unittest.TestCase):
                 self.assertIsNone(self.policy.parse_pr_create_invocation(self._cmds(parser, cmd, base)))
 
     def test_comment_stripper_and_override_guard(self) -> None:
-        stripped = self.policy.strip_shell_comments("echo '# literal'; # gh pr create --body ';'\ngh pr create")
+        stripped = self.parser.strip_shell_comments("echo '# literal'; # gh pr create --body ';'\ngh pr create")
         self.assertNotIn("# gh pr create --body", stripped)
         self.assertIn("# literal", stripped)
         self.assertIn("\ngh pr create", stripped)
-        self.assertTrue(self.policy.has_shell_gh_override("gh() { :; }; gh pr create"))
-        self.assertTrue(self.policy.has_shell_gh_override("function gh() { :; }"))
-        self.assertTrue(self.policy.has_shell_gh_override("alias gh='foo'"))
-        self.assertFalse(self.policy.has_shell_gh_override("gh pr create --title 'function gh'"))
+        self.assertTrue(self.parser.has_shell_gh_override("gh() { :; }; gh pr create"))
+        self.assertTrue(self.parser.has_shell_gh_override("function gh() { :; }"))
+        self.assertTrue(self.parser.has_shell_gh_override("alias gh='foo'"))
+        self.assertFalse(self.parser.has_shell_gh_override("gh pr create --title 'function gh'"))
 
     @staticmethod
     def _cmds(parser: ShellCommandParser, raw: str, base: Path) -> list[ShellSimpleCommand]:
@@ -995,15 +1001,33 @@ class PrReviewHookBranchesAndOwnershipTest(unittest.TestCase):
         store = FileLoopStateStore(sb.data_dir)
         locks = FileWaitLockStore(sb.data_dir)
         runner = SubprocessRunner()
+        github = GhReviewGateway(runner, cwd=sb.root)
+        git = LocalReviewGit(runner)
+        assets = CiReviewAssets()
+        policy = AutoDetectPolicy()
+        codec = LedgerMarkerCodec()
         inner = AutoRegisterReviewLoop(
             store=store,
-            github=GhReviewGateway(runner, cwd=sb.root),
-            git=LocalReviewGit(runner),
+            github=github,
+            git=git,
             secret_gate=FileSecretGateStore(sb.data_dir),
-            assets=CiReviewAssets(),
+            assets=assets,
             clock=clock,
             sleeper=sleeper,
-            locks=locks,
+            subscription=EnsureReviewSubscription(store, github, clock, sleeper, policy.attach_rules),
+            waiter=WaitReviewLoop(
+                store=store,
+                github=github,
+                git=git,
+                clock=clock,
+                sleeper=sleeper,
+                locks=locks,
+                policy=policy.wait_policy,
+                codec=codec,
+                assets=assets,
+            ),
+            codec=codec,
+            policy=policy,
         )
         pr_model = ReviewPr(
             number=777, url="https://github.com/acme/demo/pull/777", repo="acme/demo", state="OPEN",

@@ -51,6 +51,22 @@ class LocalReviewGit:
         text = result.stdout.decode("utf-8", errors="replace")
         return [line for line in text.splitlines() if line.strip()]
 
+    def dirty_paths(self, root: Path) -> tuple[str, ...]:
+        paths: list[str] = []
+        for entry in self.dirty_entries(root):
+            if len(entry) < 4:
+                continue
+            raw = entry[3:]
+            if " -> " in raw:
+                raw = raw.rsplit(" -> ", 1)[1]
+            cleaned = raw.strip().strip('"')
+            if cleaned and cleaned not in paths:
+                paths.append(cleaned)
+        return tuple(paths)
+
+    def is_dir(self, path: Path) -> bool:
+        return path.is_dir()
+
     def remote_urls(self, root: Path) -> list[str]:
         result = self.runner.run(
             ["git", "--no-optional-locks", "config", "--get-regexp", r"^remote\..*\.url$"], cwd=root

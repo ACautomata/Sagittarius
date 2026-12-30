@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from adapters.ci_assets import (
@@ -48,6 +49,8 @@ class LocalReviewReadiness:
 class CiReviewAssets:
     """Supplies ReviewAssetInfo from the central CiAssetCatalog (mirror-switch seam)."""
 
+    WORKFLOW_USES_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?uses:[ \t]*['\"]?([^'\"\s#]+)['\"]?", re.MULTILINE)
+
     def __init__(self, catalog: CiAssetCatalog | None = None) -> None:
         self.catalog = catalog or CiAssetCatalog()
 
@@ -58,3 +61,24 @@ class CiReviewAssets:
             default_review_model=DEFAULT_REVIEW_MODEL,
             review_model_variable=REVIEW_MODEL_VARIABLE,
         )
+
+    def action_pin_from_workflow(self, workflow_text: str | None, action_repo: str) -> str | None:
+        if not workflow_text:
+            return None
+        candidates: list[tuple[str, str]] = []
+        for raw_coord in self.WORKFLOW_USES_RE.findall(workflow_text):
+            coord = raw_coord.strip().strip("'\"")
+            if "@" not in coord:
+                continue
+            coord_repo, pin = coord.rsplit("@", 1)
+            parts = [seg for seg in coord_repo.split("/") if seg]
+            if len(parts) < 2 or not pin:
+                continue
+            owner_repo = f"{parts[0]}/{parts[1]}"
+            if owner_repo.lower() == "actions/checkout":
+                continue
+            candidates.append((owner_repo, pin))
+        for owner_repo, pin in candidates:
+            if owner_repo.lower() == action_repo.lower():
+                return pin
+        return candidates[0][1] if candidates else None

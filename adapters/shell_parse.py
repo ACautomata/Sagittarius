@@ -42,6 +42,87 @@ class SimpleCommand:
 class ShellCommandParser:
     """Splits a Bash command string into simple commands with resolved working directories."""
 
+    SHELL_GH_FUNCTION_RE = re.compile(r"(?:^|[\s;|&()])gh\s*\(\s*\)")
+    SHELL_FUNCTION_KEYWORD_RE = re.compile(r"(?:^|[\s;|&()])function\s+gh(?:\s*\(\s*\)|\s)")
+    SHELL_ALIAS_RE = re.compile(r"(?:^|[\s;|&()])alias\s+gh\s*=")
+
+    def strip_shell_comments(self, command: str) -> str:
+        out: list[str] = []
+        i = 0
+        n = len(command)
+        in_single = False
+        in_double = False
+        while i < n:
+            ch = command[i]
+            if in_single:
+                out.append(ch)
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(command[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or command[i - 1] in " \t\r\n;&|()"):
+                while i < n and command[i] != "\n":
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def has_shell_gh_override(self, command: str) -> bool:
+        unquoted: list[str] = []
+        i = 0
+        n = len(command)
+        while i < n:
+            ch = command[i]
+            if ch == "'":
+                end = command.find("'", i + 1)
+                i = n if end == -1 else end + 1
+                unquoted.append(" ")
+                continue
+            if ch == '"':
+                i += 1
+                while i < n and command[i] != '"':
+                    if command[i] == "\\":
+                        i += 2
+                    else:
+                        i += 1
+                i = min(n, i + 1)
+                unquoted.append(" ")
+                continue
+            unquoted.append(ch)
+            i += 1
+        plain = "".join(unquoted)
+        return bool(
+            self.SHELL_GH_FUNCTION_RE.search(plain)
+            or self.SHELL_FUNCTION_KEYWORD_RE.search(plain)
+            or self.SHELL_ALIAS_RE.search(plain)
+        )
+
     def tokenize(self, command: str) -> list[ShellToken]:
         tokens: list[ShellToken] = []
         buf = WordBuffer()

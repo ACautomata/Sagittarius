@@ -36,12 +36,12 @@ from pathlib import Path
 from unittest import mock
 
 from adapters.review_github import GhReviewGateway
+from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_store import FileLoopStateStore
 from pythonlint.repository import CommandResult
 from review.model import (
     SUMMARY_MARKER,
     IssueComment,
-    LedgerCodec,
     LedgerStatus,
     LoopStatus,
     ReviewIdentity,
@@ -641,7 +641,7 @@ class LiveSmokeSession:
         pr = self.github.pull_request(self.config.repo, str(self.refs.pr_number))
         identity = self.github.review_identity(self.config.repo)
         comments = self.github.issue_comments(self.config.repo, self.refs.pr_number)
-        codec = LedgerCodec()
+        codec = LedgerMarkerCodec()
         sticky = codec.select_sticky_comment(comments, identity)
         ledger = codec.decode_from_comments(comments, identity)
         return pr, sticky, ledger, identity
@@ -809,7 +809,7 @@ class LiveSmokeSession:
         if pr.state != "OPEN":
             raise LiveSmokeStepError(f"PR state changed to {pr.state}: smoke/stop must never close or merge PR")
 
-        ledger = LedgerCodec().decode_from_comments(comments, identity)
+        ledger = LedgerMarkerCodec().decode_from_comments(comments, identity)
         if ledger is not None and ledger.status == LedgerStatus.UNSUBSCRIBED:
             sync_line = "远端 sticky Ledger 已确认为 unsubscribed"
             if "unsubscribed" not in stop_res.stdout:
@@ -862,7 +862,7 @@ class LiveSmokeSession:
             pr = short_gateway.pull_request(self.config.repo, str(self.refs.pr_number))
             comments = short_gateway.issue_comments(self.config.repo, self.refs.pr_number)
             identity = short_gateway.review_identity(self.config.repo)
-            codec = LedgerCodec()
+            codec = LedgerMarkerCodec()
             sticky = codec.select_sticky_comment(comments, identity)
             ledger = codec.decode_from_comments(comments, identity)
             lines.append(f"  PR headRefOid={pr.head_sha} state={pr.state} labels={list(pr.labels)}")

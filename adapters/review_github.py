@@ -57,7 +57,8 @@ class GhReviewGateway:
         except ValueError:
             return ReviewIdentity(viewer_login="", bot_login=self.bot_login)
         login = str(data.get("login") or "") if isinstance(data, dict) else ""
-        return ReviewIdentity(viewer_login=login, bot_login=self.bot_login)
+        viewer_type = str(data.get("type") or "") if isinstance(data, dict) else ""
+        return ReviewIdentity(viewer_login=login, bot_login=self.bot_login, viewer_type=viewer_type)
 
     def pull_request(self, repo: str, target: str) -> ReviewPr:
         result = self._gh(

@@ -16,13 +16,13 @@ import unittest
 from pathlib import Path
 
 from adapters.review_cli import ReviewCli
+from adapters.review_verify import LocalVerificationDeclarationParser
 from adapters.review_store import FileLoopStateStore
 from review.model import (
     LoopStatus,
     PauseReason,
     ReviewLoop,
     VerificationCommand,
-    VerificationInputs,
     VerificationPlan,
     VerificationProcessResult,
     ReviewFixPolicy,
@@ -1067,6 +1067,7 @@ class ReviewPrepareHumanAuthorityTest(unittest.TestCase):
 class NativeVerificationDiscoveryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = VerificationPolicy()
+        self.parser = LocalVerificationDeclarationParser()
 
     def test_makefile_declared_targets_only_and_check_fallback(self) -> None:
         makefile = (
@@ -1076,14 +1077,14 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
             "check:\n\t@echo c\n"
             "deploy-prod:\n\t@echo never\n"
         )
-        plan = self.policy.discover(VerificationInputs(makefile=makefile))
+        plan = self.policy.discover(self.parser.build_inputs(makefile=makefile))
         argvs = [c.argv for c in plan.commands]
         self.assertEqual([("make", "test"), ("make", "check")], argvs)
 
-        only_check = self.policy.discover(VerificationInputs(makefile=".PHONY: check\ncheck:\n\t@echo c\n"))
+        only_check = self.policy.discover(self.parser.build_inputs(makefile=".PHONY: check\ncheck:\n\t@echo c\n"))
         self.assertEqual([("make", "check")], [c.argv for c in only_check.commands])
 
-        only_test = self.policy.discover(VerificationInputs(makefile=".PHONY: test\ntest:\n\t@echo t\n"))
+        only_test = self.policy.discover(self.parser.build_inputs(makefile=".PHONY: test\ntest:\n\t@echo t\n"))
         self.assertEqual([("make", "test")], [c.argv for c in only_test.commands])
         self.assertNotIn(("make", "lint"), [c.argv for c in only_test.commands])
 
@@ -1093,7 +1094,7 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
             "[tool.pytest.ini_options]\naddopts = '-q'\n"
             "[tool.ruff]\nline-length = 100\n"
         )
-        plan = self.policy.discover(VerificationInputs(pyproject=pyproject, changed_paths=("src/a.py",)))
+        plan = self.policy.discover(self.parser.build_inputs(pyproject=pyproject, changed_paths=("src/a.py",)))
         argvs = [c.argv for c in plan.commands]
         self.assertIn(("pytest",), argvs)
         self.assertIn(("ruff", "check", "."), argvs)
@@ -1101,12 +1102,12 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
         self.assertNotIn(("python3", "-m", "unittest"), argvs)
 
         with_ut = self.policy.discover(
-            VerificationInputs(pyproject=pyproject + "\n[tool.unittest]\n", changed_paths=("src/a.py",))
+            self.parser.build_inputs(pyproject=pyproject + "\n[tool.unittest]\n", changed_paths=("src/a.py",))
         )
         self.assertIn(("python3", "-m", "unittest"), [c.argv for c in with_ut.commands])
 
         mypy_only = self.policy.discover(
-            VerificationInputs(pyproject="[project]\nname='x'\n[tool.mypy]\nstrict=true\n", changed_paths=("a.py",))
+            self.parser.build_inputs(pyproject="[project]\nname='x'\n[tool.mypy]\nstrict=true\n", changed_paths=("a.py",))
         )
         self.assertEqual([("mypy", ".")], [c.argv for c in mypy_only.commands])
 
@@ -1129,29 +1130,29 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
         ):
             with self.subTest(lock=lock):
                 plan = self.policy.discover(
-                    VerificationInputs(package_json=pkg, present_files=(lock,), changed_paths=("src/app.ts",))
+                    self.parser.build_inputs(package_json=pkg, present_files=(lock,), changed_paths=("src/app.ts",))
                 )
                 argvs = [c.argv for c in plan.commands]
                 self.assertEqual((expected_pm, "run", "test"), argvs[0])
                 self.assertIn((expected_pm, "run", "lint"), argvs)
                 self.assertNotIn((expected_pm, "run", "custom"), argvs)
 
-        no_lock = self.policy.discover(VerificationInputs(package_json=pkg, changed_paths=("src/app.ts",)))
+        no_lock = self.policy.discover(self.parser.build_inputs(package_json=pkg, changed_paths=("src/app.ts",)))
         self.assertEqual(("npm", "run", "test"), no_lock.commands[0].argv)
 
         placeholder = json.dumps({"scripts": {"test": 'echo "Error: no test specified" && exit 1'}})
-        missing_plan = self.policy.discover(VerificationInputs(package_json=placeholder))
+        missing_plan = self.policy.discover(self.parser.build_inputs(package_json=placeholder))
         self.assertTrue(missing_plan.is_empty)
 
         both_pyproject = "[tool.pytest.ini_options]\n[tool.ruff]\n"
-        py_first = self.policy.discover(VerificationInputs(
+        py_first = self.policy.discover(self.parser.build_inputs(
             package_json=pkg, pyproject=both_pyproject, present_files=("pnpm-lock.yaml",),
             changed_paths=("src/handler.py",),
         ))
         py_argvs = [list(c.argv) for c in py_first.commands]
         self.assertLess(py_argvs.index(["pytest"]), py_argvs.index(["pnpm", "run", "test"]))
 
-        ts_first = self.policy.discover(VerificationInputs(
+        ts_first = self.policy.discover(self.parser.build_inputs(
             package_json=pkg, pyproject=both_pyproject, present_files=("pnpm-lock.yaml",),
             changed_paths=("src/ui.tsx",),
         ))
@@ -1159,11 +1160,11 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
         self.assertLess(ts_argvs.index(["pnpm", "run", "test"]), ts_argvs.index(["pytest"]))
 
     def test_other_native_runners_go_cargo_ctest(self) -> None:
-        go_plan = self.policy.discover(VerificationInputs(present_files=("go.mod",), changed_paths=("main.go",)))
+        go_plan = self.policy.discover(self.parser.build_inputs(present_files=("go.mod",), changed_paths=("main.go",)))
         self.assertIn(("go", "test", "./..."), [c.argv for c in go_plan.commands])
-        rs_plan = self.policy.discover(VerificationInputs(present_files=("Cargo.toml",), changed_paths=("src/lib.rs",)))
+        rs_plan = self.policy.discover(self.parser.build_inputs(present_files=("Cargo.toml",), changed_paths=("src/lib.rs",)))
         self.assertIn(("cargo", "test"), [c.argv for c in rs_plan.commands])
-        cmake_plan = self.policy.discover(VerificationInputs(present_files=("CMakeLists.txt",), changed_paths=("src/a.cc",)))
+        cmake_plan = self.policy.discover(self.parser.build_inputs(present_files=("CMakeLists.txt",), changed_paths=("src/a.cc",)))
         self.assertTrue(any(c.argv[0] == "ctest" for c in cmake_plan.commands))
 
 

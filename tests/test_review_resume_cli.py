@@ -20,12 +20,12 @@ from unittest import mock
 
 from adapters.cli import main as cli_main
 from adapters.review_cli import ReviewCli
+from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_readiness import CiReviewAssets
 from adapters.review_store import FileLoopStateStore
 from adapters.secret_gate import FileSecretGateStore
 from review.model import (
     IssueComment,
-    LedgerCodec,
     LoopStatus,
     ReviewIdentity,
     ReviewStandardSnapshot,
@@ -159,7 +159,7 @@ class ReviewResumeHarness:
             )
             for c in raw_comments if isinstance(c, dict)
         ]
-        return LedgerCodec().decode_from_comments(comments, ReviewIdentity(viewer_login=VIEWER, bot_login=BOT))
+        return LedgerMarkerCodec().decode_from_comments(comments, ReviewIdentity(viewer_login=VIEWER, bot_login=BOT))
 
     def gh_writes(self) -> list[list[str]]:
         writes: list[list[str]] = []

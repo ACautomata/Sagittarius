@@ -12,10 +12,15 @@ from adapters.ci_assets import CiAssetCatalog
 from adapters.process import SubprocessRunner
 from adapters.review_github import GhReviewGateway
 from adapters.review_git import LocalReviewGit
+from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_publish import ReviewCommitPushGate
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
-from adapters.review_verify import LocalVerificationFiles, LocalVerificationProcess
+from adapters.review_verify import (
+    LocalVerificationDeclarationParser,
+    LocalVerificationFiles,
+    LocalVerificationProcess,
+)
 from adapters.secret_gate import FileSecretGateStore
 from pythonlint.repository import CommandRunner
 from review.model import (
@@ -378,6 +383,7 @@ class ReviewCli:
             readiness=LocalReviewReadiness(runner),
             secret_gate=FileSecretGateStore.from_environment(),
             assets=CiReviewAssets(self.asset_catalog),
+            codec=LedgerMarkerCodec(),
         )
         try:
             report = use_case.execute(
@@ -405,14 +411,17 @@ class ReviewCli:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
         runner = SubprocessRunner()
+        store = FileLoopStateStore.from_environment()
+        github = GhReviewGateway(runner, cwd=start)
         use_case = AttachReviewLoop(
-            store=FileLoopStateStore.from_environment(),
-            github=GhReviewGateway(runner, cwd=start),
+            store=store,
+            github=github,
             git=LocalReviewGit(runner),
             secret_gate=FileSecretGateStore.from_environment(),
             assets=CiReviewAssets(self.asset_catalog),
             clock=self.clock,
             sleeper=self.sleeper,
+            subscription=EnsureReviewSubscription(store, github, self.clock, self.sleeper, self.rules),
             rules=self.rules,
         )
         try:
@@ -453,6 +462,7 @@ class ReviewCli:
             git=LocalReviewGit(runner),
             clock=self.clock,
             sleeper=self.sleeper,
+            codec=LedgerMarkerCodec(),
             rules=self.rules,
         )
         try:
@@ -489,6 +499,7 @@ class ReviewCli:
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=clock,
+            parser=LocalVerificationDeclarationParser(),
             policy=None,
         )
         use_case = PrepareReviewFix(
@@ -498,6 +509,7 @@ class ReviewCli:
             assets=CiReviewAssets(self.asset_catalog),
             clock=clock,
             executor=executor,
+            codec=LedgerMarkerCodec(),
         )
         try:
             report = use_case.execute(
@@ -531,6 +543,7 @@ class ReviewCli:
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
+            parser=LocalVerificationDeclarationParser(),
             policy=None,
         )
         use_case = VerifyReviewFix(
@@ -579,6 +592,7 @@ class ReviewCli:
             sleeper=self.sleeper,
             locks=self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment(),
             policy=self.wait_policy,
+            codec=LedgerMarkerCodec(),
             assets=CiReviewAssets(self.asset_catalog),
         )
         try:
@@ -615,6 +629,7 @@ class ReviewCli:
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
+            parser=LocalVerificationDeclarationParser(),
             policy=None,
         )
         waiter = WaitReviewLoop(
@@ -625,6 +640,8 @@ class ReviewCli:
             sleeper=self.sleeper,
             locks=self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment(),
             policy=self.wait_policy,
+            codec=LedgerMarkerCodec(),
+            assets=CiReviewAssets(self.asset_catalog),
         )
         use_case = PublishReviewFix(
             store=store,
@@ -634,6 +651,7 @@ class ReviewCli:
             clock=self.clock,
             executor=executor,
             gate=ReviewCommitPushGate(runner),
+            codec=LedgerMarkerCodec(),
             waiter=waiter,
         )
         try:
@@ -670,14 +688,18 @@ class ReviewCli:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
         runner = SubprocessRunner()
+        store = FileLoopStateStore.from_environment()
+        github = GhReviewGateway(runner, cwd=start)
         use_case = ResumeReviewLoop(
-            store=FileLoopStateStore.from_environment(),
-            github=GhReviewGateway(runner, cwd=start),
+            store=store,
+            github=github,
             git=LocalReviewGit(runner),
             secret_gate=FileSecretGateStore.from_environment(),
             assets=CiReviewAssets(self.asset_catalog),
             clock=self.clock,
             sleeper=self.sleeper,
+            subscription=EnsureReviewSubscription(store, github, self.clock, self.sleeper),
+            codec=LedgerMarkerCodec(),
         )
         try:
             report = use_case.execute(
@@ -726,6 +748,7 @@ class ReviewCli:
             sleeper=sleeper,
             locks=locks,
             policy=self.wait_policy,
+            codec=LedgerMarkerCodec(),
             assets=CiReviewAssets(self.asset_catalog),
         )
         use_case = ReconcileReviewLoop(
@@ -737,6 +760,7 @@ class ReviewCli:
             clock=clock,
             subscription=EnsureReviewSubscription(active_store, github, clock, sleeper, self.rules),
             waiter=waiter,
+            codec=LedgerMarkerCodec(),
             policy=lifecycle,
         )
         try:

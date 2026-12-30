@@ -435,7 +435,7 @@ class ReviewWaitConvergedEscalatedTest(unittest.TestCase):
             {
                 "id": "t-human-1",
                 "author": "human-reviewer",
-                "body": "please double check edge case",
+                "body": "背景说明：边缘用例的背景讨论，仅供参考，无修改要求",
                 "isResolved": False,
                 "url": "https://github.com/acme/demo/pull/1#discussion_r1",
             }
@@ -1087,9 +1087,9 @@ class ReviewWaitExternalSignalsTest(unittest.TestCase):
         sb = self.h.control
         pr = sb.create_pr(213)
         self.h.seed_loop(pr, "sess-rstop-neg")
-        self.h.add_comment(213, "@claude review stop please keep going", author="human-reviewer", comment_id=8802)
+        self.h.add_comment(213, "背景说明：讨论 @claude review stop please keep going 的含义，仅供参考", author="human-reviewer", comment_id=8802)
         self.h.add_comment(213, "@claude review stop", author=BOT, comment_id=8803)
-        self.h.add_comment(213, "please @claude review stop later", author="another-human", comment_id=8804)
+        self.h.add_comment(213, "背景说明：讨论 please @claude review stop later 的用法，仅供参考", author="another-human", comment_id=8804)
 
         def revoke_first(count: int, seconds: float) -> None:
             loop = self.h.loop_for("sess-rstop-neg", 213)

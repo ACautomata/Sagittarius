@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -11,6 +12,7 @@ from typing import Any, Protocol
 from adapters.process import SubprocessRunner
 from adapters.review_cli import SystemClock, TimeSleeper
 from adapters.review_github import GhReviewGateway
+from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
@@ -75,6 +77,24 @@ class PrCreateReviewHook:
         self.redactor = redactor or SecretRedactor()
         self.reconcile_use_case = reconcile_use_case
 
+    def bash_succeeded(self, tool_response: object) -> bool:
+        if not isinstance(tool_response, Mapping):
+            return False
+        for flag in ("interrupted", "is_error", "isError"):
+            if tool_response.get(flag) is True:
+                return False
+        for key in ("exitCode", "exit_code", "returncode", "code"):
+            if key in tool_response and tool_response[key] is not None:
+                raw = tool_response[key]
+                if isinstance(raw, bool):
+                    return False
+                if isinstance(raw, int):
+                    return raw == 0
+                if isinstance(raw, str) and raw.strip().lstrip("-").isdigit():
+                    return int(raw.strip()) == 0
+                return False
+        return True
+
     def run(self, raw_stdin: str) -> HookProcessResult:
         payload = self._decode(raw_stdin)
         if payload is None:
@@ -95,7 +115,7 @@ class PrCreateReviewHook:
         tool_name = payload.get("tool_name")
         if tool_name is not None and tool_name != "Bash":
             return HookProcessResult(exit_code=0)
-        if not self.policy.bash_succeeded(payload.get("tool_response")):
+        if not self.bash_succeeded(payload.get("tool_response")):
             return HookProcessResult(exit_code=0)
         session_id = payload.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
@@ -165,7 +185,7 @@ class PrCreateReviewHook:
         session_id = payload.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
             return None
-        if not self.policy.bash_succeeded(payload.get("tool_response")):
+        if not self.bash_succeeded(payload.get("tool_response")):
             return None
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict):
@@ -173,8 +193,8 @@ class PrCreateReviewHook:
         command = tool_input.get("command")
         if not isinstance(command, str) or not command.strip():
             return None
-        stripped = self.policy.strip_shell_comments(command)
-        if self.policy.has_shell_gh_override(stripped):
+        stripped = self.shell.strip_shell_comments(command)
+        if self.shell.has_shell_gh_override(stripped):
             return None
         raw_cwd = payload.get("cwd")
         base_cwd = (
@@ -257,6 +277,20 @@ def main(
         git = LocalReviewGit(runner)
         secret_gate = FileSecretGateStore.from_environment()
         assets = CiReviewAssets()
+        auto_rules = AutoDetectPolicy()
+        codec = LedgerMarkerCodec()
+        subscription = EnsureReviewSubscription(active_store, github, active_clock, active_sleeper)
+        auto_waiter = WaitReviewLoop(
+            store=active_store,
+            github=github,
+            git=git,
+            clock=active_clock,
+            sleeper=active_sleeper,
+            locks=active_locks,
+            policy=auto_rules.wait_policy,
+            codec=codec,
+            assets=assets,
+        )
         use_case = AutoRegisterReviewLoop(
             store=active_store,
             github=github,
@@ -265,7 +299,10 @@ def main(
             assets=assets,
             clock=active_clock,
             sleeper=active_sleeper,
-            locks=active_locks,
+            subscription=subscription,
+            waiter=auto_waiter,
+            codec=codec,
+            policy=auto_rules,
         )
         lifecycle_rules = ReviewLifecyclePolicy()
         waiter = WaitReviewLoop(
@@ -276,6 +313,7 @@ def main(
             sleeper=active_sleeper,
             locks=active_locks,
             policy=lifecycle_rules.wait_rules,
+            codec=codec,
             assets=assets,
         )
         reconcile_use_case = ReconcileReviewLoop(
@@ -287,6 +325,7 @@ def main(
             clock=active_clock,
             subscription=EnsureReviewSubscription(active_store, github, active_clock, active_sleeper),
             waiter=waiter,
+            codec=codec,
             policy=lifecycle_rules,
         )
         hook = PrCreateReviewHook(use_case, reconcile_use_case=reconcile_use_case)

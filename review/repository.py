@@ -13,14 +13,20 @@ from typing import Protocol, runtime_checkable
 
 from review.model import (
     CheckItem,
+    CommandExecutionRecord,
     IssueComment,
     LocalReadiness,
     LoopStoreSnapshot,
     ReviewAssetInfo,
     ReviewIdentity,
+    ReviewLedger,
     ReviewLoop,
     ReviewPr,
     ReviewThread,
+    SubscriptionOutcome,
+    VerificationInputs,
+    VerificationOutcomeKind,
+    VerificationPlan,
     VerificationProcessResult,
     WaitQuery,
     WaitReport,
@@ -101,6 +107,10 @@ class ReviewGitPort(Protocol):
 
     def dirty_entries(self, root: Path) -> list[str]: ...
 
+    def dirty_paths(self, root: Path) -> tuple[str, ...]: ...
+
+    def is_dir(self, path: Path) -> bool: ...
+
     def remote_urls(self, root: Path) -> list[str]: ...
 
     def branch_remote(self, root: Path, branch: str) -> str | None: ...
@@ -127,6 +137,8 @@ class ReviewAssetPort(Protocol):
 
     def info(self) -> ReviewAssetInfo: ...
 
+    def action_pin_from_workflow(self, workflow_text: str | None, action_repo: str) -> str | None: ...
+
 
 class VerificationFilePort(Protocol):
     """Read-only reader of existing native verification declaration files in target repo."""
@@ -146,10 +158,53 @@ class VerificationProcessPort(Protocol):
     ) -> VerificationProcessResult: ...
 
 
+class LedgerDecoderPort(Protocol):
+    """Decodes Action-authored sticky Ledger markers from GitHub comments."""
+
+    def select_sticky_comment(
+        self, comments: Sequence[IssueComment], identity: ReviewIdentity
+    ) -> IssueComment | None: ...
+
+    def decode_from_comments(
+        self, comments: Sequence[IssueComment], identity: ReviewIdentity
+    ) -> ReviewLedger | None: ...
+
+
+class VerificationDeclarationParserPort(Protocol):
+    """Parses native declaration text formats into domain verification facts."""
+
+    def build_inputs(
+        self,
+        makefile: str | None = None,
+        package_json: str | None = None,
+        pyproject: str | None = None,
+        present_files: Sequence[str] = (),
+        changed_paths: Sequence[str] = (),
+    ) -> VerificationInputs: ...
+
+
+class VerificationRunnerPort(Protocol):
+    """Runs native verification planning and bounded execution orchestration."""
+
+    def plan(self, root: Path, changed_paths: Sequence[str]) -> VerificationPlan: ...
+
+    def execute(
+        self, root: Path, plan: VerificationPlan
+    ) -> tuple[tuple[CommandExecutionRecord, ...], VerificationOutcomeKind]: ...
+
+
+class SubscriptionServicePort(Protocol):
+    """Shared review subscription entry point injected across review use cases."""
+
+    def execute(self, loop: ReviewLoop, viewer_role: str) -> SubscriptionOutcome: ...
+
+
 class ReviewPublishGitPort(Protocol):
     """Git workspace gateway for controlled publish (read checks + explicit stage/commit/push only)."""
 
     def top_level(self, start: Path) -> Path | None: ...
+
+    def is_dir(self, path: Path) -> bool: ...
 
     def current_branch(self, root: Path) -> str | None: ...
 
@@ -192,3 +247,7 @@ class BoundedWaitPort(Protocol):
     """Shared bounded review wait use-case entry point reused after a successful push."""
 
     def execute(self, query: WaitQuery) -> WaitReport: ...
+
+    def acquire_wait_lock(self, key: str) -> bool: ...
+
+    def release_wait_lock(self, key: str) -> None: ...

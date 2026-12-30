@@ -14,13 +14,14 @@ and explicit `resume` (#19/#20/#21).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from review.model import (
     ALWAYS_COMMAND,
     REVIEW_COMMAND,
+    REVIEW_WORKFLOW_REL_PATH,
     STOP_COMMAND,
     AutoDetectPolicy,
     AutoRegisterQuery,
@@ -29,7 +30,6 @@ from review.model import (
     PrepareQuery,
     PrepareReport,
     ReviewFixPolicy,
-    VerificationInputs,
     VerificationPlan,
     VerificationPolicy,
     AttachQuery,
@@ -40,7 +40,6 @@ from review.model import (
     VerifyReport,
     VerificationOutcomeKind,
     BranchMappingFacts,
-    LedgerCodec,
     LedgerStatus,
     LoopStatus,
     LoopStoreSnapshot,
@@ -101,10 +100,61 @@ from review.repository import (
     ReviewPublishGitPort,
     SecretGatePort,
     Sleeper,
+    LedgerDecoderPort,
+    SubscriptionServicePort,
+    VerificationDeclarationParserPort,
     VerificationFilePort,
     VerificationProcessPort,
+    VerificationRunnerPort,
     WaitLockPort,
 )
+
+
+class StandardSnapshotReader:
+    """Shared read-only review-standard snapshot reader backed by GitHub and asset ports."""
+
+    def __init__(
+        self,
+        github: ReviewGitHubPort,
+        assets: ReviewAssetPort,
+        rules: ReviewPolicy,
+    ) -> None:
+        self.github = github
+        self.assets = assets
+        self.rules = rules
+
+    def asset_info(self) -> ReviewAssetInfo:
+        return self.assets.info()
+
+    def read(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
+        info = self.assets.info()
+        model_var = info.review_model_variable or self.rules.model_variable_name
+        override = self.github.repo_variable(target_repo, model_var)
+        rules_path = self.rules.rules_file_name
+        rules_text = self.github.file_text(target_repo, pr.base_branch, rules_path)
+        workflow_text = self.github.file_text(
+            target_repo, pr.base_branch, REVIEW_WORKFLOW_REL_PATH
+        )
+        if rules_text is None or workflow_text is None:
+            default_branch = self.github.default_branch(target_repo)
+            if default_branch and default_branch != pr.base_branch:
+                if rules_text is None:
+                    rules_text = self.github.file_text(target_repo, default_branch, rules_path)
+                if workflow_text is None:
+                    workflow_text = self.github.file_text(
+                        target_repo, default_branch, REVIEW_WORKFLOW_REL_PATH
+                    )
+        pin = self.assets.action_pin_from_workflow(workflow_text, info.action_repo)
+        action_sha = pin if pin else info.action_sha
+        return self.rules.build_snapshot(
+            action_sha, override, info.default_review_model, rules_text
+        )
+
+    def read_or_none(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot | None:
+        try:
+            return self.read(pr, target_repo)
+        except (ReviewPortError, OSError):
+            return None
 
 
 class InspectReviewStatus:
@@ -118,21 +168,21 @@ class InspectReviewStatus:
         readiness: LocalReadinessPort,
         secret_gate: SecretGatePort,
         assets: ReviewAssetPort,
+        codec: LedgerDecoderPort,
         policy: ReviewPolicy | None = None,
-        codec: LedgerCodec | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
         self.readiness = readiness
         self.secret_gate = secret_gate
-        self.assets = assets
         self.policy = policy or ReviewPolicy()
-        self.codec = codec or LedgerCodec()
+        self.snapshots = StandardSnapshotReader(github, assets, self.policy)
+        self.codec = codec
 
     def execute(self, query: StatusQuery) -> StatusReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -182,9 +232,9 @@ class InspectReviewStatus:
                 sticky_comment=None,
                 ledger=None,
                 assessment=self.policy.assess_ledger(None, "", loop.head_sha if loop else None),
-                effective_model=self.policy.effective_model(None, self.assets.info().default_review_model),
-                model_variable=self.assets.info().review_model_variable,
-                default_model=self.assets.info().default_review_model,
+                effective_model=self.policy.effective_model(None, self.snapshots.asset_info().default_review_model),
+                model_variable=self.snapshots.asset_info().review_model_variable,
+                default_model=self.snapshots.asset_info().default_review_model,
                 snapshot_now=None,
                 snapshot_stored=loop.standard_snapshot if loop else None,
                 snapshot_drift=(),
@@ -261,27 +311,16 @@ class InspectReviewStatus:
         self, comments: list[IssueComment], identity: ReviewIdentity
     ) -> tuple[IssueComment | None, ReviewLedger | None]:
         sticky = self.codec.select_sticky_comment(comments, identity)
-        ledger = self.codec.decode_body(sticky.body) if sticky is not None else None
+        ledger = self.codec.decode_from_comments(comments, identity) if sticky is not None else None
         return sticky, ledger
 
     def _current_snapshot(
         self, pr: ReviewPr, target_repo: str
     ) -> tuple[ReviewStandardSnapshot, str, str, str]:
-        asset_info = self.assets.info()
-        model_var = asset_info.review_model_variable or self.policy.model_variable_name
-        default_model = asset_info.default_review_model
-        override = self.github.repo_variable(target_repo, model_var)
-        rules_text = self.github.file_text(target_repo, pr.base_branch, self.policy.rules_file_name)
-        if rules_text is None:
-            default_branch = self.github.default_branch(target_repo)
-            if default_branch and default_branch != pr.base_branch:
-                rules_text = self.github.file_text(
-                    target_repo, default_branch, self.policy.rules_file_name
-                )
-        snapshot = self.policy.build_snapshot(
-            asset_info.action_sha, override, default_model, rules_text
-        )
-        return snapshot, snapshot.review_model, model_var, default_model
+        info = self.snapshots.asset_info()
+        model_var = info.review_model_variable or self.policy.model_variable_name
+        snapshot = self.snapshots.read(pr, target_repo)
+        return snapshot, snapshot.review_model, model_var, info.default_review_model
 
 
 class EnsureReviewSubscription:
@@ -526,24 +565,22 @@ class AttachReviewLoop:
         assets: ReviewAssetPort,
         clock: Clock,
         sleeper: Sleeper,
+        subscription: SubscriptionServicePort,
         rules: AttachStopPolicy | None = None,
-        subscription: EnsureReviewSubscription | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
         self.secret_gate = secret_gate
-        self.assets = assets
         self.clock = clock
         self.sleeper = sleeper
         self.rules = rules or AttachStopPolicy()
-        self.subscription = subscription or EnsureReviewSubscription(
-            store, github, clock, sleeper, self.rules
-        )
+        self.snapshots = StandardSnapshotReader(github, assets, self.rules.review_policy)
+        self.subscription = subscription
 
     def execute(self, query: AttachQuery) -> AttachReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -615,7 +652,7 @@ class AttachReviewLoop:
             return reject(tuple(ctx_failures), pr=pr)
 
         try:
-            snap_now = self._current_snapshot(pr, target_repo)
+            snap_now = self.snapshots.read(pr, target_repo)
         except ReviewPortError as exc:
             return reject((f"评审标准快照只读读取失败，未接管: {exc}",), pr=pr)
 
@@ -699,19 +736,6 @@ class AttachReviewLoop:
             superseded_lines=superseded_lines,
         )
 
-    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
-        info: ReviewAssetInfo = self.assets.info()
-        model_var = info.review_model_variable or self.rules.review_policy.model_variable_name
-        override = self.github.repo_variable(target_repo, model_var)
-        rules_text = self.github.file_text(target_repo, pr.base_branch, self.rules.review_policy.rules_file_name)
-        if rules_text is None:
-            default_branch = self.github.default_branch(target_repo)
-            if default_branch and default_branch != pr.base_branch:
-                rules_text = self.github.file_text(
-                    target_repo, default_branch, self.rules.review_policy.rules_file_name
-                )
-        return self.rules.build_snapshot(info, override, rules_text)
-
     def _superseded_notes(self, old_loops: tuple[ReviewLoop, ...] | list[ReviewLoop]) -> tuple[str, ...]:
         label = self.rules.subscription_label_name
         lines: list[str] = []
@@ -774,8 +798,8 @@ class StopReviewLoop:
         git: ReviewGitPort,
         clock: Clock,
         sleeper: Sleeper,
+        codec: LedgerDecoderPort,
         rules: AttachStopPolicy | None = None,
-        codec: LedgerCodec | None = None,
     ) -> None:
         self.store = store
         self.github = github
@@ -783,11 +807,11 @@ class StopReviewLoop:
         self.clock = clock
         self.sleeper = sleeper
         self.rules = rules or AttachStopPolicy()
-        self.codec = codec or LedgerCodec()
+        self.codec = codec
 
     def execute(self, query: StopQuery) -> StopReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -909,14 +933,18 @@ class VerificationExecutor:
         files: VerificationFilePort,
         process: VerificationProcessPort,
         clock: Clock,
+        parser: VerificationDeclarationParserPort | None = None,
         policy: VerificationPolicy | None = None,
     ) -> None:
         self.files = files
         self.process = process
         self.clock = clock
+        self.parser = parser
         self.policy = policy or VerificationPolicy()
 
     def plan(self, root: Path, changed_paths: Sequence[str]) -> VerificationPlan:
+        if self.parser is None:
+            raise ReviewError("原生验证声明解析端口未注入（无法解析 Makefile/pyproject/package.json）")
         makefile = self.files.read_text(root, "Makefile")
         package_json = self.files.read_text(root, "package.json")
         pyproject = self.files.read_text(root, "pyproject.toml")
@@ -925,12 +953,8 @@ class VerificationExecutor:
             for name in self.policy.PROBE_FILES
             if self.files.read_text(root, name) is not None
         )
-        inputs = VerificationInputs(
-            makefile=makefile,
-            package_json=package_json,
-            pyproject=pyproject,
-            present_files=present,
-            changed_paths=tuple(changed_paths),
+        inputs = self.parser.build_inputs(
+            makefile, package_json, pyproject, present_files=present, changed_paths=tuple(changed_paths)
         )
         return self.policy.discover(inputs)
 
@@ -984,22 +1008,22 @@ class PrepareReviewFix:
         git: ReviewGitPort,
         assets: ReviewAssetPort,
         clock: Clock,
-        executor: VerificationExecutor,
+        executor: VerificationRunnerPort,
+        codec: LedgerDecoderPort,
         rules: ReviewFixPolicy | None = None,
-        codec: LedgerCodec | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
-        self.assets = assets
         self.clock = clock
         self.executor = executor
         self.rules = rules or ReviewFixPolicy()
-        self.codec = codec or LedgerCodec()
+        self.snapshots = StandardSnapshotReader(github, assets, self.rules.review_policy)
+        self.codec = codec
 
     def execute(self, query: PrepareQuery) -> PrepareReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -1042,7 +1066,7 @@ class PrepareReviewFix:
         checks = self.github.pr_checks(target_repo, pr.number)
         _, other_checks = review_policy.partition_checks(checks)
         classification = ledger.classify(max_nits=review_policy.max_nits) if ledger is not None else None
-        snapshot_now = self._current_snapshot(pr, target_repo)
+        snapshot_now = self.snapshots.read(pr, target_repo)
 
         branch_facts = BranchMappingFacts(
             local_branch=current_branch,
@@ -1122,18 +1146,6 @@ class PrepareReviewFix:
             notes=decision.notes,
         )
 
-    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
-        info = self.assets.info()
-        policy = self.rules.review_policy
-        model_var = info.review_model_variable or policy.model_variable_name
-        override = self.github.repo_variable(target_repo, model_var)
-        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
-        if rules_text is None:
-            default_branch = self.github.default_branch(target_repo)
-            if default_branch and default_branch != pr.base_branch:
-                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
-        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
-
 
 class VerifyReviewFix:
     """Native verification collaboration entry (`review verify`) after model edits.
@@ -1149,7 +1161,7 @@ class VerifyReviewFix:
         github: ReviewGitHubPort,
         git: ReviewGitPort,
         clock: Clock,
-        executor: VerificationExecutor,
+        executor: VerificationRunnerPort,
         rules: ReviewFixPolicy | None = None,
     ) -> None:
         self.store = store
@@ -1161,7 +1173,7 @@ class VerifyReviewFix:
 
     def execute(self, query: VerifyQuery) -> VerifyReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -1229,8 +1241,7 @@ class VerifyReviewFix:
                 failures=pre.failures,
             )
 
-        dirty = tuple(self.git.dirty_entries(root))
-        changed_paths = self.rules.verification_rules.changed_paths_from_porcelain(dirty)
+        changed_paths = tuple(self.git.dirty_paths(root))
         plan = self.executor.plan(root, changed_paths)
         records, kind = self.executor.execute(root, plan)
 
@@ -1267,8 +1278,8 @@ class WaitReviewLoop:
         clock: Clock,
         sleeper: Sleeper,
         locks: WaitLockPort,
+        codec: LedgerDecoderPort,
         policy: ReviewWaitPolicy | None = None,
-        codec: LedgerCodec | None = None,
         assets: ReviewAssetPort | None = None,
     ) -> None:
         self.store = store
@@ -1278,12 +1289,16 @@ class WaitReviewLoop:
         self.sleeper = sleeper
         self.locks = locks
         self.policy = policy or ReviewWaitPolicy()
-        self.codec = codec or LedgerCodec()
-        self.assets = assets
+        self.codec = codec
+        self.snapshots = (
+            StandardSnapshotReader(github, assets, self.policy.review_policy)
+            if assets is not None
+            else None
+        )
 
     def execute(self, query: WaitQuery) -> WaitReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -1304,6 +1319,12 @@ class WaitReviewLoop:
             return self._run_locked(loop.loop_key, query)
         finally:
             self.locks.release(lock_key)
+
+    def acquire_wait_lock(self, key: str) -> bool:
+        return self.locks.acquire(key)
+
+    def release_wait_lock(self, key: str) -> None:
+        self.locks.release(key)
 
     def _run_locked(self, loop_key: str, query: WaitQuery) -> WaitReport:
         now = self.clock.now()
@@ -1371,6 +1392,14 @@ class WaitReviewLoop:
             )
             if failed is not None:
                 return failed
+            threads, failed = self._read_with_retry(
+                loop,
+                segment_deadline,
+                "gh api graphql reviewThreads",
+                lambda: self.github.review_threads(loop.repo, loop.pr_number),
+            )
+            if failed is not None:
+                return failed
             sticky = self.codec.select_sticky_comment(comments, identity)
             ledger = self.codec.decode_from_comments(comments, identity)
 
@@ -1384,6 +1413,7 @@ class WaitReviewLoop:
                 identity,
                 now,
                 snapshot_now=self._current_snapshot(loop, pr),
+                threads=threads,
             )
             if decision.action == WaitActionKind.SILENT_EXIT:
                 if decision.persist:
@@ -1425,25 +1455,9 @@ class WaitReviewLoop:
     def _current_snapshot(
         self, loop: ReviewLoop, pr: ReviewPr
     ) -> ReviewStandardSnapshot | None:
-        if self.assets is None or loop.standard_snapshot is None:
+        if self.snapshots is None or loop.standard_snapshot is None:
             return None
-        rules = self.policy.review_policy
-        try:
-            info = self.assets.info()
-            model_var = info.review_model_variable or rules.model_variable_name
-            override = self.github.repo_variable(loop.repo, model_var)
-            rules_text = self.github.file_text(loop.repo, pr.base_branch, rules.rules_file_name)
-            if rules_text is None:
-                default_branch = self.github.default_branch(loop.repo)
-                if default_branch and default_branch != pr.base_branch:
-                    rules_text = self.github.file_text(
-                        loop.repo, default_branch, rules.rules_file_name
-                    )
-            return rules.build_snapshot(
-                info.action_sha, override, info.default_review_model, rules_text
-            )
-        except (ReviewPortError, OSError):
-            return None
+        return self.snapshots.read_or_none(pr, loop.repo)
 
     def _read_with_retry(
         self,
@@ -1589,24 +1603,26 @@ class PublishReviewFix:
         git: ReviewPublishGitPort,
         assets: ReviewAssetPort,
         clock: Clock,
-        executor: VerificationExecutor,
+        executor: VerificationRunnerPort,
         gate: PublishGatePort,
+        codec: LedgerDecoderPort,
         waiter: BoundedWaitPort | None = None,
         rules: ReviewPublishPolicy | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
-        self.assets = assets
         self.clock = clock
         self.executor = executor
         self.gate = gate
         self.waiter = waiter
         self.rules = rules or ReviewPublishPolicy()
+        self.codec = codec
+        self.snapshots = StandardSnapshotReader(github, assets, self.rules.review_policy)
 
     def execute(self, query: PublishQuery) -> PublishReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -1615,7 +1631,7 @@ class PublishReviewFix:
         if not session_id:
             raise ReviewUsageError("缺少根 session_id：请传 --session-id 或在 Claude 会话环境变量下执行")
 
-        policy = self.rules.fix_rules.review_policy
+        policy = self.rules.review_policy
         origin_repo = policy.resolve_repo(self.git.remote_urls(root))
         snap = self.store.snapshot()
         current_branch = self.git.current_branch(root)
@@ -1666,7 +1682,7 @@ class PublishReviewFix:
             and same_workspace
             and bool(current_branch)
             and current_branch in recorded_branches
-            and self.rules.fix_rules.attach_rules.branch_mapping_rejection(pr, branch_facts) is None
+            and self.rules.branch_mapping_rejection(pr, branch_facts) is None
             and bool(norm_files)
             and not norm_errors
             and files_in_repo
@@ -1691,12 +1707,12 @@ class PublishReviewFix:
         identity = self.github.review_identity(target_repo)
         comments = self.github.issue_comments(target_repo, pr.number)
         threads = self.github.review_threads(target_repo, pr.number)
-        human_signals = self.rules.fix_rules.human_rules.assess(
+        human_signals = self.rules.assess_human_signals(
             pr.reviews, threads, comments, pr.review_decision, identity
         )
-        ledger = LedgerCodec().decode_from_comments(comments, identity)
+        ledger = self.codec.decode_from_comments(comments, identity)
         plan = self.executor.plan(root, norm_files if norm_files else ())
-        snapshot_now = self._current_snapshot(pr, target_repo)
+        snapshot_now = self.snapshots.read(pr, target_repo)
         decision = self.rules.evaluate_publish(
             PublishGateFacts(
                 loop=loop,
@@ -1779,7 +1795,7 @@ class PublishReviewFix:
         run_plan = self.executor.plan(root, files)
         records, kind = self.executor.execute(root, run_plan)
         if kind != VerificationOutcomeKind.PASSED:
-            pause_reason, v_failures, _notes = self.rules.fix_rules.evaluate_verification_outcome(kind, records)
+            pause_reason, v_failures, _notes = self.rules.evaluate_verification_outcome(kind, records)
             reason = pause_reason or PauseReason.VERIFICATION_FAILED
             loop.pause(reason, now)
             self.store.save_loop(loop)
@@ -2015,7 +2031,7 @@ class PublishReviewFix:
         finished = loop.finish_fixing(
             new_head,
             now_after,
-            wait_budget_seconds=int(self.rules.fix_rules.review_policy.wait_budget_seconds),
+            wait_budget_seconds=int(self.rules.review_policy.wait_budget_seconds),
         )
         if not finished:
             return PublishReport(
@@ -2068,18 +2084,6 @@ class PublishReviewFix:
             notes=tuple(notes),
         )
 
-    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
-        info = self.assets.info()
-        policy = self.rules.fix_rules.review_policy
-        model_var = info.review_model_variable or policy.model_variable_name
-        override = self.github.repo_variable(target_repo, model_var)
-        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
-        if rules_text is None:
-            default_branch = self.github.default_branch(target_repo)
-            if default_branch and default_branch != pr.base_branch:
-                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
-        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
-
 
 class AutoRegisterReviewLoop:
     """Auto-detect `gh pr create` registration orchestrating cross-check, slot, subscription, and wait."""
@@ -2093,25 +2097,21 @@ class AutoRegisterReviewLoop:
         assets: ReviewAssetPort,
         clock: Clock,
         sleeper: Sleeper,
-        locks: WaitLockPort,
+        subscription: SubscriptionServicePort,
+        waiter: BoundedWaitPort,
+        codec: LedgerDecoderPort,
         policy: AutoDetectPolicy | None = None,
-        subscription: EnsureReviewSubscription | None = None,
-        waiter: WaitReviewLoop | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
         self.secret_gate = secret_gate
-        self.assets = assets
         self.clock = clock
-        self.locks = locks
         self.policy = policy or AutoDetectPolicy()
-        self.subscription = subscription or EnsureReviewSubscription(
-            store, github, clock, sleeper, self.policy.attach_rules
-        )
-        self.waiter = waiter or WaitReviewLoop(
-            store, github, git, clock, sleeper, locks, self.policy.wait_policy, assets=assets
-        )
+        self.snapshots = StandardSnapshotReader(github, assets, self.policy.review_policy)
+        self.subscription = subscription
+        self.waiter = waiter
+        self.codec = codec
 
     def execute(self, query: AutoRegisterQuery) -> AutoRegisterReport:
         session_id = query.session_id.strip()
@@ -2137,12 +2137,12 @@ class AutoRegisterReviewLoop:
         origin_entries: list[tuple[Path, str]] = []
         try:
             for candidate_start in start_candidates:
-                if not candidate_start.is_dir():
+                if not self.git.is_dir(candidate_start):
                     continue
                 root = self.git.top_level(candidate_start)
                 if root is None or any(r == root for r, _ in origin_entries):
                     continue
-                origin_repo = self.policy.attach_rules.resolve_repo(self.git.remote_urls(root))
+                origin_repo = self.policy.resolve_repo(self.git.remote_urls(root))
                 if origin_repo:
                     origin_entries.append((root, origin_repo))
         except ReviewPortError:
@@ -2167,7 +2167,7 @@ class AutoRegisterReviewLoop:
 
         reg_key = f"{session_id}#pr-auto-register"
         try:
-            acquired = self.locks.acquire(reg_key)
+            acquired = self.waiter.acquire_wait_lock(reg_key)
         except ReviewPortError:
             return AutoRegisterReport(exit_code=0)
         if not acquired:
@@ -2175,7 +2175,7 @@ class AutoRegisterReviewLoop:
         try:
             report = self._register_locked(query, session_id, matched_roots, url_repo, url_number)
         finally:
-            self.locks.release(reg_key)
+            self.waiter.release_wait_lock(reg_key)
 
         if report.start_wait and report.exit_code == 0:
             try:
@@ -2314,7 +2314,7 @@ class AutoRegisterReviewLoop:
 
         now = self.clock.now()
         local_branch = current_branch or pr.head_branch
-        snapshot = self._snapshot_or_none(pr, url_repo)
+        snapshot = self.snapshots.read_or_none(pr, url_repo)
         loop = ReviewLoop.for_attach(
             session_id, url_repo, str(root), pr, local_branch, now, snapshot, query.agent_id.strip()
         )
@@ -2423,30 +2423,15 @@ class AutoRegisterReviewLoop:
             checks = self.github.pr_checks(loop.repo, loop.pr_number)
             identity = self.github.review_identity(loop.repo)
             comments = self.github.issue_comments(loop.repo, loop.pr_number)
-            ledger = LedgerCodec().decode_from_comments(comments, identity)
+            ledger = self.codec.decode_from_comments(comments, identity)
             threads = self.github.review_threads(loop.repo, loop.pr_number)
-            activity = self.policy.wait_policy.review_policy.activity_overview(pr.reviews, threads, identity)
-            return self.policy.wait_policy.merge_overview_summary(pr, ledger, checks, activity)
+            activity = self.policy.activity_overview(pr.reviews, threads, identity)
+            return self.policy.merge_overview_summary(pr, ledger, checks, activity)
         except (ReviewError, OSError):
             return [
                 f"AI 评审收敛概况: 暂停时未读取最新 Ledger（本地游标 round={loop.cursor_round}）",
                 "PR 可合并概况: 暂停详情见上（普通 CI 失败与人工意见仅列出、不自动修复）",
             ]
-
-    def _snapshot_or_none(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot | None:
-        try:
-            info: ReviewAssetInfo = self.assets.info()
-            rules = self.policy.attach_rules.review_policy
-            model_var = info.review_model_variable or rules.model_variable_name
-            override = self.github.repo_variable(target_repo, model_var)
-            rules_text = self.github.file_text(target_repo, pr.base_branch, rules.rules_file_name)
-            if rules_text is None:
-                default_branch = self.github.default_branch(target_repo)
-                if default_branch and default_branch != pr.base_branch:
-                    rules_text = self.github.file_text(target_repo, default_branch, rules.rules_file_name)
-            return self.policy.attach_rules.build_snapshot(info, override, rules_text)
-        except (ReviewError, OSError):
-            return None
 
 
 class ResumeReviewLoop:
@@ -2461,22 +2446,24 @@ class ResumeReviewLoop:
         assets: ReviewAssetPort,
         clock: Clock,
         sleeper: Sleeper,
-        subscription: EnsureReviewSubscription | None = None,
+        subscription: SubscriptionServicePort,
+        codec: LedgerDecoderPort,
         policy: ResumePolicy | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
         self.secret_gate = secret_gate
-        self.assets = assets
         self.clock = clock
         self.sleeper = sleeper
-        self.subscription = subscription or EnsureReviewSubscription(store, github, clock, sleeper)
         self.policy = policy or ResumePolicy()
+        self.subscription = subscription
+        self.codec = codec
+        self.snapshots = StandardSnapshotReader(github, assets, self.policy.review_policy)
 
     def execute(self, query: ResumeQuery) -> ResumeReport:
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
         root = self.git.top_level(start)
         if root is None:
@@ -2503,12 +2490,13 @@ class ResumeReviewLoop:
         auth_error = ""
         permission_error = ""
         viewer_role = ""
+        viewer_login = ""
         identity = ReviewIdentity(viewer_login="", bot_login=DEFAULT_BOT_LOGIN)
         try:
             auth_identity = self.github.check_auth()
-            identity = ReviewIdentity(viewer_login=auth_identity.viewer_login, bot_login=identity.bot_login)
+            viewer_login = auth_identity.viewer_login
             try:
-                viewer_role = self.github.viewer_permission(target_repo, identity.viewer_login)
+                viewer_role = self.github.viewer_permission(target_repo, viewer_login)
             except ReviewPortError as exc:
                 permission_error = str(exc)
         except ReviewPortError as exc:
@@ -2525,10 +2513,9 @@ class ResumeReviewLoop:
         comments: list[IssueComment] = []
         comments_error = ""
         try:
-            bot_identity = self.github.review_identity(target_repo)
-            identity = ReviewIdentity(viewer_login=identity.viewer_login, bot_login=bot_identity.bot_login)
+            identity = self.github.review_identity(target_repo)
             comments = self.github.issue_comments(target_repo, loop.pr_number)
-            ledger = self.policy.codec.decode_from_comments(comments, identity)
+            ledger = self.codec.decode_from_comments(comments, identity)
         except ReviewPortError as exc:
             comments_error = str(exc)
 
@@ -2550,7 +2537,7 @@ class ResumeReviewLoop:
         snapshot_error = ""
         if pr is not None:
             try:
-                snapshot_now = self._current_snapshot(pr, target_repo)
+                snapshot_now = self.snapshots.read(pr, target_repo)
             except ReviewPortError as exc:
                 snapshot_error = str(exc)
 
@@ -2670,7 +2657,7 @@ class ResumeReviewLoop:
                 self.github.post_comment(loop.repo, loop.pr_number, REVIEW_COMMAND)
                 review_comment_sent = True
             except ReviewPortError as exc:
-                denied = self.subscription.rules.is_permission_denied_error(exc)
+                denied = self.policy.is_permission_denied_error(exc)
                 loop.pause(PauseReason.COMMAND_PERMISSION_DENIED if denied else PauseReason.NETWORK_ERROR, self.clock.now())
                 self.store.save_batch((loop,))
                 return ResumeReport(
@@ -2747,19 +2734,7 @@ class ResumeReviewLoop:
         self, loop: ReviewLoop, identity: ReviewIdentity
     ) -> tuple[list[IssueComment], ReviewLedger | None]:
         comments = self.github.issue_comments(loop.repo, loop.pr_number)
-        return comments, self.policy.codec.decode_from_comments(comments, identity)
-
-    def _current_snapshot(self, pr: ReviewPr, target_repo: str) -> ReviewStandardSnapshot:
-        info: ReviewAssetInfo = self.assets.info()
-        policy = self.policy.review_policy
-        model_var = info.review_model_variable or policy.model_variable_name
-        override = self.github.repo_variable(target_repo, model_var)
-        rules_text = self.github.file_text(target_repo, pr.base_branch, policy.rules_file_name)
-        if rules_text is None:
-            default_branch = self.github.default_branch(target_repo)
-            if default_branch and default_branch != pr.base_branch:
-                rules_text = self.github.file_text(target_repo, default_branch, policy.rules_file_name)
-        return policy.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
+        return comments, self.codec.decode_from_comments(comments, identity)
 
 
 class EndSessionReviewLoops:
@@ -2825,26 +2800,28 @@ class ReconcileReviewLoop:
         secret_gate: SecretGatePort,
         assets: ReviewAssetPort,
         clock: Clock,
-        subscription: EnsureReviewSubscription,
-        waiter: WaitReviewLoop,
+        subscription: SubscriptionServicePort,
+        waiter: BoundedWaitPort,
+        codec: LedgerDecoderPort,
         policy: ReviewLifecyclePolicy | None = None,
     ) -> None:
         self.store = store
         self.github = github
         self.git = git
         self.secret_gate = secret_gate
-        self.assets = assets
         self.clock = clock
         self.subscription = subscription
         self.waiter = waiter
+        self.codec = codec
         self.policy = policy or ReviewLifecyclePolicy()
+        self.snapshots = StandardSnapshotReader(github, assets, self.policy.review_policy)
 
     def execute(self, query: ReconcileQuery) -> ReconcileReport:
         session_id = (query.session_id or "").strip()
         if not session_id:
             return ReconcileReport(exit_code=0)
         start = query.start.expanduser().resolve()
-        if not start.is_dir():
+        if not self.git.is_dir(start):
             if query.explicit:
                 raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
             return ReconcileReport(exit_code=0)
@@ -2865,7 +2842,7 @@ class ReconcileReviewLoop:
 
         lock_key = f"{session_id}#lifecycle-reconcile"
         try:
-            acquired = self.waiter.locks.acquire(lock_key)
+            acquired = self.waiter.acquire_wait_lock(lock_key)
         except ReviewPortError:
             return ReconcileReport(exit_code=0)
         if not acquired:
@@ -2876,7 +2853,7 @@ class ReconcileReviewLoop:
             return ReconcileReport(exit_code=0)
         finally:
             try:
-                self.waiter.locks.release(lock_key)
+                self.waiter.release_wait_lock(lock_key)
             except Exception:
                 pass
 
@@ -3050,12 +3027,12 @@ class ReconcileReviewLoop:
         try:
             identity = self.github.review_identity(loop.repo)
             comments = self.github.issue_comments(loop.repo, loop.pr_number)
-            ledger = self.policy.codec.decode_from_comments(comments, identity)
+            ledger = self.codec.decode_from_comments(comments, identity)
             remote_stop_present = self.policy.wait_rules.find_remote_stop_comment(loop, comments, identity) is not None
         except ReviewPortError:
             return ReconcileReport(exit_code=0, action="read-failed")
 
-        snapshot_now = self._snapshot_now(loop.repo, pr)
+        snapshot_now = self.snapshots.read_or_none(pr, loop.repo)
         local_head = self.git.head_sha(root)
         branch_facts = BranchMappingFacts(
             local_branch=current_branch,
@@ -3064,7 +3041,7 @@ class ReconcileReviewLoop:
             upstream_merge_ref=self.git.branch_merge_ref(root, current_branch) if current_branch else None,
             remote_tracking_sha=self.git.remote_tracking_sha(root, pr.head_branch) if pr.head_branch else None,
         )
-        mapping_error = self.policy.attach_rules.branch_mapping_rejection(pr, branch_facts)
+        mapping_error = self.policy.branch_mapping_rejection(pr, branch_facts)
         reasons = self.policy.session_resume_rejections(
             loop=loop,
             root=root,
@@ -3143,21 +3120,6 @@ class ReconcileReviewLoop:
             pr_number=after.pr_number,
             pause_reason=after.pause_reason,
         )
-
-    def _snapshot_now(self, repo: str, pr: ReviewPr) -> ReviewStandardSnapshot | None:
-        rules = self.policy.review_policy
-        try:
-            info = self.assets.info()
-            model_var = info.review_model_variable or rules.model_variable_name
-            override = self.github.repo_variable(repo, model_var)
-            rules_text = self.github.file_text(repo, pr.base_branch, rules.rules_file_name)
-            if rules_text is None:
-                default_branch = self.github.default_branch(repo)
-                if default_branch and default_branch != pr.base_branch:
-                    rules_text = self.github.file_text(repo, default_branch, rules.rules_file_name)
-            return rules.build_snapshot(info.action_sha, override, info.default_review_model, rules_text)
-        except (ReviewPortError, OSError):
-            return None
 
     def _kept_report(self, loop: ReviewLoop, query: ReconcileQuery, detail: str) -> ReconcileReport:
         lines = (
