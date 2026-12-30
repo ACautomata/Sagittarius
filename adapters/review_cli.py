@@ -13,7 +13,7 @@ from adapters.process import SubprocessRunner
 from adapters.review_github import GhReviewGateway
 from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
-from adapters.review_store import FileLoopStateStore
+from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.secret_gate import FileSecretGateStore
 from review.model import (
     AttachQuery,
@@ -22,12 +22,14 @@ from review.model import (
     ReviewPortError,
     ReviewPortErrorKind,
     ReviewUsageError,
+    ReviewWaitPolicy,
     SecretRedactor,
     StatusQuery,
     StopQuery,
+    WaitQuery,
 )
-from review.repository import Clock, Sleeper
-from review.use_case import AttachReviewLoop, InspectReviewStatus, StopReviewLoop
+from review.repository import Clock, LoopStateStore, Sleeper, WaitLockPort
+from review.use_case import AttachReviewLoop, InspectReviewStatus, StopReviewLoop, WaitReviewLoop
 
 
 class SystemClock:
@@ -53,11 +55,17 @@ class ReviewCli:
         clock: Clock | None = None,
         sleeper: Sleeper | None = None,
         rules: AttachStopPolicy | None = None,
+        store: LoopStateStore | None = None,
+        wait_lock: WaitLockPort | None = None,
+        wait_policy: ReviewWaitPolicy | None = None,
     ) -> None:
         self.asset_catalog = asset_catalog
         self.clock = clock or SystemClock()
         self.sleeper = sleeper or TimeSleeper()
         self.rules = rules or AttachStopPolicy()
+        self.store = store
+        self.wait_lock = wait_lock
+        self.wait_policy = wait_policy
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
         parser.description = (
@@ -134,6 +142,37 @@ class ReviewCli:
             help="root session id owning the loop (default: session env var)",
         )
 
+        wait_parser = sub.add_parser(
+            "wait",
+            help=(
+                "Bounded single-flight review wait (<=540s per segment, 10->20->30s backoff). "
+                "Exit 2 ONLY for wake events (open Important / converged / escalated / first notifiable pause / segment rewait); "
+                "all non-wake exits are silent exit 0."
+            ),
+        )
+        wait_parser.add_argument(
+            "selector",
+            nargs="?",
+            default=None,
+            help="PR URL or positive PR number (default: loop owned by --session-id)",
+        )
+        wait_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        wait_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+        wait_parser.add_argument(
+            "--wait-generation",
+            type=int,
+            default=None,
+            help="expected wait_generation handoff fence for exact segment continuation",
+        )
+
     def execute(self, args: argparse.Namespace) -> int:
         verb = getattr(args, "review_command", None)
         if verb == "status":
@@ -142,6 +181,8 @@ class ReviewCli:
             return self.run_attach(args)
         if verb == "stop":
             return self.run_stop(args)
+        if verb == "wait":
+            return self.run_wait(args)
         return 2
 
     @staticmethod
@@ -264,4 +305,40 @@ class ReviewCli:
 
         redactor = SecretRedactor()
         print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        return report.exit_code
+
+    def run_wait(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = SubprocessRunner()
+        use_case = WaitReviewLoop(
+            store=self.store if self.store is not None else FileLoopStateStore.from_environment(),
+            github=GhReviewGateway(runner, cwd=start),
+            git=LocalReviewGit(runner),
+            clock=self.clock,
+            sleeper=self.sleeper,
+            locks=self.wait_lock if self.wait_lock is not None else FileWaitLockStore.from_environment(),
+            policy=self.wait_policy,
+        )
+        try:
+            report = use_case.execute(
+                WaitQuery(
+                    start=start,
+                    selector=getattr(args, "selector", None),
+                    session_id=session_id,
+                    wait_generation=getattr(args, "wait_generation", None),
+                )
+            )
+        except (ReviewUsageError, ReviewPortError, ReviewError, OSError) as exc:
+            redactor = SecretRedactor()
+            print(f"review wait 未进入唤醒（本地/参数/远端只读错误，非 exit 2 唤醒信号）: {redactor.redact(str(exc))}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        out_text = report.format_stdout()
+        if out_text:
+            print("\n".join(redactor.redact(line) for line in out_text.splitlines()))
+        err_text = report.format_stderr()
+        if err_text and report.exit_code == 2:
+            print("\n".join(redactor.redact(line) for line in err_text.splitlines()), file=sys.stderr)
         return report.exit_code

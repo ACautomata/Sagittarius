@@ -49,6 +49,14 @@ class Sleeper(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
+class WaitLockPort(Protocol):
+    """Non-blocking per-(session_id, PR) single-flight lock port for bounded waiters."""
+
+    def acquire(self, key: str) -> bool: ...
+
+    def release(self, key: str) -> None: ...
+
+
 class ReviewGitHubPort(Protocol):
     """GitHub review/PR gateway; status only calls read methods, attach/stop use explicit writes."""
 

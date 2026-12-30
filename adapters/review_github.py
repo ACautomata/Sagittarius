@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -298,16 +299,33 @@ class GhReviewGateway:
     def _error(self, operation: str, result: CommandResult) -> ReviewPortError:
         stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else str(result.stderr)
         lowered = stderr.lower()
-        status: int | None = None
-        if "http 404" in lowered or "not found" in lowered or "could not resolve" in lowered:
-            status = 404
-            detail = f"{operation}: 目标 PR 或资源不存在（{stderr.strip()[:200]}）"
-            return ReviewPortError(operation, detail, status_code=status)
-        if "http 401" in lowered or "bad credentials" in lowered or "authentication" in lowered or "not logged in" in lowered:
-            status = 401
-        elif "http 403" in lowered or "resource not accessible" in lowered:
-            status = 403
-        return ReviewPortError(operation, stderr.strip()[:400] or f"exit code {result.returncode}", status_code=status)
+        detail_text = stderr.strip()[:400] or f"exit code {result.returncode}"
+        http_match = re.search(r"http\s*(\d{3})", lowered)
+        if http_match:
+            code = int(http_match.group(1))
+            if code == 404:
+                return ReviewPortError(operation, f"{operation}: 目标 PR 或资源不存在（{stderr.strip()[:200]}）", status_code=404)
+            return ReviewPortError(operation, detail_text, status_code=code)
+        if result.returncode == 124 or "timed out" in lowered or "timeout" in lowered or "deadline exceeded" in lowered:
+            return ReviewPortError(operation, detail_text, status_code=408, kind=ReviewPortErrorKind.TRANSIENT)
+        transient_phrases = (
+            "connection reset",
+            "connection closed",
+            "connection refused",
+            "broken pipe",
+            "network is unreachable",
+            "could not resolve host",
+            "tls handshake",
+        )
+        if any(phrase in lowered for phrase in transient_phrases):
+            return ReviewPortError(operation, detail_text, kind=ReviewPortErrorKind.TRANSIENT)
+        if "not found" in lowered or "could not resolve to" in lowered:
+            return ReviewPortError(operation, f"{operation}: 目标 PR 或资源不存在（{stderr.strip()[:200]}）", status_code=404)
+        if "bad credentials" in lowered or "authentication" in lowered or "not logged in" in lowered:
+            return ReviewPortError(operation, detail_text, status_code=401)
+        if "resource not accessible" in lowered:
+            return ReviewPortError(operation, detail_text, status_code=403)
+        return ReviewPortError(operation, detail_text, status_code=None)
 
     @staticmethod
     def _review_summary(item: dict[str, Any]) -> ReviewSummary:
