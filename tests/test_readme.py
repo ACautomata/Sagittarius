@@ -93,11 +93,21 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "`description`",
             "`prompt`",
             "`model`",
-            "`read_only`",
-            "`merger`",
-            "`implementer`",
+            "capability-based",
+            "read-only whitelist",
+            "write-capable",
+            "`Bash` counts as write",
+            "`disallowedTools`",
+            "`Read`",
+            "`NotebookEdit`",
+            "unknown custom subagent types",
+            ".claude/agents",
+            "plugins/cache",
+            "`installed_plugins.json`",
+            "`memory: user|project|local`",
+            "namespace",
             "isolation=\"worktree\"",
-            "integration worktree",
+            "`remote`",
             "fail-open",
             "permissionDecision",
             "permissionDecisionReason",
@@ -109,6 +119,9 @@ class ReadmeDocumentationTest(unittest.TestCase):
         ):
             self.assertIn(phrase, self.text, phrase)
         self.assertIn("does not write `CLAUDE_PLUGIN_DATA`", self.text)
+        for banned in ("RoleCategory", "`read_only`", "`merger`", "`implementer`"):
+            section = self.text.split("### Agent isolation gate", 1)[1].split("\n---", 1)[0]
+            self.assertNotIn(banned, section)
 
     def test_ai_review_secret_gate_readonly_and_supply_chain_risk_docs(self) -> None:
         for phrase in (

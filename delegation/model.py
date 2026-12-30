@@ -1,52 +1,73 @@
-"""Domain rules for deterministic Agent delegation isolation admission."""
+"""Domain rules for capability-based Agent delegation isolation admission."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Mapping
+from fnmatch import fnmatchcase
+from typing import Any, Mapping, Protocol
 
-_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+READ_ONLY_TOOLS = frozenset(
+    {
+        "Read",
+        "Glob",
+        "Grep",
+        "LS",
+        "WebSearch",
+        "WebFetch",
+        "TodoWrite",
+        "AskUserQuestion",
+        "ToolSearch",
+        "ListAgents",
+        "ListMcpResourcesTool",
+        "ReadMcpResourceDirTool",
+        "ReadMcpResourceTool",
+    }
+)
 
-READ_ONLY_IDENTIFIERS = frozenset(
-    {"explore", "plan", "research", "code review", "claude code guide"}
+WORKTREE_ISOLATION_DENY_REASON = (
+    "Sagittarius delegation gate: write-capable subagents must run in a native "
+    'isolated git worktree. Retry with isolation="worktree" set to the exact '
+    'string "worktree". Only subagents proven to use solely known read-only tools '
+    "may omit isolation; remote isolation is not supported for write-capable "
+    "subagents."
 )
 
 
-class RoleCategory(StrEnum):
-    """Role categories used for Agent isolation admission."""
+@dataclass(frozen=True)
+class AgentDefinition:
+    """Pure tool capability description for a resolved Agent definition."""
 
-    READ_ONLY = "read_only"
-    MERGER = "merger"
-    IMPLEMENTER = "implementer"
+    tools: tuple[str, ...] | None = None
+    disallowed_tools: tuple[str, ...] = ()
+    extra_tools: tuple[str, ...] = ()
 
+    def is_read_only(self) -> bool:
+        if self.tools is None:
+            return False
+        candidates = [*self.tools, *self.extra_tools]
+        remaining = [
+            tool
+            for tool in candidates
+            if isinstance(tool, str) and not self.is_disallowed(tool)
+        ]
+        return all(self.base_tool_name(tool) in READ_ONLY_TOOLS for tool in remaining)
 
-SIGNAL_TOKENS: dict[RoleCategory, tuple[frozenset[str], tuple[tuple[str, ...], ...]]] = {
-    RoleCategory.READ_ONLY: (
-        frozenset({"explore", "plan", "research"}),
-        (("code", "review"), ("claude", "code", "guide")),
-    ),
-    RoleCategory.MERGER: (
-        frozenset({"merge", "merger"}),
-        (),
-    ),
-    RoleCategory.IMPLEMENTER: (
-        frozenset(
-            {
-                "implement",
-                "implementer",
-                "feature",
-                "refactor",
-                "refactoring",
-                "bugfix",
-                "perf",
-            }
-        ),
-        (("bug", "fix"), ("perf", "issue")),
-    ),
-}
+    def base_tool_name(self, entry: str) -> str:
+        return entry.split("(", 1)[0].strip()
+
+    def is_disallowed(self, tool: str) -> bool:
+        base = self.base_tool_name(tool)
+        for entry in self.disallowed_tools:
+            if not isinstance(entry, str):
+                continue
+            pattern = self.base_tool_name(entry)
+            if not pattern:
+                continue
+            if pattern.endswith("*") and fnmatchcase(base, pattern):
+                return True
+            if base == pattern:
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -54,107 +75,40 @@ class DelegationDecision:
     """Pure admission decision for an Agent tool call."""
 
     allowed: bool
-    category: RoleCategory
     reason: str
 
 
-class AgentRoleClassifier:
-    """Normalizes structured role fields and classifies delegation roles."""
+@dataclass(frozen=True)
+class AgentHookRequest:
+    """Decoded Agent PreToolUse request context."""
 
-    def classify(self, tool_input: Mapping[str, Any]) -> RoleCategory:
-        raw_role = tool_input.get("subagent_type")
-        if isinstance(raw_role, str):
-            normalized_role = " ".join(self.normalize_tokens(raw_role))
-            if normalized_role in READ_ONLY_IDENTIFIERS:
-                return RoleCategory.READ_ONLY
-        hits: set[RoleCategory] = set()
-        for field in ("subagent_type", "name", "description"):
-            hits.update(self.signals_in(self.normalize_tokens(tool_input.get(field))))
-        if hits == {RoleCategory.READ_ONLY}:
-            return RoleCategory.READ_ONLY
-        if hits == {RoleCategory.MERGER}:
-            return RoleCategory.MERGER
-        return RoleCategory.IMPLEMENTER
+    tool_input: Mapping[str, Any]
+    cwd: object = None
 
-    def normalize_tokens(self, value: object) -> tuple[str, ...]:
-        if not isinstance(value, str):
-            return ()
-        spaced = _CAMEL_BOUNDARY.sub(r"\1 \2", value).lower()
-        cleaned = _NON_ALNUM.sub(" ", spaced).strip()
-        return tuple(cleaned.split()) if cleaned else ()
 
-    def signals_in(self, tokens: tuple[str, ...]) -> set[RoleCategory]:
-        found: set[RoleCategory] = set()
-        for category, (singles, phrases) in SIGNAL_TOKENS.items():
-            if any(token in singles for token in tokens):
-                found.add(category)
-                continue
-            if any(self.has_phrase(tokens, phrase) for phrase in phrases):
-                found.add(category)
-        return found
+class AgentDefinitionResolver(Protocol):
+    """Port for resolving an Agent definition from read-only local sources."""
 
-    def has_phrase(
-        self, tokens: tuple[str, ...], phrase: tuple[str, ...]
-    ) -> bool:
-        span = len(phrase)
-        if span == 0 or span > len(tokens):
-            return False
-        return any(
-            tokens[index : index + span] == phrase
-            for index in range(len(tokens) - span + 1)
-        )
+    def resolve(self, subagent_type: object, cwd: object) -> AgentDefinition | None: ...
+
+
+class IsolationAdmission(Protocol):
+    """Port for capability-based isolation admission decisions."""
+
+    def evaluate(
+        self, tool_input: Mapping[str, Any], definition: AgentDefinition | None
+    ) -> DelegationDecision: ...
 
 
 class IsolationAdmissionPolicy:
-    """Owns per-category isolation admission rules and fixed deny reasons."""
+    """Owns capability-based worktree admission and the fixed deny reason."""
 
     def evaluate(
-        self, category: RoleCategory, tool_input: Mapping[str, Any]
+        self, tool_input: Mapping[str, Any], definition: AgentDefinition | None
     ) -> DelegationDecision:
-        if category == RoleCategory.READ_ONLY:
-            return DelegationDecision(True, category, "")
-        has_key = "isolation" in tool_input
-        value = tool_input["isolation"] if has_key else None
-        is_worktree = isinstance(value, str) and value == "worktree"
-        if category == RoleCategory.MERGER:
-            if not has_key or is_worktree:
-                return DelegationDecision(True, category, "")
-            return DelegationDecision(
-                False, category, self.merger_reason(value == "remote")
-            )
-        if is_worktree:
-            return DelegationDecision(True, category, "")
-        return DelegationDecision(False, category, self.implementer_reason(category))
-
-    def implementer_reason(self, category: RoleCategory) -> str:
-        return (
-            f'Sagittarius delegation gate (role: {category.value}): implementer '
-            'subagents must run in a native isolated git worktree. Retry with '
-            'isolation="worktree" set to the exact string "worktree".'
-        )
-
-    def merger_reason(self, is_remote: bool) -> str:
-        detail = (
-            'remote isolation ("remote") is not supported for merger roles. Omit '
-            'isolation to use the current integration worktree, or pass isolation="worktree".'
-            if is_remote
-            else (
-                "Omit isolation to use the current integration worktree, or pass "
-                'isolation="worktree".'
-            )
-        )
-        return f"Sagittarius delegation gate (role: merger): {detail}"
-
-
-class DelegationGate:
-    """Composes role classification and isolation admission for Agent calls."""
-
-    def __init__(
-        self, classifier: AgentRoleClassifier, admission: IsolationAdmissionPolicy
-    ) -> None:
-        self.classifier = classifier
-        self.admission = admission
-
-    def evaluate(self, tool_input: Mapping[str, Any]) -> DelegationDecision:
-        category = self.classifier.classify(tool_input)
-        return self.admission.evaluate(category, tool_input)
+        if definition is not None and definition.is_read_only():
+            return DelegationDecision(True, "")
+        value = tool_input.get("isolation")
+        if isinstance(value, str) and value == "worktree":
+            return DelegationDecision(True, "")
+        return DelegationDecision(False, WORKTREE_ISOLATION_DENY_REASON)

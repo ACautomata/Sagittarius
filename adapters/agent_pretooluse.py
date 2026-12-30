@@ -6,18 +6,24 @@ import json
 import sys
 from typing import Any, Mapping, Protocol
 
+from adapters.agent_definitions import (
+    DEFAULT_MANAGED_AGENTS_DIR,
+    LocalAgentDefinitionResolver,
+)
 from delegation.model import (
-    AgentRoleClassifier,
+    AgentDefinitionResolver,
+    AgentHookRequest,
     DelegationDecision,
-    DelegationGate,
+    IsolationAdmission,
     IsolationAdmissionPolicy,
+    WORKTREE_ISOLATION_DENY_REASON,
 )
 
 
 class AgentGateCodec(Protocol):
     """Narrow codec port for Agent PreToolUse stdin decoding and deny encoding."""
 
-    def decode_agent_input(self, raw: str) -> Mapping[str, Any] | None: ...
+    def decode_request(self, raw: str) -> AgentHookRequest | None: ...
 
     def deny_text(self, reason: str) -> str: ...
 
@@ -25,7 +31,7 @@ class AgentGateCodec(Protocol):
 class AgentGateJsonCodec:
     """JSON codec for the Agent PreToolUse hook transport boundary."""
 
-    def decode_agent_input(self, raw: str) -> Mapping[str, Any] | None:
+    def decode_request(self, raw: str) -> AgentHookRequest | None:
         try:
             payload = json.loads(raw) if raw.strip() else None
         except ValueError:
@@ -35,7 +41,7 @@ class AgentGateJsonCodec:
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict):
             return None
-        return tool_input
+        return AgentHookRequest(tool_input=tool_input, cwd=payload.get("cwd"))
 
     def deny_text(self, reason: str) -> str:
         payload = {
@@ -51,17 +57,31 @@ class AgentGateJsonCodec:
 
 
 class AgentPreToolUseHook:
-    """Runs deterministic Agent isolation admission against raw hook stdin."""
+    """Runs deterministic capability-based Agent isolation admission on raw stdin."""
 
-    def __init__(self, gate: DelegationGate, codec: AgentGateCodec) -> None:
-        self.gate = gate
+    def __init__(
+        self,
+        admission: IsolationAdmission,
+        resolver: AgentDefinitionResolver,
+        codec: AgentGateCodec,
+    ) -> None:
+        self.admission = admission
+        self.resolver = resolver
         self.codec = codec
 
     def run(self, raw_stdin: str) -> str:
-        tool_input = self.codec.decode_agent_input(raw_stdin)
-        if tool_input is None:
+        request = self.codec.decode_request(raw_stdin)
+        if request is None:
             return ""
-        decision: DelegationDecision = self.gate.evaluate(tool_input)
+        try:
+            definition = self.resolver.resolve(
+                request.tool_input.get("subagent_type"), request.cwd
+            )
+        except Exception:
+            definition = None
+        decision: DelegationDecision = self.admission.evaluate(
+            request.tool_input, definition
+        )
         if decision.allowed:
             return ""
         return self.codec.deny_text(decision.reason)
@@ -70,13 +90,22 @@ class AgentPreToolUseHook:
 def main(argv: list[str] | None = None) -> int:
     del argv
     try:
-        gate = DelegationGate(AgentRoleClassifier(), IsolationAdmissionPolicy())
-        hook = AgentPreToolUseHook(gate, AgentGateJsonCodec())
+        resolver = LocalAgentDefinitionResolver(
+            managed_agents_dir=DEFAULT_MANAGED_AGENTS_DIR
+        )
+        hook = AgentPreToolUseHook(
+            IsolationAdmissionPolicy(), resolver, AgentGateJsonCodec()
+        )
         output = hook.run(sys.stdin.read())
         if output:
             sys.stdout.write(output)
     except Exception:
-        return 0
+        try:
+            sys.stdout.write(
+                AgentGateJsonCodec().deny_text(WORKTREE_ISOLATION_DENY_REASON)
+            )
+        except Exception:
+            return 0
     return 0
 
 
