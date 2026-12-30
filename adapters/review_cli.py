@@ -27,6 +27,7 @@ from review.model import (
     PrepareQuery,
     PublishQuery,
     VerifyQuery,
+    ResumeQuery,
     ReviewUsageError,
     ReviewWaitPolicy,
     SecretRedactor,
@@ -40,6 +41,7 @@ from review.use_case import (
     InspectReviewStatus,
     PrepareReviewFix,
     PublishReviewFix,
+    ResumeReviewLoop,
     StopReviewLoop,
     VerificationExecutor,
     VerifyReviewFix,
@@ -62,7 +64,7 @@ class TimeSleeper:
 
 
 class ReviewCli:
-    """Configures and executes `review` subcommands (`status`, `attach`/`stop`, `prepare`/`verify`/`publish`, `wait`)."""
+    """Configures and executes `review` subcommands (`status`, `attach`/`stop`, `prepare`/`verify`/`publish`, `wait`, `resume`)."""
 
     def __init__(
         self,
@@ -277,6 +279,30 @@ class ReviewCli:
             help="after successful push and transition to watching, skip in-process shared wait segment",
         )
 
+        resume_parser = sub.add_parser(
+            "resume",
+            help=(
+                "Explicitly resume a paused (or re-alignable) review loop after full read-only validation; "
+                "only explicit resume on escalated resets remote round budget"
+            ),
+        )
+        resume_parser.add_argument(
+            "selector",
+            nargs="?",
+            default=None,
+            help="optional PR URL or positive PR number (default: loop owned by --session-id)",
+        )
+        resume_parser.add_argument(
+            "--root",
+            default=None,
+            help="target worktree/repository path (default: current working directory)",
+        )
+        resume_parser.add_argument(
+            "--session-id",
+            default=None,
+            help="root session id owning the loop (default: session env var)",
+        )
+
     def execute(self, args: argparse.Namespace) -> int:
         verb = getattr(args, "review_command", None)
         if verb == "status":
@@ -293,6 +319,8 @@ class ReviewCli:
             return self.run_publish(args)
         if verb == "wait":
             return self.run_wait(args)
+        if verb == "resume":
+            return self.run_resume(args)
         return 2
 
     @staticmethod
@@ -596,6 +624,47 @@ class ReviewCli:
             return 1
         except OSError as exc:
             print(f"review publish 本地 I/O 失败: {exc}", file=sys.stderr)
+            return 1
+
+        redactor = SecretRedactor()
+        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        return report.exit_code
+
+    def run_resume(self, args: argparse.Namespace) -> int:
+        start = Path(args.root).expanduser() if args.root else Path.cwd()
+        session_id = self._session_id(args)
+        runner = SubprocessRunner()
+        use_case = ResumeReviewLoop(
+            store=FileLoopStateStore.from_environment(),
+            github=GhReviewGateway(runner, cwd=start),
+            git=LocalReviewGit(runner),
+            secret_gate=FileSecretGateStore.from_environment(),
+            assets=CiReviewAssets(self.asset_catalog),
+            clock=self.clock,
+            sleeper=self.sleeper,
+        )
+        try:
+            report = use_case.execute(
+                ResumeQuery(
+                    start=start,
+                    selector=getattr(args, "selector", None),
+                    session_id=session_id,
+                )
+            )
+        except ReviewUsageError as exc:
+            print(f"review resume 参数错误: {exc}", file=sys.stderr)
+            return 2
+        except ReviewPortError as exc:
+            redactor = SecretRedactor()
+            print(f"review resume 远端/权限失败: {redactor.redact(str(exc))}", file=sys.stderr)
+            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            return 1
+        except ReviewError as exc:
+            print(f"review resume 失败: {SecretRedactor().redact(str(exc))}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"review resume 本地 I/O 失败: {exc}", file=sys.stderr)
             return 1
 
         redactor = SecretRedactor()
