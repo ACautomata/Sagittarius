@@ -24,7 +24,8 @@ from adapters.cli import main as cli_main
 from adapters.process import SubprocessRunner
 from adapters.review_cli import ReviewCli
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
-from review.model import LoopStatus, PauseReason, ReviewFixPolicy, ReviewLoop, ReviewWaitPolicy
+from adapters.review_format import ReviewReportFormatter
+from review.model import LoopStatus, PauseReason, ReviewLoop, ReviewWaitPolicy
 from tests.test_init_end_to_end import PLUGIN_ROOT, PreToolUseCheckingRunner
 from tests.test_review_attach_stop_cli import FakeClock, RecordingSleeper
 from tests.test_review_prepare_cli import ReviewFixSandbox
@@ -825,12 +826,12 @@ class PublishPreGatesAndUsageTest(unittest.TestCase):
         self.assertNotEqual(LoopStatus.PAUSED, loop.status)
 
     def test_wakeup_guidance_names_publish_entry_and_parser_accepts_its_flags(self) -> None:
-        rules = ReviewFixPolicy()
-        guidance = rules.open_important_wakeup_guidance(22, "/tmp/wt-demo", "sess-1")
-        self.assertIn(rules.publish_command(22, "/tmp/wt-demo", "sess-1"), guidance)
+        formatter = ReviewReportFormatter()
+        guidance = formatter.open_important_wakeup_guidance(22, "/tmp/wt-demo", "sess-1")
+        self.assertIn(formatter.publish_command(22, "/tmp/wt-demo", "sess-1"), guidance)
         self.assertIn("--files", guidance)
         self.assertIn("--message", guidance)
-        self.assertIn("review publish", inspect.getsource(ReviewWaitPolicy.important_wake_lines))
+        self.assertIn("review publish", inspect.getsource(ReviewReportFormatter.important_wake_lines))
 
         hcode, hout, herr = self.sb.run_cli("publish", ["--help"])
         self.assertEqual(0, hcode, herr)

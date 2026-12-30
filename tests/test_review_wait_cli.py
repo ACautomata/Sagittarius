@@ -23,7 +23,8 @@ from unittest import mock
 
 from adapters.cli import main as cli_main
 from adapters.review_cli import ReviewCli
-from review.model import LoopStatus, PauseReason, PREPARE_SUBCOMMAND, ReviewFixPolicy, ReviewLoop, ReviewWaitPolicy
+from adapters.review_format import ReviewReportFormatter
+from review.model import LoopStatus, PauseReason, PREPARE_SUBCOMMAND, ReviewLoop, ReviewWaitPolicy
 from tests.test_init_end_to_end import PLUGIN_ROOT
 from tests.test_review_attach_stop_cli import (
     BOT,
@@ -238,9 +239,9 @@ class ReviewWaitImportantWakeTest(unittest.TestCase):
 
         worktree = str(self.h.root)
         session_id = "sess-w1"
-        fix_rules = ReviewFixPolicy()
-        expected_cmd = fix_rules.prepare_command(170, worktree, session_id)
-        self.assertEqual(expected_cmd, fix_rules.open_important_wakeup_guidance(170, worktree, session_id).split("`")[1])
+        formatter = ReviewReportFormatter()
+        expected_cmd = formatter.prepare_command(170, worktree, session_id)
+        self.assertEqual(expected_cmd, formatter.open_important_wakeup_guidance(170, worktree, session_id).split("`")[1])
 
         loop = ReviewLoop(
             session_id=session_id,
@@ -255,7 +256,7 @@ class ReviewWaitImportantWakeTest(unittest.TestCase):
             created_at=100.0,
             updated_at=100.0,
         )
-        wake_cmd = ReviewWaitPolicy().prepare_command(loop)
+        wake_cmd = formatter.prepare_command(loop.pr_number, loop.worktree, loop.session_id)
         self.assertEqual(expected_cmd, wake_cmd)
         tokens = shlex.split(wake_cmd)
         ns = parser.parse_args(tokens[2:])

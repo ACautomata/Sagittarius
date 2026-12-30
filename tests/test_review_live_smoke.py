@@ -38,6 +38,7 @@ from unittest import mock
 from adapters.review_github import GhReviewGateway
 from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_store import FileLoopStateStore
+from adapters.redaction import SecretRedactor
 from pythonlint.repository import CommandResult
 from review.model import (
     SUMMARY_MARKER,
@@ -48,7 +49,6 @@ from review.model import (
     ReviewLedger,
     ReviewLoop,
     ReviewPr,
-    SecretRedactor,
 )
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from adapters.ci_assets import CiAssetCatalog
 from adapters.process import SubprocessRunner
+from adapters.review_format import ReviewReportFormatter
 from adapters.review_github import GhReviewGateway
 from adapters.review_git import LocalReviewGit
 from adapters.review_ledger import LedgerMarkerCodec
@@ -37,7 +38,6 @@ from review.model import (
     ResumeQuery,
     ReviewUsageError,
     ReviewWaitPolicy,
-    SecretRedactor,
     StatusQuery,
     StopQuery,
     WaitQuery,
@@ -94,6 +94,7 @@ class ReviewCli:
         self.wait_lock = wait_lock
         self.wait_policy = wait_policy
         self.runner = runner
+        self.formatter = ReviewReportFormatter()
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
         parser.description = (
@@ -390,21 +391,21 @@ class ReviewCli:
                 StatusQuery(start=start, selector=args.selector, session_id=session_id)
             )
         except ReviewUsageError as exc:
-            print(f"review status 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review status 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review status 查询失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review status 查询失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review status 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review status 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review status 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review status 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        print("\n".join(report.format_lines()))
+        print("\n".join(self.formatter.status_lines(report)))
         return report.exit_code
 
     def run_attach(self, args: argparse.Namespace) -> int:
@@ -434,22 +435,21 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review attach 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review attach 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review attach 远端/权限失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review attach 远端/权限失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review attach 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review attach 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review attach 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review attach 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.attach_lines(report)))
         return report.exit_code
 
     def run_stop(self, args: argparse.Namespace) -> int:
@@ -474,20 +474,19 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review stop 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review stop 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review stop 远端/权限失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review stop 远端/权限失败: {exc}"), file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review stop 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review stop 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review stop 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review stop 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.stop_lines(report)))
         return report.exit_code
 
     def run_prepare(self, args: argparse.Namespace) -> int:
@@ -516,22 +515,21 @@ class ReviewCli:
                 PrepareQuery(start=start, selector=args.selector, session_id=session_id)
             )
         except ReviewUsageError as exc:
-            print(f"review prepare 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review prepare 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review prepare 远端/权限失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review prepare 远端/权限失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review prepare 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review prepare 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review prepare 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review prepare 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.prepare_lines(report)))
         return report.exit_code
 
 
@@ -562,22 +560,21 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review verify 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review verify 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review verify 远端/权限失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review verify 远端/权限失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review verify 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review verify 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review verify 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review verify 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.verify_lines(report)))
         return report.exit_code
 
     def run_wait(self, args: argparse.Namespace) -> int:
@@ -605,17 +602,12 @@ class ReviewCli:
                 )
             )
         except (ReviewUsageError, ReviewPortError, ReviewError, OSError) as exc:
-            redactor = SecretRedactor()
-            print(f"review wait 未进入唤醒（本地/参数/远端只读错误，非 exit 2 唤醒信号）: {redactor.redact(str(exc))}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review wait 未进入唤醒（本地/参数/远端只读错误，非 exit 2 唤醒信号）: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        out_text = report.format_stdout()
-        if out_text:
-            print("\n".join(redactor.redact(line) for line in out_text.splitlines()))
-        err_text = report.format_stderr()
-        if err_text and report.exit_code == 2:
-            print("\n".join(redactor.redact(line) for line in err_text.splitlines()), file=sys.stderr)
+        err_lines = self.formatter.wait_stderr_lines(report)
+        if err_lines:
+            print("\n".join(self.formatter.clean_lines(err_lines)), file=sys.stderr)
         return report.exit_code
 
     def run_publish(self, args: argparse.Namespace) -> int:
@@ -666,22 +658,21 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review publish 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review publish 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            print(f"review publish 远端/权限失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review publish 远端/权限失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review publish 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review publish 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review publish 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review publish 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.publish_lines(report)))
         return report.exit_code
 
     def run_resume(self, args: argparse.Namespace) -> int:
@@ -710,23 +701,21 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review resume 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review resume 参数错误: {exc}"), file=sys.stderr)
             return 2
         except ReviewPortError as exc:
-            redactor = SecretRedactor()
-            print(f"review resume 远端/权限失败: {redactor.redact(str(exc))}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review resume 远端/权限失败: {exc}"), file=sys.stderr)
             if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
                 print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
             return 1
         except ReviewError as exc:
-            print(f"review resume 失败: {SecretRedactor().redact(str(exc))}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review resume 失败: {exc}"), file=sys.stderr)
             return 1
         except OSError as exc:
-            print(f"review resume 本地 I/O 失败: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review resume 本地 I/O 失败: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        print("\n".join(redactor.redact(line) for line in report.format_lines()))
+        print("\n".join(self.formatter.resume_lines(report)))
         return report.exit_code
 
     def run_reconcile(self, args: argparse.Namespace) -> int:
@@ -774,18 +763,19 @@ class ReviewCli:
                 )
             )
         except ReviewUsageError as exc:
-            print(f"review reconcile 参数错误: {exc}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review reconcile 参数错误: {exc}"), file=sys.stderr)
             return 2
         except (ReviewPortError, ReviewError, OSError) as exc:
-            print(f"review reconcile 只读/本地失败（非 exit 2 唤醒）: {SecretRedactor().redact(str(exc))}", file=sys.stderr)
+            print(self.formatter.redact_text(f"review reconcile 只读/本地失败（非 exit 2 唤醒）: {exc}"), file=sys.stderr)
             return 1
 
-        redactor = SecretRedactor()
-        lines = list(report.stdout_lines)
-        if report.notice:
-            lines.append(report.notice)
+        lines = self.formatter.reconcile_stdout_lines(report)
+        notice = self.formatter.reconcile_notice(report, explicit=True)
+        if notice:
+            lines.append(notice)
         if lines:
-            print("\n".join(redactor.redact(line) for line in lines))
-        if report.exit_code == 2 and report.stderr_lines:
-            print("\n".join(redactor.redact(line) for line in report.stderr_lines), file=sys.stderr)
+            print("\n".join(self.formatter.clean_lines(lines)))
+        err_lines = self.formatter.reconcile_stderr_lines(report)
+        if report.exit_code == 2 and err_lines:
+            print("\n".join(self.formatter.clean_lines(err_lines)), file=sys.stderr)
         return 2 if report.exit_code == 2 else 0

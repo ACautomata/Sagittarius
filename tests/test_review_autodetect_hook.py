@@ -28,14 +28,14 @@ from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.secret_gate import FileSecretGateStore
-from adapters.shell_parse import ShellCommandParser
+from adapters.shell_parse import GhPrCreateParser, ShellCommandParser
 from review.model import (
     AutoDetectPolicy,
+    AutoRegisterQuery,
     LoopStatus,
     PauseReason,
     ReviewLoop,
     ReviewPr,
-    ShellSimpleCommand,
 )
 from review.use_case import (
     AutoRegisterReviewLoop,
@@ -369,28 +369,28 @@ class AutoDetectPolicyModelTest(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = AutoDetectPolicy()
         self.parser = ShellCommandParser()
+        self.pr_parser = GhPrCreateParser(self.parser)
 
     def test_unique_pr_url_extraction_is_strict(self) -> None:
         url = "https://github.com/acme/demo/pull/42"
-        self.assertEqual(url, self.policy.extract_unique_pr_url(f"Creating PR...\n{url}\n"))
-        self.assertEqual(url, self.policy.extract_unique_pr_url(f"{url}\n{url}/\n"))
-        self.assertIsNone(self.policy.extract_unique_pr_url(f"{url}\nhttps://github.com/acme/demo/pull/43\n"))
-        self.assertIsNone(self.policy.extract_unique_pr_url("no url here"))
-        self.assertIsNone(self.policy.extract_unique_pr_url("https://github.com/acme/demo/pull/0"))
-        self.assertIsNone(self.policy.extract_unique_pr_url("https://gitlab.com/acme/demo/pull/42"))
-        self.assertIsNone(self.policy.extract_unique_pr_url(f"{url}/files\n"))
+        self.assertEqual(url, self.pr_parser.extract_unique_pr_url(f"Creating PR...\n{url}\n"))
+        self.assertEqual(url, self.pr_parser.extract_unique_pr_url(f"{url}\n{url}/\n"))
+        self.assertIsNone(self.pr_parser.extract_unique_pr_url(f"{url}\nhttps://github.com/acme/demo/pull/43\n"))
+        self.assertIsNone(self.pr_parser.extract_unique_pr_url("no url here"))
+        self.assertIsNone(self.pr_parser.extract_unique_pr_url("https://github.com/acme/demo/pull/0"))
+        self.assertIsNone(self.pr_parser.extract_unique_pr_url("https://gitlab.com/acme/demo/pull/42"))
+        self.assertIsNone(self.pr_parser.extract_unique_pr_url(f"{url}/files\n"))
 
     def test_pr_create_invocation_handles_repo_base_env_cd_and_rejects_wrappers(self) -> None:
-        parser = ShellCommandParser()
         base = Path("/repo/sub")
-        c1 = self.policy.parse_pr_create_invocation(self._cmds(parser, "gh pr create --title x --base develop", base))
+        c1 = self.pr_parser.parse_invocation_command("gh pr create --title x --base develop", base)
         self.assertIsNotNone(c1)
         assert c1 is not None
         self.assertIsNone(c1.repo_option)
         self.assertEqual("develop", c1.base_option)
 
-        c2 = self.policy.parse_pr_create_invocation(
-            self._cmds(parser, "FOO=1 env BAR=2 gh -R acme/demo pr create -B develop --head feature/x", base)
+        c2 = self.pr_parser.parse_invocation_command(
+            "FOO=1 env BAR=2 gh -R acme/demo pr create -B develop --head feature/x", base
         )
         self.assertIsNotNone(c2)
         assert c2 is not None
@@ -398,8 +398,8 @@ class AutoDetectPolicyModelTest(unittest.TestCase):
         self.assertEqual("develop", c2.base_option)
         self.assertEqual("feature/x", c2.head_option)
 
-        c3 = self.policy.parse_pr_create_invocation(
-            self._cmds(parser, f"cd {base}/child && /usr/local/bin/gh --repo=acme/demo pr create --base=main -R acme/demo", base)
+        c3 = self.pr_parser.parse_invocation_command(
+            f"cd {base}/child && /usr/local/bin/gh --repo=acme/demo pr create --base=main -R acme/demo", base
         )
         self.assertIsNotNone(c3)
         assert c3 is not None
@@ -414,9 +414,55 @@ class AutoDetectPolicyModelTest(unittest.TestCase):
             "gh pr create --help",
             "bash -c 'gh pr create'",
             "my-gh pr create",
+            "gh() { :; }; gh pr create",
+            "alias gh='gh'; gh pr create",
+            "# gh pr create --title commented\ngh pr list",
         ):
             with self.subTest(cmd=cmd):
-                self.assertIsNone(self.policy.parse_pr_create_invocation(self._cmds(parser, cmd, base)))
+                self.assertIsNone(self.pr_parser.parse_invocation_command(cmd, base))
+
+    def test_registration_target_consumes_structured_facts_not_strings(self) -> None:
+        base_query = AutoRegisterQuery(
+            session_id="s1",
+            start=Path("/repo"),
+            pr_url="https://github.com/acme/demo/pull/42",
+            pr_repo="acme/demo",
+            pr_number=42,
+        )
+        self.assertEqual(("acme/demo", 42), self.policy.registration_target(base_query))
+
+        given_ok = AutoRegisterQuery(
+            session_id="s1",
+            start=Path("/repo"),
+            pr_url="https://github.com/acme/demo/pull/42",
+            pr_repo="acme/demo",
+            pr_number=42,
+            option_repo_slug="ACME/demo",
+            option_repo_given=True,
+        )
+        self.assertEqual(("acme/demo", 42), self.policy.registration_target(given_ok))
+
+        mismatch = AutoRegisterQuery(
+            session_id="s1",
+            start=Path("/repo"),
+            pr_url="https://github.com/acme/demo/pull/42",
+            pr_repo="acme/demo",
+            pr_number=42,
+            option_repo_slug="other/repo",
+            option_repo_given=True,
+        )
+        self.assertIsNone(self.policy.registration_target(mismatch))
+
+        invalid_option = AutoRegisterQuery(
+            session_id="s1",
+            start=Path("/repo"),
+            pr_url="https://github.com/acme/demo/pull/42",
+            pr_repo="acme/demo",
+            pr_number=42,
+            option_repo_slug=None,
+            option_repo_given=True,
+        )
+        self.assertIsNone(self.policy.registration_target(invalid_option))
 
     def test_comment_stripper_and_override_guard(self) -> None:
         stripped = self.parser.strip_shell_comments("echo '# literal'; # gh pr create --body ';'\ngh pr create")
@@ -427,13 +473,6 @@ class AutoDetectPolicyModelTest(unittest.TestCase):
         self.assertTrue(self.parser.has_shell_gh_override("function gh() { :; }"))
         self.assertTrue(self.parser.has_shell_gh_override("alias gh='foo'"))
         self.assertFalse(self.parser.has_shell_gh_override("gh pr create --title 'function gh'"))
-
-    @staticmethod
-    def _cmds(parser: ShellCommandParser, raw: str, base: Path) -> list[ShellSimpleCommand]:
-        return [
-            ShellSimpleCommand(argv=c.argv, cwd=str(c.cwd))
-            for c in parser.parse(raw, base)
-        ]
 
 
 class PrReviewHookNonCandidateTest(unittest.TestCase):

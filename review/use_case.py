@@ -14,6 +14,7 @@ and explicit `resume` (#19/#20/#21).
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,12 +36,16 @@ from review.model import (
     AttachQuery,
     AttachReport,
     CommandExecutionRecord,
+    MergeOverviewFacts,
+    MergeOverviewMode,
+    ReviewActivityOverview,
+    WaitWakeFacts,
+    WaitWakeKind,
     VerifyGateFacts,
     VerifyQuery,
     VerifyReport,
     VerificationOutcomeKind,
     BranchMappingFacts,
-    LedgerStatus,
     LoopStatus,
     LoopStoreSnapshot,
     PauseReason,
@@ -49,6 +54,7 @@ from review.model import (
     ReviewIdentity,
     ReviewError,
     ReviewLedger,
+    SupersededLoopFact,
     ReviewLoop,
     ReviewPolicy,
     ReviewPortError,
@@ -76,7 +82,6 @@ from review.model import (
     WaitQuery,
     WaitReport,
     DEFAULT_BOT_LOGIN,
-    HumanSignalAssessment,
     ResumeGateFacts,
     ResumeQuery,
     ResumeReport,
@@ -86,7 +91,6 @@ from review.model import (
     ReviewLifecyclePolicy,
     SessionEndQuery,
     SessionEndReport,
-    SESSION_CLOSED_COST_NOTICE,
 )
 from review.repository import (
     BoundedWaitPort,
@@ -241,7 +245,6 @@ class InspectReviewStatus:
                 required_checks=(),
                 other_checks=(),
                 activity=None,
-                merge_overview_lines=(),
                 subscription_label=self.policy.subscription_label_name,
                 state_error=state_error,
                 exit_code=exit_code,
@@ -258,9 +261,6 @@ class InspectReviewStatus:
         required_checks, other_checks = self.policy.partition_checks(checks)
         threads = self.github.review_threads(target_repo, pr.number)
         activity = self.policy.activity_overview(pr.reviews, threads, identity)
-        merge_lines = tuple(
-            self.policy.merge_overview_lines(pr, required_checks, other_checks, activity)
-        )
 
         snapshot_now, effective_model, model_var, default_model = self._current_snapshot(pr, target_repo)
         snapshot_stored = context_loop.standard_snapshot if context_loop else None
@@ -293,7 +293,6 @@ class InspectReviewStatus:
             required_checks=required_checks,
             other_checks=other_checks,
             activity=activity,
-            merge_overview_lines=merge_lines,
             subscription_label=self.policy.subscription_label_name,
             state_error=state_error,
             exit_code=exit_code,
@@ -680,7 +679,7 @@ class AttachReviewLoop:
                 return reject(("模型拒绝绑定接管上下文（prepare_for_attach 守卫未通过），未写入任何状态",), pr=pr)
 
         self.store.save_batch((*superseded_loops, loop))
-        superseded_lines = self._superseded_notes(superseded_loops)
+        superseded = self._superseded_facts(superseded_loops)
 
         if pr.is_draft:
             notes = (
@@ -697,7 +696,7 @@ class AttachReviewLoop:
                 session_id=session_id,
                 is_draft=True,
                 label_present=pr.has_label(self.rules.subscription_label_name),
-                superseded_lines=superseded_lines,
+                superseded=superseded,
                 notes=notes,
             )
 
@@ -715,7 +714,7 @@ class AttachReviewLoop:
                 comment_sent=outcome.comment_sent,
                 label_present=outcome.label_present,
                 label_fallback_used=outcome.label_fallback_used,
-                superseded_lines=superseded_lines,
+                superseded=superseded,
             )
 
         failures = [outcome.reason or "远端评审订阅未能建立"]
@@ -733,36 +732,20 @@ class AttachReviewLoop:
             label_present=outcome.label_present,
             label_fallback_used=outcome.label_fallback_used,
             failures=tuple(failures),
-            superseded_lines=superseded_lines,
+            superseded=superseded,
         )
 
-    def _superseded_notes(self, old_loops: tuple[ReviewLoop, ...] | list[ReviewLoop]) -> tuple[str, ...]:
+    def _superseded_facts(self, old_loops: tuple[ReviewLoop, ...] | list[ReviewLoop]) -> tuple[SupersededLoopFact, ...]:
         label = self.rules.subscription_label_name
-        lines: list[str] = []
+        facts: list[SupersededLoopFact] = []
         for old in old_loops:
-            prefix = (
-                f"旧 PR #{old.pr_number} 已本地转为 paused(superseded-by-attach) 并吊销 watcher 租约/代次（不再后台改码）；"
-            )
             try:
                 old_pr = self.github.pull_request(old.repo, str(old.pr_number))
-                has_label = old_pr.has_label(label)
+                has_label: bool | None = old_pr.has_label(label)
             except ReviewPortError:
                 has_label = None
-            if has_label is True:
-                lines.append(
-                    prefix
-                    + f"远端只读订阅仍保留：{label} label 未改动、未发远端 stop；后续推送仍可能产生 Anthropic API 评审费用。"
-                    + f"如需停止远端订阅请对该 PR 执行 review stop（PR #{old.pr_number}）。"
-                )
-            elif has_label is False:
-                lines.append(
-                    prefix + f"只读核对确认旧 PR 当前无 {label} label（未保留远端 label 订阅），本地未改动其远端 label。"
-                )
-            else:
-                lines.append(
-                    prefix + "旧 PR 远端 label 只读核对失败；本地未改动其远端 label（若此前已订阅，远端仍可能产生评审费用）。"
-                )
-        return tuple(lines)
+            facts.append(SupersededLoopFact(pr_number=old.pr_number, label=label, has_remote_label=has_label))
+        return tuple(facts)
 
     @staticmethod
     def _failure_report(
@@ -989,7 +972,7 @@ class VerificationExecutor:
                 CommandExecutionRecord(
                     command=cmd,
                     returncode=result.returncode,
-                    tail_summary=self.policy.tail_summary(result.stdout, result.stderr),
+                    tail_summary=result.output_tail,
                     timed_out=result.timed_out,
                 )
             )
@@ -1360,10 +1343,12 @@ class WaitReviewLoop:
                 )
                 self.policy.apply_decision(loop, decision, now)
                 self.store.save_batch((loop,))
-                overview = self._timeout_overview(loop)
+                overview = self._timeout_overview_facts(loop)
                 return WaitReport(
                     exit_code=2,
-                    stderr_lines=tuple(self.policy.pause_wake_lines(loop, decision, overview)),
+                    wake=WaitWakeFacts(
+                        WaitWakeKind.PAUSE, replace(loop), decision=decision, overview=overview
+                    ),
                 )
 
             if self.policy.segment_expired(now, segment_deadline):
@@ -1373,7 +1358,7 @@ class WaitReviewLoop:
                 self.store.save_batch((loop,))
                 return WaitReport(
                     exit_code=2,
-                    stderr_lines=tuple(self.policy.rewait_wake_lines(loop, next_gen)),
+                    wake=WaitWakeFacts(WaitWakeKind.REWAIT, replace(loop), wait_generation=next_gen),
                 )
 
             pr, failed = self._read_with_retry(
@@ -1426,24 +1411,30 @@ class WaitReviewLoop:
                 self.store.save_batch((loop,))
 
             if decision.action == WaitActionKind.WAKE_IMPORTANT and ledger is not None:
-                overview = self._overview_lines(loop, pr, ledger)
+                overview = self._overview_facts(loop, pr, ledger)
                 return WaitReport(
                     exit_code=2,
-                    stderr_lines=tuple(self.policy.important_wake_lines(loop, ledger, overview)),
+                    wake=WaitWakeFacts(
+                        WaitWakeKind.IMPORTANT, replace(loop), ledger=ledger, overview=overview
+                    ),
                 )
             if decision.action == WaitActionKind.WAKE_CONVERGED and ledger is not None:
-                overview = self._overview_lines(loop, pr, ledger)
+                overview = self._overview_facts(loop, pr, ledger)
                 return WaitReport(
                     exit_code=2,
-                    stderr_lines=tuple(self.policy.converged_wake_lines(loop, ledger, overview)),
+                    wake=WaitWakeFacts(
+                        WaitWakeKind.CONVERGED, replace(loop), ledger=ledger, overview=overview
+                    ),
                 )
             if decision.action == WaitActionKind.WAKE_PAUSE:
                 if not decision.notify_pause:
                     return WaitReport(exit_code=0)
-                overview = self._overview_lines(loop, pr, ledger)
+                overview = self._overview_facts(loop, pr, ledger)
                 return WaitReport(
                     exit_code=2,
-                    stderr_lines=tuple(self.policy.pause_wake_lines(loop, decision, overview)),
+                    wake=WaitWakeFacts(
+                        WaitWakeKind.PAUSE, replace(loop), decision=decision, overview=overview
+                    ),
                 )
 
             delay = self.policy.sleep_delay(interval, self.clock.now(), segment_deadline, loop)
@@ -1513,16 +1504,21 @@ class WaitReviewLoop:
                 f"最后错误 kind={exc.kind.value}: {exc}；重试退避与等待均计入当前单段 540 秒预算"
             ),
         )
-        overview = [
-            f"AI 评审收敛概况: 未收敛（因只读网络持续失败进入 network-error 暂停，本地游标 round={target.cursor_round} head={target.cursor_head_sha or '无'}；绝不以 check 绿或 exit 0 判通过）",
-            "PR 可合并概况: 暂停时远端只读接口不可用，未重新拉取 CI/线程状态（普通 CI 失败与人工意见仅列出、绝不自动修复）",
-        ]
+        overview = MergeOverviewFacts(
+            pr=None,
+            assessment=None,
+            mode=MergeOverviewMode.NETWORK_PAUSE,
+            cursor_round=target.cursor_round,
+            cursor_head_sha=target.cursor_head_sha,
+        )
         return WaitReport(
             exit_code=2,
-            stderr_lines=tuple(self.policy.pause_wake_lines(target, decision, overview)),
+            wake=WaitWakeFacts(
+                WaitWakeKind.PAUSE, replace(target), decision=decision, overview=overview
+            ),
         )
 
-    def _timeout_overview(self, loop: ReviewLoop) -> list[str]:
+    def _timeout_overview_facts(self, loop: ReviewLoop) -> MergeOverviewFacts:
         try:
             pr = self.github.pull_request(loop.repo, str(loop.pr_number))
             checks = self.github.pr_checks(loop.repo, loop.pr_number)
@@ -1530,27 +1526,45 @@ class WaitReviewLoop:
             threads = self.github.review_threads(loop.repo, loop.pr_number)
             activity = self.policy.review_policy.activity_overview(pr.reviews, threads, identity)
         except ReviewPortError:
-            return ["可合并概况暂不可读（只读诊断接口失败），AI 评审未收敛（review-timeout 暂停）"]
+            return MergeOverviewFacts(
+                pr=None, assessment=None, mode=MergeOverviewMode.TIMEOUT_UNREADABLE
+            )
         ledger = self.codec.decode_from_comments(
             self.github.issue_comments(loop.repo, loop.pr_number), identity
         )
-        return self.policy.merge_overview_summary(pr, ledger, checks, activity)
+        required, other = self.policy.review_policy.partition_checks(checks)
+        assessment = self.policy.review_policy.assess_ledger(ledger, pr.head_sha, None)
+        return MergeOverviewFacts(
+            pr=pr,
+            assessment=assessment,
+            required_checks=required,
+            other_checks=other,
+            activity=activity,
+        )
 
-    def _overview_lines(
+    def _overview_facts(
         self, loop: ReviewLoop, pr: ReviewPr, ledger: ReviewLedger | None
-    ) -> list[str]:
+    ) -> MergeOverviewFacts:
         try:
-            checks = self.github.pr_checks(loop.repo, loop.pr_number)
+            checks = tuple(self.github.pr_checks(loop.repo, loop.pr_number))
         except ReviewPortError:
-            checks = []
-        activity = None
+            checks = ()
+        activity: ReviewActivityOverview | None = None
         try:
             identity = self.github.review_identity(loop.repo)
             threads = self.github.review_threads(loop.repo, loop.pr_number)
             activity = self.policy.review_policy.activity_overview(pr.reviews, threads, identity)
         except ReviewPortError:
             activity = None
-        return self.policy.merge_overview_summary(pr, ledger, checks, activity)
+        required, other = self.policy.review_policy.partition_checks(checks)
+        assessment = self.policy.review_policy.assess_ledger(ledger, pr.head_sha, None)
+        return MergeOverviewFacts(
+            pr=pr,
+            assessment=assessment,
+            required_checks=required,
+            other_checks=other,
+            activity=activity or ReviewActivityOverview(0, 0, 0, 0, 0, 0, 0, 0),
+        )
 
     def _resolve_loop(
         self,
@@ -2117,15 +2131,10 @@ class AutoRegisterReviewLoop:
         session_id = query.session_id.strip()
         if not session_id:
             return AutoRegisterReport(exit_code=0)
-        url_parts = self.policy.pr_url_parts(query.pr_url)
-        if url_parts is None:
+        target_parts = self.policy.registration_target(query)
+        if target_parts is None:
             return AutoRegisterReport(exit_code=0)
-        url_repo, url_number = url_parts
-
-        if query.option_repo is not None:
-            norm_option = self.policy.normalize_repo_option(query.option_repo)
-            if norm_option is None or norm_option.lower() != url_repo.lower():
-                return AutoRegisterReport(exit_code=0)
+        url_repo, url_number = target_parts
 
         start_candidates: list[Path] = []
         for candidate_start in (query.start, query.fallback_start):
@@ -2192,7 +2201,7 @@ class AutoRegisterReviewLoop:
             code = 2 if wait_report.exit_code == 2 else 0
             return AutoRegisterReport(
                 exit_code=code,
-                stderr_lines=wait_report.stderr_lines if code == 2 else (),
+                wake=wait_report.wake if code == 2 else None,
                 loop_status=report.loop_status,
                 pr_number=report.pr_number,
                 pr_url=report.pr_url,
@@ -2366,7 +2375,7 @@ class AutoRegisterReviewLoop:
             report_registered = outcome.established or loop.pause_reason == PauseReason.COMMAND_PERMISSION_DENIED
             return AutoRegisterReport(
                 exit_code=report.exit_code,
-                stderr_lines=report.stderr_lines,
+                wake=report.wake,
                 loop_status=loop.status.value,
                 pr_number=loop.pr_number,
                 pr_url=loop.pr_url,
@@ -2404,11 +2413,12 @@ class AutoRegisterReviewLoop:
             notify_pause=True,
             detail=detail or loop.pause_reason.label_zh(),
         )
-        overview = self._overview_lines(loop)
-        lines = self.policy.wait_policy.pause_wake_lines(loop, decision, overview)
+        overview = self._overview_facts_for_loop(loop)
         return AutoRegisterReport(
             exit_code=2,
-            stderr_lines=tuple(lines),
+            wake=WaitWakeFacts(
+                WaitWakeKind.PAUSE, replace(loop), decision=decision, overview=overview
+            ),
             loop_status=loop.status.value,
             pr_number=loop.pr_number,
             pr_url=loop.pr_url,
@@ -2417,7 +2427,7 @@ class AutoRegisterReviewLoop:
             session_id=loop.session_id,
         )
 
-    def _overview_lines(self, loop: ReviewLoop) -> list[str]:
+    def _overview_facts_for_loop(self, loop: ReviewLoop) -> MergeOverviewFacts:
         try:
             pr = self.github.pull_request(loop.repo, str(loop.pr_number))
             checks = self.github.pr_checks(loop.repo, loop.pr_number)
@@ -2426,12 +2436,23 @@ class AutoRegisterReviewLoop:
             ledger = self.codec.decode_from_comments(comments, identity)
             threads = self.github.review_threads(loop.repo, loop.pr_number)
             activity = self.policy.activity_overview(pr.reviews, threads, identity)
-            return self.policy.merge_overview_summary(pr, ledger, checks, activity)
+            review_policy = self.policy.review_policy
+            required, other = review_policy.partition_checks(checks)
+            assessment = review_policy.assess_ledger(ledger, pr.head_sha, None)
+            return MergeOverviewFacts(
+                pr=pr,
+                assessment=assessment,
+                required_checks=required,
+                other_checks=other,
+                activity=activity or ReviewActivityOverview(0, 0, 0, 0, 0, 0, 0, 0),
+            )
         except (ReviewError, OSError):
-            return [
-                f"AI 评审收敛概况: 暂停时未读取最新 Ledger（本地游标 round={loop.cursor_round}）",
-                "PR 可合并概况: 暂停详情见上（普通 CI 失败与人工意见仅列出、不自动修复）",
-            ]
+            return MergeOverviewFacts(
+                pr=None,
+                assessment=None,
+                mode=MergeOverviewMode.PAUSE_UNREADABLE,
+                cursor_round=loop.cursor_round,
+            )
 
 
 class ResumeReviewLoop:
@@ -2725,8 +2746,6 @@ class ResumeReviewLoop:
             label_fallback_used=label_fallback_used,
             ledger_round=after_ledger.round if after_ledger is not None else None,
             ledger_status=after_ledger.status.value if after_ledger is not None else "",
-            wait_command=self.policy.wait_command(loop),
-            status_command=self.policy.status_command(loop),
             notes=decision.notes,
         )
 
@@ -2766,21 +2785,12 @@ class EndSessionReviewLoops:
                     paused_numbers.append(loop.pr_number)
         if touched:
             self.store.save_batch(touched)
-        notice = ""
-        if paused_numbers or touched:
-            notice = (
-                f"Sagittarius 评审会话结束本地清理：已将本会话 {len(paused_numbers)} 个非终态循环"
-                f"（PR {', '.join(f'#{n}' for n in paused_numbers) if paused_numbers else '见 status'}）转为 paused(session-closed)"
-                f"并吊销 watcher 租约（睡眠中的后台等待将在下次唤醒时自行退出 0，不占槽位外资源）；"
-                f"未发送 `{STOP_COMMAND}`、未移除远端 label、未调用任何网络接口。{SESSION_CLOSED_COST_NOTICE}。"
-                f"恢复该会话后可用 `review reconcile` 或显式 `review resume`（须上下文严格对齐）继续本地等待。"
-            )
         return SessionEndReport(
             exit_code=0,
             session_id=session_id,
             paused_count=len(paused_numbers),
             pr_numbers=tuple(sorted(paused_numbers)),
-            notice=notice,
+            touched_count=len(touched),
         )
 
 
@@ -2943,7 +2953,7 @@ class ReconcileReviewLoop:
                 action="closed",
                 loop_status=loop.status.value,
                 pr_number=loop.pr_number,
-                stdout_lines=(f"PR #{pr.number} 已关闭（merged={pr.is_merged}），pending 循环转终态 {loop.status.value}，未做任何远端写。",) if query.explicit else (),
+                pr_merged=pr.is_merged,
             )
         if pr.head_branch != loop.head_branch:
             self.store.save_loop(loop)
@@ -2968,7 +2978,6 @@ class ReconcileReviewLoop:
                 action="auth-unavailable",
                 loop_status=loop.status.value,
                 pr_number=loop.pr_number,
-                notice=self.policy.reconcile_notice(loop, "已确认 draft 转 ready，但 gh 认证/权限查询暂不可用，保持 pending 待下次轻量核对或显式 resume") if not query.explicit else "",
             )
         outcome = self.subscription.execute(loop, viewer_role)
         after = self.store.snapshot().loop_by_key(loop_key) or loop
@@ -2982,20 +2991,19 @@ class ReconcileReviewLoop:
                 loop_status=after.status.value,
                 pause_reason=after.pause_reason,
                 pr_number=after.pr_number,
-                notice=self.policy.reconcile_notice(loop, f"ready 自动订阅未建立：{outcome.reason}；已进入 {after.pause_reason.value if after.pause_reason else 'paused'} 暂停"),
+                outcome_reason=outcome.reason,
             )
         if outcome.established and after.can_watch:
             if not query.enter_wait:
-                lines = (
-                    f"draft 已转 ready：pending 自动订阅完成（established=True，发送 always={outcome.comment_sent}，兜底补 label={outcome.label_fallback_used}），"
-                    f"循环进入 watching（PR #{after.pr_number}）。衔接有界等待请运行 `review wait {after.pr_number} --root {loop.worktree} --session-id {session_id}`。",
-                )
                 return ReconcileReport(
                     exit_code=0,
                     action="subscribed",
                     loop_status=after.status.value,
                     pr_number=after.pr_number,
-                    stdout_lines=lines,
+                    worktree=loop.worktree,
+                    session_id=session_id,
+                    comment_sent=outcome.comment_sent,
+                    label_fallback_used=outcome.label_fallback_used,
                 )
             return self._enter_wait(after, session_id)
         return ReconcileReport(
@@ -3003,7 +3011,7 @@ class ReconcileReviewLoop:
             action="pending-kept",
             loop_status=after.status.value,
             pr_number=after.pr_number,
-            notice=self.policy.reconcile_notice(after, f"draft 转 ready 核对后暂未建立订阅（{outcome.reason}），保持当前状态"),
+            outcome_reason=outcome.reason,
         )
 
     def _reconcile_session_closed(
@@ -3056,13 +3064,6 @@ class ReconcileReviewLoop:
         )
         if reasons or snapshot_now is None:
             reason_items = tuple(reasons) or ("评审标准快照计算失败",)
-            lines = tuple(
-                [
-                    f"review reconcile 保持暂停（PR #{loop.pr_number}，pause_reason={loop.pause_reason.value if loop.pause_reason else '无'}，未改本地状态、未发远端写）："
-                ]
-                + [f"  - {item}" for item in reason_items]
-                + [f"  可显式恢复（通过全量只读校验后才恢复）: {self.policy.resume_command(loop)}", f"  只读状态: {self.policy.reconcile_notice(loop, SESSION_CLOSED_COST_NOTICE)}"]
-            )
             return ReconcileReport(
                 exit_code=0,
                 action="kept-paused",
@@ -3070,7 +3071,8 @@ class ReconcileReviewLoop:
                 pr_number=loop.pr_number,
                 pause_reason=loop.pause_reason,
                 failures=reason_items,
-                stdout_lines=lines if query.explicit else (),
+                worktree=loop.worktree,
+                session_id=session_id,
             )
 
         if not loop.complete_resume(
@@ -3086,16 +3088,15 @@ class ReconcileReviewLoop:
         self.store.save_batch((loop,))
 
         if not query.enter_wait:
-            lines = (
-                f"review reconcile 已在严格上下文对齐后恢复 session-closed 循环：PR #{loop.pr_number} 进入 watching（head={loop.head_sha}，cursor_round={loop.cursor_round}，未发远端评论/label 写）。",
-                f'进入有界等待: python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review wait {loop.pr_number} --root {loop.worktree} --session-id {session_id}',
-            )
             return ReconcileReport(
                 exit_code=0,
                 action="resumed",
                 loop_status=loop.status.value,
                 pr_number=loop.pr_number,
-                stdout_lines=lines,
+                worktree=loop.worktree,
+                session_id=session_id,
+                head_sha=loop.head_sha,
+                cursor_round=loop.cursor_round,
             )
         return self._enter_wait(loop, session_id)
 
@@ -3114,7 +3115,7 @@ class ReconcileReviewLoop:
         after = self.store.snapshot().loop_by_key(loop.loop_key) or loop
         return ReconcileReport(
             exit_code=code,
-            stderr_lines=wait_report.stderr_lines if code == 2 else (),
+            wake=wait_report.wake if code == 2 else None,
             action="wait-wake" if code == 2 else "wait-exit",
             loop_status=after.status.value,
             pr_number=after.pr_number,
@@ -3122,15 +3123,13 @@ class ReconcileReviewLoop:
         )
 
     def _kept_report(self, loop: ReviewLoop, query: ReconcileQuery, detail: str) -> ReconcileReport:
-        lines = (
-            f"review reconcile 未恢复/未订阅（PR #{loop.pr_number}，status={loop.status.value}）：{detail}",
-            f"只读查看: python3 \"${{CLAUDE_PLUGIN_ROOT}}/cli.py\" review status {loop.pr_number} --root {loop.worktree} --session-id {loop.session_id}",
-        ) if query.explicit else ()
         return ReconcileReport(
             exit_code=0,
             action="kept",
             loop_status=loop.status.value,
             pr_number=loop.pr_number,
             pause_reason=loop.pause_reason,
-            stdout_lines=lines,
+            worktree=loop.worktree,
+            session_id=loop.session_id,
+            reason=detail,
         )

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -62,29 +61,6 @@ GITHUB_REMOTE_RE = re.compile(
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 CLOSED_FINDING_STATES = frozenset({"resolved", "closed", "fixed", "dismissed", "wontfix", "outdated"})
 
-
-class SecretRedactor:
-    """Domain rule for masking tokens/secrets from any human-readable output or error text."""
-
-    PATTERNS = (
-        (re.compile(r"gh[pousr]_[A-Za-z0-9]{6,}"), "gh_[REDACTED]"),
-        (re.compile(r"sk-ant-[A-Za-z0-9_-]{6,}"), "sk-ant-[REDACTED]"),
-        (re.compile(r"\bsk-[A-Za-z0-9]{12,}\b"), "sk-[REDACTED]"),
-        (re.compile(r"(x-access-token:)[^@\s]+"), r"\1[REDACTED]"),
-        (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE), r"\1[REDACTED]"),
-        (
-            re.compile(r"((?:token|password|secret|api[_-]?key)\s*[=:]\s*[\"']?)([^\s\"']+)", re.IGNORECASE),
-            r"\1[REDACTED]",
-        ),
-    )
-
-    def redact(self, text: str) -> str:
-        result = text or ""
-        for pattern, replacement in self.PATTERNS:
-            result = pattern.sub(replacement, result)
-        return result
-
-
 class LoopStatus(StrEnum):
     PENDING = "pending"
     WATCHING = "watching"
@@ -115,7 +91,6 @@ class LoopStatus(StrEnum):
             LoopStatus.MERGED: "已合并终态（PR merged，本地自动化终结）",
         }
         return labels[self]
-
 
 class PauseReason(StrEnum):
     DIRTY_WORKTREE = "dirty-worktree"
@@ -172,13 +147,11 @@ class PauseReason(StrEnum):
         }
         return labels[self]
 
-
 class LedgerStatus(StrEnum):
     ACTIVE = "active"
     CONVERGED = "converged"
     ESCALATED = "escalated"
     UNSUBSCRIBED = "unsubscribed"
-
 
 class LedgerFreshness(StrEnum):
     CURRENT = "current"
@@ -192,7 +165,6 @@ class LedgerFreshness(StrEnum):
             LedgerFreshness.MISSING: "无有效 Review Ledger",
         }
         return labels[self]
-
 
 class FindingSeverity(StrEnum):
     IMPORTANT = "Important"
@@ -212,22 +184,18 @@ class FindingSeverity(StrEnum):
             return cls.PRE_EXISTING
         return None
 
-
 class ReviewError(Exception):
-    """Domain or validation failure (CLI exit code 1)."""
+    """Domain or validation failure (CLI exit code 1); redaction happens at outer boundaries."""
 
     def __init__(self, message: str) -> None:
-        super().__init__(SecretRedactor().redact(message))
-        self.message = SecretRedactor().redact(message)
-
+        super().__init__(message)
+        self.message = message
 
 class ReviewUsageError(ReviewError):
     """Invalid CLI arguments or non-git --root path (CLI exit code 2)."""
 
-
 class ReviewStateCorruptedError(ReviewError):
     """Persisted loop state is unreadable or invalid; never overwrite it blindly."""
-
 
 class ReviewPortErrorKind(StrEnum):
     NOT_FOUND = "not_found"
@@ -252,9 +220,8 @@ class ReviewPortErrorKind(StrEnum):
             429: cls.RATE_LIMIT,
         }.get(code, cls.OTHER)
 
-
 class ReviewPortError(ReviewError):
-    """Outer adapter failure carrying typed kind and redacted detail."""
+    """Outer adapter failure carrying typed kind and domain detail."""
 
     def __init__(
         self,
@@ -263,13 +230,11 @@ class ReviewPortError(ReviewError):
         status_code: int | None = None,
         kind: ReviewPortErrorKind | None = None,
     ) -> None:
-        clean = SecretRedactor().redact(detail)
-        super().__init__(f"{operation}: {clean}")
+        super().__init__(f"{operation}: {detail}")
         self.operation = operation
-        self.detail = clean
+        self.detail = detail
         self.status_code = status_code
         self.kind = kind if kind is not None else ReviewPortErrorKind.from_status(status_code)
-
 
 @dataclass(frozen=True)
 class IssueComment:
@@ -279,7 +244,6 @@ class IssueComment:
     url: str = ""
     created_at: str = ""
     updated_at: str = ""
-
 
 @dataclass(frozen=True)
 class ReviewIdentity:
@@ -303,7 +267,6 @@ class ReviewIdentity:
 
     def accepts(self, login: str) -> bool:
         return bool(login) and login in self.trusted_logins()
-
 
 @dataclass(frozen=True)
 class Finding:
@@ -378,7 +341,6 @@ class Finding:
             return text[: max_length - 1] + "…"
         return text
 
-
 @dataclass(frozen=True)
 class FindingClassification:
     open_important: tuple[Finding, ...] = ()
@@ -411,7 +373,6 @@ class FindingClassification:
     @property
     def requires_confirmation(self) -> bool:
         return bool(self.ambiguous_important)
-
 
 @dataclass(frozen=True)
 class ReviewLedger:
@@ -457,14 +418,12 @@ class ReviewLedger:
             pre_existing=pre_existing,
         )
 
-
 @dataclass(frozen=True)
 class DecodedLedgerMarker:
     """One decoded Ledger marker fact (raw token plus decoded JSON data or None)."""
 
     token: str
     data: Any
-
 
 class LedgerCodec:
     """Domain rules for Action-authored sticky Review Ledger markers and schema."""
@@ -530,14 +489,12 @@ class LedgerCodec:
             verdict=verdict_str,
         )
 
-
 @dataclass(frozen=True)
 class ReviewAssetInfo:
     action_repo: str
     action_sha: str
     default_review_model: str
     review_model_variable: str = DEFAULT_MODEL_VARIABLE
-
 
 @dataclass(frozen=True)
 class ReviewStandardSnapshot:
@@ -574,7 +531,6 @@ class ReviewStandardSnapshot:
             values.append(val)
         return cls(action_sha=values[0], review_model=values[1], rules_fingerprint=values[2])
 
-
 @dataclass(frozen=True)
 class LedgerAssessment:
     has_ledger: bool
@@ -587,22 +543,6 @@ class LedgerAssessment:
     max_rounds: int
     classification: FindingClassification
     max_nits: int = DEFAULT_MAX_NITS
-
-    def verdict_zh(self) -> str:
-        if self.converged:
-            return "已收敛（当前 head 对应 Review Ledger status=converged）"
-        if not self.has_ledger:
-            return "未收敛（无有效 Review Ledger；绝不依据 check 绿色或 exit 0 判通过）"
-        if self.freshness == LedgerFreshness.STALE:
-            return "未收敛（过期评审：Ledger head 与当前/预期 head 不一致，不驱动修复）"
-        if self.escalated:
-            return "未收敛（Ledger escalated 升级态，含轮次上限或 A→B→A 震荡可能；绝不自动重置预算）"
-        if self.round_limit_reached:
-            return f"未收敛（已达 {self.max_rounds} 轮上限且仍有 open Important，需人工显式处理）"
-        if self.needs_confirmation:
-            return "未收敛（存在含义歧义或与他人冲突的开放 Important，需暂停确认而非强行修改）"
-        return "未收敛（当前 head 尚无 status=converged 的 Review Ledger）"
-
 
 class ReviewPolicy:
     """Domain rules for Ledger assessment, model override, and standard snapshots."""
@@ -732,16 +672,6 @@ class ReviewPolicy:
         current_branch: str | None,
     ) -> ResolvedTarget:
         return self.status_rules.resolve_query_target(snapshot, session_id, selector, origin_repo, worktree_root, current_branch)
-
-    def merge_overview_lines(
-        self,
-        pr: ReviewPr,
-        required_checks: Sequence[CheckItem],
-        other_checks: Sequence[CheckItem],
-        activity: ReviewActivityOverview,
-    ) -> list[str]:
-        return self.status_rules.merge_overview_lines(pr, required_checks, other_checks, activity)
-
 
 @dataclass
 class ReviewLoop:
@@ -1402,7 +1332,6 @@ class ReviewLoop:
             last_lightweight_check_at=float(llc) if llc is not None else None,
         )
 
-
 @dataclass(frozen=True)
 class LoopStoreSnapshot:
     """Read-only snapshot of persisted cursor loops and session slot mappings."""
@@ -1422,7 +1351,6 @@ class LoopStoreSnapshot:
             return None
         return self.loop_by_key(key)
 
-
 @dataclass(frozen=True)
 class ReviewSummary:
     author: str
@@ -1434,7 +1362,6 @@ class ReviewSummary:
     def state_upper(self) -> str:
         return self.state.upper()
 
-
 @dataclass(frozen=True)
 class ReviewComment:
     """One inline review comment node within a review thread."""
@@ -1442,7 +1369,6 @@ class ReviewComment:
     author: str = ""
     body: str = ""
     url: str = ""
-
 
 @dataclass(frozen=True)
 class ReviewThread:
@@ -1454,7 +1380,6 @@ class ReviewThread:
     body: str = ""
     is_outdated: bool = False
     replies: tuple[ReviewComment, ...] = ()
-
 
 @dataclass(frozen=True)
 class CheckItem:
@@ -1478,11 +1403,6 @@ class CheckItem:
             "TIMED_OUT",
             "ACTION_REQUIRED",
         )
-
-    def display_state(self) -> str:
-        parts = [p for p in (self.state, self.bucket or self.conclusion) if p]
-        return "/".join(parts) if parts else (self.conclusion or "UNKNOWN")
-
 
 @dataclass(frozen=True)
 class ReviewPr:
@@ -1522,7 +1442,6 @@ class ReviewPr:
     def has_label(self, label: str) -> bool:
         return label in self.labels
 
-
 @dataclass(frozen=True)
 class LocalReadiness:
     is_git_repo: bool
@@ -1532,31 +1451,6 @@ class LocalReadiness:
     git_flow_detail: str = ""
     ai_asset_version: str = ""
     workflow_rel_path: str = ""
-
-    def git_flow_line(self) -> str:
-        if self.git_flow_ready:
-            return f"已就绪（本地 develop 与标准 workflow 均存在：{self.git_flow_detail}）"
-        return f"未就绪（{self.git_flow_detail}）"
-
-    def ai_review_line(self, secret_disabled: bool) -> str:
-        rel = self.workflow_rel_path or ".github/workflows/claude-review.yml"
-        if secret_disabled:
-            return (
-                f"因缺 ANTHROPIC_API_KEY secret 而禁用（本地禁用标记生效，资产本地存在={self.ai_workflow_present}；"
-                "远端跳过 AI 评审，本地不发订阅命令/label、不启动 watcher。请在 GitHub 仓库 Settings -> "
-                "Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY（切勿在对话粘贴 API key），"
-                "配置后重跑 init 清除禁用标记）"
-            )
-        if self.ai_workflow_present:
-            return (
-                f"本地资产已存在且未处于缺 secret 禁用状态（{rel}，已启用/可评审；"
-                "AI Reviewer 只读评审，本地修复由当前会话模型执行）"
-            )
-        return (
-            f"本地未检测到 AI review workflow 资产（{rel}；尚未部署或不在工作区/本地 develop 树，"
-            "可运行 init 部署）"
-        )
-
 
 @dataclass(frozen=True)
 class PrTarget:
@@ -1569,14 +1463,12 @@ class PrTarget:
             return self.url
         return str(self.number) if self.number is not None else ""
 
-
 @dataclass(frozen=True)
 class ResolvedTarget:
     loop: ReviewLoop | None
     target: PrTarget
     note: str = ""
     ambiguous: bool = False
-
 
 @dataclass(frozen=True)
 class ContextConsistency:
@@ -1597,12 +1489,6 @@ class ContextConsistency:
             and self.remote_head_ok
         )
 
-    def mark(self, value: bool) -> str:
-        if not self.checked:
-            return "未检查"
-        return "一致" if value else "不一致"
-
-
 @dataclass(frozen=True)
 class ReviewActivityOverview:
     human_reviews_total: int
@@ -1614,21 +1500,11 @@ class ReviewActivityOverview:
     human_threads_total: int
     unresolved_human_threads: int
 
-    def summary_zh(self) -> str:
-        return (
-            f"人工/非本 Action review: 共 {self.human_reviews_total} 条"
-            f"（CHANGES_REQUESTED={self.changes_requested}, APPROVED={self.approved}, COMMENTED={self.commented}）；"
-            f"review 线程: 全部 {self.threads_total} 条，未解决 {self.unresolved_threads_total} 条，"
-            f"其中未解决人工线程 {self.unresolved_human_threads} 条（人工线程 {self.human_threads_total} 条）"
-        )
-
-
 @dataclass(frozen=True)
 class StatusQuery:
     start: Path
     selector: str | None = None
     session_id: str = ""
-
 
 @dataclass(frozen=True)
 class StatusReport:
@@ -1656,192 +1532,9 @@ class StatusReport:
     required_checks: tuple[CheckItem, ...]
     other_checks: tuple[CheckItem, ...]
     activity: ReviewActivityOverview | None
-    merge_overview_lines: tuple[str, ...]
     subscription_label: str = SUBSCRIPTION_LABEL
     state_error: str = ""
     exit_code: int = 0
-
-    def format_lines(self) -> list[str]:
-        lines = ["=== Sagittarius AI 评审循环状态（status 严格只读诊断） ==="]
-        lines.extend(self._readiness_lines())
-        lines.extend(self._context_lines())
-        lines.extend(self._loop_lines())
-        lines.extend(self._ledger_lines())
-        lines.extend(self._snapshot_lines())
-        lines.append("[6. PR 状态、必需检查、其他 CI、人工线程与可合并概况（与评审收敛分开）]")
-        if self.pr is None or self.activity is None:
-            lines.append("  无目标 PR（未接管或选择有歧义），未执行 PR 远端诊断。")
-        else:
-            lines.extend(self.merge_overview_lines)
-        return lines
-
-    def _readiness_lines(self) -> list[str]:
-        return [
-            "[1. Git Flow 与 AI review 就绪/启用状态]",
-            f"  Git Flow readiness: {self.readiness.git_flow_line()}",
-            f"  AI review readiness/启用状态: {self.readiness.ai_review_line(self.secret_disabled)}",
-        ]
-
-    def _context_lines(self) -> list[str]:
-        loop = self.resolution.loop
-        pr = self.pr
-        branch_txt = self.current_branch or "detached（或不在分支上）"
-        lines = [
-            "[2. Session / Worktree / 分支 / Head 一致性]",
-            f"  根 session_id: {self.session_id or '未指定'}",
-        ]
-        if loop is not None:
-            lines.extend([
-                f"  绑定 PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
-                f"  worktree: 记录={loop.worktree} 实际={self.root}（{self.context.mark(self.context.worktree_ok)}）",
-                f"  当前分支: {branch_txt}；记录远端 head 分支={loop.head_branch}，本地映射分支={loop.local_branch}（{self.context.mark(self.context.branch_ok)}）",
-                f"  预期跟踪 head_sha: {loop.head_sha}；本地 HEAD: {self.local_head or '未知'}；远端 PR headRefOid: {(pr.head_sha if pr else '未知')}",
-            ])
-        else:
-            lines.append(f"  绑定 PR: 未接管（repo 查询目标={self.repo or '无'}）")
-            lines.append(f"  worktree: 实际={self.root}；当前分支: {branch_txt}；本地 HEAD: {self.local_head or '未知'}")
-        lines.extend([
-            f"  本地 origin 仓库: {self.origin_repo or '无 GitHub origin'}（查询仓库: {self.repo or '无'}）",
-            f"  一致性核对: session={self.context.mark(self.context.session_ok)} worktree={self.context.mark(self.context.worktree_ok)} "
-            f"branch={self.context.mark(self.context.branch_ok)} local_head={self.context.mark(self.context.local_head_ok)} "
-            f"remote_head={self.context.mark(self.context.remote_head_ok)}",
-            f"  工作区未提交改动: {self.dirty_count} 项（status 不清理、不 stash、不改代码）",
-            f"  选择说明: {self.resolution.note or '显式指定 PR'}",
-        ])
-        return lines
-
-    def _loop_lines(self) -> list[str]:
-        loop = self.resolution.loop
-        lines = ["[3. 本地评审循环状态]"]
-        if self.state_error:
-            lines.append(f"  本地状态文件损坏: {self.state_error}（status 未写入或覆盖任何状态文件）")
-        if loop is None:
-            lines.append("  本地循环状态: 未接管")
-            lines.append("  pause_reason: 无")
-            return lines
-        lines.append(f"  本地循环状态: {loop.status.value}（{loop.status.label_zh()}）")
-        if loop.pause_reason is not None:
-            lines.append(f"  pause_reason: {loop.pause_reason.value}（{loop.pause_reason.label_zh()}）")
-        else:
-            lines.append("  pause_reason: 无")
-        lines.extend([
-            f"  Ledger 游标: round={loop.cursor_round} head={loop.cursor_head_sha or '无'} "
-            f"generation={loop.cursor_generation} fingerprint={loop.cursor_fingerprint or '无'}",
-            f"  watcher 租约: lease_id={loop.lease_id or '无'} generation={loop.lease_generation}；"
-            f"等待窗口: start={loop.wait_started_at} deadline={loop.wait_deadline_at}",
-            f"  订阅意图标记={loop.subscription_requested}，外部停止标记={loop.external_stop_detected}",
-        ])
-        if loop.status == LoopStatus.PENDING:
-            lines.append(
-                f"  pending 本地保留与不活跃提示: draft 待就绪登记时间 created_at={loop.created_at}，"
-                f"最近轻量核对 last_lightweight_check_at={loop.last_lightweight_check_at}；"
-                f"本地保留期参考 {int(PENDING_RETENTION_SECONDS)} 秒（24h），超过 {int(PENDING_INACTIVITY_NOTICE_SECONDS)} 秒未就绪提醒用户关注不活跃 draft；"
-                "status 只报告不清理，无后台常驻自旋或驻留进程。"
-            )
-            if self.pr is not None and self.pr.is_open and not self.pr.is_draft:
-                lines.append(
-                    "  提示: draft 已转 ready 待订阅（status 严格只读，不写状态、不发订阅评论、不改 label、不启动等待；"
-                    "后续本会话 Bash 轻量核对或显式 resume/attach 发现 ready 后自动经共享订阅用例衔接）"
-                )
-        if loop.status == LoopStatus.PAUSED:
-            lines.append(f"  费用与远端订阅提示: {SESSION_CLOSED_COST_NOTICE}")
-        elif loop.subscription_requested:
-            lines.append(
-                f"  远端订阅与费用提示: 远端 {self.subscription_label} 评审订阅仍保留，后续推送仍可能产生 Anthropic API 费用；"
-                f"如需彻底停止远端订阅请用 `review stop` 或在 GitHub 评论 `{STOP_COMMAND}`。"
-            )
-        return lines
-
-    def _ledger_lines(self) -> list[str]:
-        a = self.assessment
-        c = a.classification
-        max_nits = a.max_nits
-        lines = [
-            "[4. Review Ledger 与收敛判定（唯一评审事实源，非 workflow check 绿色或进程 exit 0）]",
-            f"  AI 评审收敛判定: {a.verdict_zh()}",
-        ]
-        sticky = self.sticky_comment
-        if sticky is not None:
-            lines.append(f"  sticky 评论来源: 作者={sticky.author} comment_id={sticky.id} url={sticky.url}")
-        else:
-            lines.append("  sticky 评论来源: 未找到 Action 本人发布的 sticky summary 顶层 issue 评论")
-        if self.ledger is not None:
-            l = self.ledger
-            lines.append(
-                f"  Ledger 字段: round={l.round} status={l.status.value} "
-                f"last_reviewed_head_sha={l.last_reviewed_head_sha}"
-            )
-        else:
-            lines.append("  Ledger 字段: 无有效 Review Ledger（标记缺失、非 Action 作者、base64/JSON 损坏或 version!=1/status 非法）")
-        lines.append(f"  评审新鲜度: {a.freshness.label_zh()}")
-        lines.append(f"  open Important 计数: {c.open_important_count}（可执行候选 {c.actionable_count} 条）")
-        for item in c.open_important:
-            tag = "可执行候选" if item.is_actionable else "歧义/冲突需暂停确认"
-            lines.append(f"    - {self._finding_text(item)} [{tag}]")
-        lines.append(
-            f"  歧义/冲突 Important: {c.ambiguous_count} 条需暂停确认（status 只读不改循环状态）"
-            if c.ambiguous_count
-            else "  歧义/冲突 Important: 0 条"
-        )
-        if a.escalated:
-            lines.append("  轮次上限/升级: escalated 升级态（含 A→B→A 震荡可能），绝不自动重置轮次预算或重发触发")
-        elif a.round_limit_reached:
-            lines.append(f"  轮次上限/升级: 已达 {a.max_rounds} 轮上限且仍有 open Important，不自动进入第 {a.max_rounds + 1} 轮修复")
-        else:
-            lines.append("  轮次上限/升级: 未触发轮次上限或 escalated")
-        lines.append(
-            f"  Nit 摘要（仅展示，不自动修复、不单独触发 commit、不阻塞收敛；展示 {c.nit_display_count}/{c.nit_total} 条，上限 {max_nits}）:"
-        )
-        for nit in c.nits:
-            lines.append(f"    - {self._finding_text(nit)}")
-        lines.append(
-            f"  Pre-existing 摘要（仅展示汇总计数与列表，不自动修复、不阻塞收敛；共 {c.pre_existing_count} 条）:"
-        )
-        for pe in c.pre_existing:
-            lines.append(f"    - {self._finding_text(pe)}")
-        return lines
-
-    def _snapshot_lines(self) -> list[str]:
-        lines = [
-            "[5. 评审订阅 label 与评审标准快照]",
-        ]
-        if self.pr is None:
-            lines.append("  远端 claude-review:auto label: 未查询（未接管或无目标 PR）")
-        else:
-            has_label = self.pr.has_label(self.subscription_label)
-            lines.append(f"  远端 {self.subscription_label} label: {'存在' if has_label else '不存在'}")
-        lines.append(
-            f"  生效评审模型: {self.effective_model}（仓库变量 {self.model_variable} 覆盖，缺省默认 {self.default_model}）"
-        )
-        if self.snapshot_now is not None:
-            s = self.snapshot_now
-            lines.append(
-                f"  当前评审标准快照: action_sha={s.action_sha} review_model={s.review_model} rules_fingerprint={s.rules_fingerprint}"
-            )
-        else:
-            lines.append("  当前评审标准快照: 未计算（无目标 PR base 分支上下文）")
-        if self.snapshot_stored is not None:
-            st = self.snapshot_stored
-            lines.append(
-                f"  本地评审标准快照基线: action_sha={st.action_sha} review_model={st.review_model} rules_fingerprint={st.rules_fingerprint}"
-            )
-        else:
-            lines.append("  本地评审标准快照基线: 无本地快照基线")
-        if self.snapshot_now is None or self.snapshot_stored is None:
-            lines.append("  评审标准快照漂移: 未比较（无本地基线或无远端目标）")
-        elif self.snapshot_drift:
-            lines.append(
-                f"  评审标准快照漂移: 有漂移（变化字段: {', '.join(self.snapshot_drift)}；须显式 resume 校验后按新标准继续，不自动改码）"
-            )
-        else:
-            lines.append("  评审标准快照漂移: 无漂移")
-        return lines
-
-    @staticmethod
-    def _finding_text(item: Finding) -> str:
-        prefix = f"[{item.location}] " if item.location else ""
-        return f"{prefix}{item.brief()}"
-
 
 class StatusDomainRules:
     """Domain rules for PR/loop resolution, context consistency, and CI/merge reporting."""
@@ -2000,63 +1693,6 @@ class StatusDomainRules:
         pool = session_matches if session_matches else matches
         return max(pool, key=lambda l: (l.updated_at, l.pr_number))
 
-    def merge_overview_lines(
-        self,
-        pr: ReviewPr,
-        required_checks: Sequence[CheckItem],
-        other_checks: Sequence[CheckItem],
-        activity: ReviewActivityOverview,
-    ) -> list[str]:
-        lines = [
-            f"  PR 概况: state={pr.state} isDraft={pr.is_draft} mergeable={pr.mergeable or 'UNKNOWN'} "
-            f"mergeStateStatus={pr.merge_state_status or 'UNKNOWN'} reviewDecision={pr.review_decision or 'NONE'} "
-            f"head={pr.head_branch}@{pr.head_sha} base={pr.base_branch}",
-        ]
-        lines.append("  必需检查 git-flow（仅作可合并与诊断参考，绝不判定 AI 评审通过或失败）:")
-        if required_checks:
-            for c in required_checks:
-                url_txt = f" {c.url}" if c.url else ""
-                lines.append(f"    - {c.name}: {c.display_state()}{url_txt}")
-        else:
-            lines.append("    - 未查询到 git-flow 必需检查记录")
-
-        lines.append("  其他 CI 诊断（普通 CI 失败只报告，不属于自动修复范围，不属于本循环职责）:")
-        if other_checks:
-            for c in other_checks:
-                url_txt = f" {c.url}" if c.url else ""
-                suffix = "（普通 CI 失败，非本循环自动修复范围）" if c.is_failing else ""
-                lines.append(f"    - {c.name}: {c.display_state()}{url_txt}{suffix}")
-        else:
-            lines.append("    - 无其他 CI 检查记录")
-
-        lines.append(f"  人工 review 与线程概况: {activity.summary_zh()}")
-        blockers: list[str] = []
-        if not pr.is_open:
-            blockers.append(f"PR 状态非 OPEN（{pr.state}）")
-        if pr.is_draft:
-            blockers.append("PR 仍为 draft")
-        if pr.mergeable.upper() == "CONFLICTING":
-            blockers.append("mergeable=CONFLICTING（与 base 存在合并冲突）")
-        if pr.merge_state_status.upper() in ("BLOCKED", "DIRTY"):
-            blockers.append(f"mergeStateStatus={pr.merge_state_status}")
-        if not required_checks:
-            blockers.append("必需检查 git-flow 未就绪")
-        elif not all(c.is_passing for c in required_checks):
-            blockers.append("必需检查 git-flow 未通过")
-        if activity.changes_requested > 0:
-            blockers.append(f"人工 CHANGES_REQUESTED={activity.changes_requested}")
-        if activity.unresolved_human_threads > 0:
-            blockers.append(f"未解决人工 review 线程={activity.unresolved_human_threads}")
-
-        if blockers:
-            lines.append(f"  可合并概况（与 AI 评审收敛分开报告）: 存在合并阻塞因素（{'；'.join(blockers)}）")
-        elif pr.mergeable.upper() in ("", "UNKNOWN"):
-            lines.append("  可合并概况（与 AI 评审收敛分开报告）: GitHub mergeable 计算中/未知，未发现明确规则阻塞")
-        else:
-            lines.append("  可合并概况（与 AI 评审收敛分开报告）: 未发现明显合并阻塞因素（仍以分支保护规则与人工审核为准）")
-        return lines
-
-
 @dataclass(frozen=True)
 class BranchMappingFacts:
     """Pure local git facts used by AttachStopPolicy to verify branch/worktree mapping."""
@@ -2067,14 +1703,12 @@ class BranchMappingFacts:
     upstream_merge_ref: str | None
     remote_tracking_sha: str | None
 
-
 @dataclass(frozen=True)
 class AttachQuery:
     start: Path
     selector: str
     session_id: str = ""
     agent_id: str = ""
-
 
 @dataclass(frozen=True)
 class SubscriptionOutcome:
@@ -2085,6 +1719,14 @@ class SubscriptionOutcome:
     permission_denied: bool = False
     label_fallback_used: bool = False
     reason: str = ""
+
+@dataclass(frozen=True)
+class SupersededLoopFact:
+    """Domain facts about one superseded local loop's remote label observation."""
+
+    pr_number: int
+    label: str
+    has_remote_label: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -2104,57 +1746,13 @@ class AttachReport:
     label_fallback_used: bool = False
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
-    superseded_lines: tuple[str, ...] = ()
-
-    def format_lines(self) -> list[str]:
-        if self.exit_code != 0 and not self.loop_status:
-            lines = [f"review attach 拒绝接管（退出码 {self.exit_code}）：未改代码、未发远端写、未写入本地循环状态"]
-            lines.append("失败原因:")
-            lines.extend(f"  - {item}" for item in self.failures)
-            lines.extend(f"  提示: {item}" for item in self.notes)
-            return lines
-
-        lines = [f"review attach 结果（退出码 {self.exit_code}）：PR #{self.pr_number or '?'} {self.pr_url}"]
-        lines.extend([
-            f"  仓库: {self.repo}；worktree: {self.worktree}；根 session_id: {self.session_id}",
-            f"  接管确切 head_sha: {self.head_sha or '未知'}",
-            f"  初始本地循环状态: {self.loop_status or '未绑定'}",
-        ])
-        if self.pause_reason is not None:
-            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
-        if self.is_draft:
-            lines.append(
-                f"  draft PR 只登记 pending：未发送 {ALWAYS_COMMAND} 订阅评论、未添加 {SUBSCRIPTION_LABEL} label、未启动持续 watcher。"
-            )
-        elif self.loop_status == LoopStatus.WATCHING.value:
-            comment_txt = "本次发送一次精确单行评论" if self.comment_sent else "订阅意图标记已存在，本次未重复发送评论"
-            label_txt = f"{SUBSCRIPTION_LABEL} label 已确认在 PR 上"
-            if self.label_fallback_used:
-                label_txt += "（观察窗口内 label 未出现，已由本地 gh label 接口兜底补齐）"
-            lines.append(f"  评审订阅: {comment_txt}；{label_txt}")
-        if self.failures:
-            lines.append("失败/未满足原因:")
-            lines.extend(f"  - {item}" for item in self.failures)
-        if self.superseded_lines:
-            lines.append("[旧循环接管处置]")
-            lines.extend(f"  {line}" for line in self.superseded_lines)
-        lines.extend(f"  {line}" for line in self.notes)
-        if self.exit_code == 0 and self.loop_status == LoopStatus.WATCHING.value and self.pr_number:
-            lines.append(
-                "  后续公共有界等待入口衔接（单段 ≤540s 轮询由公共等待子命令执行）: "
-                f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review wait {self.pr_number} '
-                f"--root {self.worktree} --session-id {self.session_id}"
-            )
-            lines.append(f'  只读诊断入口: python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review status {self.pr_number} --root {self.worktree}')
-        return lines
-
+    superseded: tuple[SupersededLoopFact, ...] = ()
 
 class SubscriptionPlanKind(StrEnum):
     SEND_ALWAYS = "send_always"
     ENSURE_LABEL_ONLY = "ensure_label_only"
     NOOP_SUBSCRIBED = "noop_subscribed"
     REFUSE = "refuse"
-
 
 class AttachStopPolicy:
     """Domain rules for attach/stop validation, mapping, subscription, and bounded windows."""
@@ -2363,13 +1961,11 @@ class AttachStopPolicy:
             snapshot, session_id, selector, origin_repo, worktree_root, current_branch
         )
 
-
 @dataclass(frozen=True)
 class StopQuery:
     start: Path
     selector: str | None = None
     session_id: str = ""
-
 
 @dataclass(frozen=True)
 class StopReport:
@@ -2387,60 +1983,6 @@ class StopReport:
     ledger_read_error: str = ""
     failures: tuple[str, ...] = ()
 
-    def format_lines(self) -> list[str]:
-        lines = [f"review stop 结果（退出码 {self.exit_code}）"]
-        if self.pr_number is not None:
-            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
-        if self.local_note:
-            lines.append(f"  本地处理: {self.local_note}")
-        if self.target_note:
-            lines.append(f"  目标解析: {self.target_note}")
-        if self.failures:
-            lines.append("  失败原因:")
-            lines.extend(f"    - {item}" for item in self.failures)
-        if self.exit_code != 0 and not self.comment_sent and not self.label_removed and not self.local_note:
-            return lines
-
-        if self.comment_sent:
-            lines.append(f"  远端评论: 已发送一次精确单行顶层评论 {STOP_COMMAND}")
-        elif self.comment_error:
-            lines.append(f"  远端评论发送失败（不重试）: {self.comment_error}")
-
-        label = SUBSCRIPTION_LABEL
-        if self.label_removed:
-            if self.ledger_status == LedgerStatus.UNSUBSCRIBED:
-                lines.append(
-                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；远端 sticky Ledger 已确认为 unsubscribed"
-                )
-            elif self.ledger_status == LedgerStatus.ACTIVE:
-                lines.append(
-                    "  label 已移除、远端增量复审已停止；Ledger 状态文本待命令 workflow 在默认分支可用后同步为 unsubscribed"
-                    "（当前 Action sticky Ledger status=active，未谎报 Ledger 已更新）"
-                )
-            elif self.ledger_status is not None:
-                lines.append(
-                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；"
-                    f"当前 sticky Ledger status={self.ledger_status.value}（非 unsubscribed，如实报告未改写）"
-                )
-            else:
-                lines.append(
-                    f"  label 已移除（{label} 已确认不在 PR 上）、远端增量复审已停止；"
-                    f"未检测到 Action 本人发布的有效 sticky Review Ledger，如实报告（不谎称 Ledger 已同步）"
-                )
-        else:
-            lines.append(f"  {label} label 移除未能确认：远端 label 仍可能存在，synchronize 复审风险未解除，请人工核查权限")
-
-        if self.label_error:
-            lines.append(f"  label 接口错误: {self.label_error}")
-        if self.ledger_read_error:
-            lines.append(f"  Ledger 只读核对失败（不影响 label 层结论，如实报告）: {self.ledger_read_error}")
-        lines.append(
-            "  边界声明: stop 绝不关闭/合并 PR、不删除分支、不 revert/reset 提交、不改代码、不 resolve/dismiss 任何 review 线程。"
-        )
-        return lines
-
-
-
 @dataclass(frozen=True)
 class VerificationProcessResult:
     """Result of one native verification process invocation (argv array execution)."""
@@ -2449,7 +1991,7 @@ class VerificationProcessResult:
     stdout: str = ""
     stderr: str = ""
     timed_out: bool = False
-
+    output_tail: str = ""
 
 @dataclass(frozen=True)
 class VerificationCommand:
@@ -2458,10 +2000,6 @@ class VerificationCommand:
     argv: tuple[str, ...]
     source: str
     reason: str = ""
-
-    def display(self) -> str:
-        return shlex.join(list(self.argv))
-
 
 @dataclass(frozen=True)
 class VerificationPlan:
@@ -2474,7 +2012,6 @@ class VerificationPlan:
     def is_empty(self) -> bool:
         return not self.commands
 
-
 @dataclass(frozen=True)
 class VerificationInputs:
     """Domain facts parsed from existing native verification declarations."""
@@ -2485,7 +2022,6 @@ class VerificationInputs:
     package_scripts: tuple[tuple[str, str], ...] = ()
     present_files: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
-
 
 class VerificationPolicy:
     """Pure native verification discovery, relevance ordering, and summary rules."""
@@ -2518,11 +2054,9 @@ class VerificationPolicy:
         self,
         per_command_timeout_seconds: float = 180.0,
         total_timeout_seconds: float = 600.0,
-        tail_max_chars: int = 2000,
     ) -> None:
         self.per_command_timeout_seconds = per_command_timeout_seconds
         self.total_timeout_seconds = total_timeout_seconds
-        self.tail_max_chars = tail_max_chars
 
     def discover(self, inputs: VerificationInputs) -> VerificationPlan:
         py_group: list[VerificationCommand] = []
@@ -2617,21 +2151,6 @@ class VerificationPolicy:
                 selected.append(name)
         return tuple(selected)
 
-    def tail_summary(self, stdout: str, stderr: str, max_chars: int | None = None) -> str:
-        limit = self.tail_max_chars if max_chars is None else max_chars
-        parts: list[str] = []
-        clean_out = (stdout or "").strip("\n")
-        clean_err = (stderr or "").strip("\n")
-        if clean_out:
-            parts.append(clean_out)
-        if clean_err:
-            parts.append(clean_err)
-        combined = "\n".join(parts)
-        combined = SecretRedactor().redact(combined)
-        if len(combined) > limit:
-            return "…（尾部截断）…\n" + combined[-max(0, limit - 20) :]
-        return combined
-
     def non_interactive_env(self) -> dict[str, str]:
         return {
             "CI": "true",
@@ -2648,13 +2167,11 @@ class VerificationPolicy:
         suffixes = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
         return any(p.endswith(suffixes) for p in paths)
 
-
 @dataclass(frozen=True)
 class PrepareQuery:
     start: Path
     selector: str
     session_id: str = ""
-
 
 @dataclass(frozen=True)
 class PrepareGateFacts:
@@ -2672,7 +2189,6 @@ class PrepareGateFacts:
     verification_plan: VerificationPlan = field(default_factory=VerificationPlan)
     human_signals: HumanSignalAssessment = field(default_factory=lambda: HumanSignalAssessment())
 
-
 @dataclass(frozen=True)
 class PrepareDecision:
     enter_fixing: bool = False
@@ -2683,7 +2199,6 @@ class PrepareDecision:
     non_code_important: tuple[Finding, ...] = ()
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
-
 
 @dataclass(frozen=True)
 class PrepareReport:
@@ -2708,94 +2223,12 @@ class PrepareReport:
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
-    def format_lines(self) -> list[str]:
-        lines = [f"review prepare 结果（退出码 {self.exit_code}）"]
-        if self.pr_number is not None:
-            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
-        lines.extend([
-            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}；head_sha: {self.head_sha or '未知'}",
-            f"  本地循环状态: {self.loop_status or '未绑定'}",
-        ])
-        if self.pause_reason is not None:
-            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
-        lines.append(
-            f"  是否进入 fixing: {'是（仅门禁与计划，未改代码、未提交、未推送）' if self.entered_fixing else '否'}"
-        )
-
-        lines.append("[1. 开放 Important 可执行修复摘要（仅 AI Reviewer 含义明确的 Important）]")
-        if self.code_important:
-            for item in self.code_important:
-                loc = f"[{item.location}] " if item.location else ""
-                fp = f" (fingerprint={item.fingerprint})" if item.fingerprint else ""
-                lines.append(f"  - {loc}{item.brief(240)}{fp}")
-        else:
-            lines.append("  - 无可执行的开放 Important 代码问题")
-        lines.append("[2. 修复范围边界（不自动修改的非代码/非本票范围内容）]")
-        if self.non_code_important:
-            lines.append("  排除的图像/截图/设计稿/视觉稿等非代码产物 Important（绝不自动修改）:")
-            for item in self.non_code_important:
-                loc = f"[{item.location}] " if item.location else ""
-                lines.append(f"  - {loc}{item.brief()}")
-        lines.append(
-            f"  Nit 与 Pre-existing 不触发修复、不进入改码、不单独提交（Nit 展示 {len(self.nit_preview)}/{self.nit_total} 条；Pre-existing {len(self.pre_existing)} 条）:"
-        )
-        for nit in self.nit_preview:
-            lines.append(f"    - Nit: {nit.brief()}")
-        for pe in self.pre_existing[:5]:
-            lines.append(f"    - Pre-existing: {pe.brief()}")
-        lines.append("  人工意见不属于自动修复意见：人工修改要求/反对/歧义会触发 paused(human-review)，绝不照人工意见自动改码。")
-        lines.append("  普通 CI 检查失败只列出诊断、绝不自动修复（修复范围严格限定 AI Reviewer 的 Important 代码问题）:")
-        if self.other_failing_checks:
-            for chk in self.other_failing_checks:
-                url_txt = f" {chk.url}" if chk.url else ""
-                lines.append(f"    - {chk.name}: {chk.display_state()}{url_txt}（普通 CI 失败，非自动修复范围）")
-        else:
-            lines.append("    - 当前未查询到其他失败的普通 CI 检查（git-flow 必需检查亦不属自动改码依据）")
-
-        lines.append("[3. 原生验证计划（严格使用目标仓库既有声明，绝不新建 scripts/ 或改写 Makefile/package.json）]")
-        if self.verification_plan.is_empty:
-            lines.append("  缺少可识别验证方式（未找到仓库已声明的原生验证入口）")
-        else:
-            for idx, cmd in enumerate(self.verification_plan.commands, start=1):
-                lines.append(f"  {idx}. {cmd.display()}  [来源: {cmd.source}；{cmd.reason}]")
-
-        lines.append("[4. 人工评审信号与普通讨论（保护人的权威；人工意见绝不进入自动改码清单）]")
-        if self.human_signals.has_blocking:
-            lines.append("  阻塞性人工评审信号（触发 paused(human-review)，需人工处理并显式 resume，本地绝不 resolve/dismiss）:")
-            for item in self.human_signals.blocking:
-                loc = f" [{item.location}]" if item.location else ""
-                url_txt = f" {item.url}" if item.url else ""
-                lines.append(f"    - {item.kind.value}{loc} ({item.source}) {item.author}: {item.summary}{url_txt}")
-        else:
-            lines.append("  无阻塞性人工评审信号（CHANGES_REQUESTED/修改要求/反对/歧义均为 0）。")
-        if self.human_signals.discussion:
-            lines.append("  普通讨论/背景/问答（只展示，不阻塞，不自动照改）:")
-            for item in self.human_signals.discussion[:10]:
-                lines.append(f"    - [{item.source}] {item.author}: {item.summary}")
-
-        if self.failures:
-            lines.append("  未进入修复/门禁失败原因:")
-            lines.extend(f"    - {item}" for item in self.failures)
-        lines.extend(f"  说明: {note}" for note in self.notes)
-        lines.append(
-            "  下一步（由当前会话模型执行改码，本插件绝不启动后台 LLM 进程改码）: "
-            f"当前会话模型在绑定 worktree 用常规 Edit/Write 修复上述 Important；改码后运行原生验证协作入口: "
-            f"{ReviewFixPolicy().verify_command(self.pr_number or 0, self.worktree, self.session_id)}"
-        )
-        lines.append(
-            "  边界声明: review prepare 绝不 git commit / git push，绝不运行 git stash / git reset --hard / checkout -- . 或 fetch 覆盖，"
-            "绝不写 settings.json / REVIEW.md，绝不调用 resolve thread 或 dismiss review。"
-        )
-        return lines
-
-
 class HumanSignalKind(StrEnum):
     CHANGES_REQUESTED = "changes_requested"
     CHANGE_REQUEST = "change_request"
     OBJECTION = "objection"
     AMBIGUOUS = "ambiguous"
     DISCUSSION = "discussion"
-
 
 @dataclass(frozen=True)
 class HumanSignalItem:
@@ -2810,7 +2243,6 @@ class HumanSignalItem:
     def blocks(self) -> bool:
         return self.kind != HumanSignalKind.DISCUSSION
 
-
 @dataclass(frozen=True)
 class HumanSignalAssessment:
     blocking: tuple[HumanSignalItem, ...] = ()
@@ -2819,7 +2251,6 @@ class HumanSignalAssessment:
     @property
     def has_blocking(self) -> bool:
         return bool(self.blocking)
-
 
 class HumanReviewPolicy:
     """Conservative human-review signal classification protecting human authority.
@@ -2998,7 +2429,6 @@ class HumanReviewPolicy:
         clean = " ".join((text or "").split())
         return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
-
 class ReviewFixPolicy:
     """Domain rules for pre-fix gates, fix scope, human authority, and verification."""
 
@@ -3015,37 +2445,6 @@ class ReviewFixPolicy:
         self.verification_rules = verification_rules or VerificationPolicy()
         self.human_rules = human_rules or HumanReviewPolicy()
         self.max_rounds = max_rounds
-
-    def prepare_command(self, pr_number: int, worktree: str, session_id: str) -> str:
-        return (
-            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review prepare {pr_number} '
-            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
-        )
-
-    def open_important_wakeup_guidance(self, pr_number: int, worktree: str, session_id: str) -> str:
-        """Self-contained wakeup instruction naming #18 prepare/verify and #22 controlled publish entries."""
-        return (
-            f"PR #{pr_number} 当前 head 的 Review Ledger 含开放 Important，需要进入本地修复流程（由当前会话模型亲自改码，插件绝不代改）："
-            f"第一步先执行修复前门禁与验证计划入口 `{self.prepare_command(pr_number, worktree, session_id)}`"
-            "（确认 worktree/分支/干净现场/三方 head/非 draft/无冲突/Ledger 未过期未超轮/无阻塞人工意见/评审标准快照未变后进入 fixing）；"
-            f"门禁通过后由当前会话模型按上述 Important 代码问题在绑定 worktree `{worktree}` 修复（排除 Nit/Pre-existing/普通 CI 失败/图像与人工意见）；"
-            f"改码后运行原生验证协作入口 `{self.verify_command(pr_number, worktree, session_id)}`"
-            f"（验证缺失或失败不提交不推送并保留现场）；随后调用受控提交推送入口 `{self.publish_command(pr_number, worktree, session_id)}`"
-            "（另传 `--files <本轮明确修复文件相对路径>` 与 `--message \"fix: ...\"`；内部重跑全部门禁与原生验证，"
-            "验证通过后只暂存显式文件、至多一个 Conventional Commit，复核远端 head 后用 HEAD:refs/heads/<PR远端head分支> 推送并自动回 watching 续等）。"
-        )
-
-    def verify_command(self, pr_number: int, worktree: str, session_id: str) -> str:
-        return (
-            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review verify {pr_number} '
-            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
-        )
-
-    def publish_command(self, pr_number: int, worktree: str, session_id: str) -> str:
-        return (
-            f'python3 "${{CLAUDE_PLUGIN_ROOT}}/cli.py" review publish {pr_number} '
-            f"--root {shlex.quote(worktree)} --session-id {shlex.quote(session_id)}"
-        )
 
     def merge_gate(self, pr: ReviewPr) -> tuple[PauseReason | None, tuple[str, ...]]:
         mergeable = (pr.mergeable or "").upper()
@@ -3279,7 +2678,7 @@ class ReviewFixPolicy:
             first = failed_records[0] if failed_records else None
             detail = ""
             if first is not None:
-                detail = f"失败命令 {first.command.display()}，退出码={first.returncode}" + (
+                detail = f"失败命令 {" ".join(first.command.argv)}，退出码={first.returncode}" + (
                     "（超时）" if first.timed_out else ""
                 ) + f"；尾部摘要: {first.tail_summary[:400]}"
             return (
@@ -3367,12 +2766,10 @@ class ReviewFixPolicy:
             )
         return VerifyGateDecision(proceed=True)
 
-
 class VerificationOutcomeKind(StrEnum):
     PASSED = "passed"
     MISSING = "missing"
     FAILED = "failed"
-
 
 @dataclass(frozen=True)
 class CommandExecutionRecord:
@@ -3381,13 +2778,11 @@ class CommandExecutionRecord:
     tail_summary: str
     timed_out: bool = False
 
-
 @dataclass(frozen=True)
 class VerifyQuery:
     start: Path
     selector: str | None = None
     session_id: str = ""
-
 
 @dataclass(frozen=True)
 class VerifyGateFacts:
@@ -3399,14 +2794,12 @@ class VerifyGateFacts:
     local_head: str | None
     branch_facts: BranchMappingFacts
 
-
 @dataclass(frozen=True)
 class VerifyGateDecision:
     proceed: bool = False
     pause_reason: PauseReason | None = None
     close_terminal: bool = False
     failures: tuple[str, ...] = ()
-
 
 @dataclass(frozen=True)
 class VerifyReport:
@@ -3425,50 +2818,10 @@ class VerifyReport:
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
-    def format_lines(self) -> list[str]:
-        lines = [f"review verify 结果（退出码 {self.exit_code}）"]
-        if self.pr_number is not None:
-            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
-        lines.extend([
-            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}；head_sha: {self.head_sha or '未知'}",
-            f"  本地循环状态: {self.loop_status or '未绑定'}",
-        ])
-        if self.pause_reason is not None:
-            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
-        lines.append(f"  原生验证结论: {'全部通过' if self.verification_passed else '未通过/未执行'}")
-
-        lines.append("[原生验证计划与执行记录（参数数组执行、非交互环境、带单项与总超时）]")
-        if self.plan.is_empty:
-            lines.append("  计划: 缺少可识别验证方式")
-        else:
-            lines.append("  计划命令: " + ", ".join(c.display() for c in self.plan.commands))
-        for rec in self.records:
-            timeout_tag = "（超时终止）" if rec.timed_out else ""
-            lines.append(f"  - 命令: {rec.command.display()} -> 退出码={rec.returncode}{timeout_tag} [来源 {rec.command.source}]")
-            lines.append("    截断尾部摘要:")
-            if rec.tail_summary:
-                for line in rec.tail_summary.splitlines() or [rec.tail_summary]:
-                    lines.append(f"      {line}")
-            else:
-                lines.append("      （无输出）")
-
-        if self.failures:
-            lines.append("  失败/暂停原因:")
-            lines.extend(f"    - {item}" for item in self.failures)
-        lines.extend(f"  说明: {note}" for note in self.notes)
-        lines.append(
-            "  边界声明: review verify 绝不执行 git add/git commit/git push（成功亦未执行 git commit、未执行 git push），"
-            "绝不 stash/丢弃/覆盖未提交现场，绝不新建 scripts/ 或临时任务脚本，绝不改写 Makefile/package.json，"
-            "绝不写 settings.json/REVIEW.md，绝不 resolve/dismiss。"
-        )
-        return lines
-
-
 PREPARE_SUBCOMMAND = "prepare"
 WAIT_SUBCOMMAND = "wait"
 STATUS_SUBCOMMAND = "status"
 CLI_PLUGIN_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review'
-
 
 class WaitActionKind(StrEnum):
     CONTINUE = "continue"
@@ -3477,14 +2830,12 @@ class WaitActionKind(StrEnum):
     WAKE_CONVERGED = "wake_converged"
     WAKE_PAUSE = "wake_pause"
 
-
 @dataclass(frozen=True)
 class WaitQuery:
     start: Path
     selector: str | None = None
     session_id: str = ""
     wait_generation: int | None = None
-
 
 @dataclass(frozen=True)
 class WaitDecision:
@@ -3499,19 +2850,50 @@ class WaitDecision:
     detail: str = ""
     close_merged: bool | None = None
 
+class WaitWakeKind(StrEnum):
+    IMPORTANT = "important"
+    CONVERGED = "converged"
+    PAUSE = "pause"
+    REWAIT = "rewait"
+
+
+class MergeOverviewMode(StrEnum):
+    STANDARD = "standard"
+    TIMEOUT_UNREADABLE = "timeout-unreadable"
+    NETWORK_PAUSE = "network-pause"
+    PAUSE_UNREADABLE = "pause-unreadable"
+
+
+@dataclass(frozen=True)
+class MergeOverviewFacts:
+    """Structured domain facts for rendering the merge/convergence overview in outer adapters."""
+
+    pr: ReviewPr | None
+    assessment: LedgerAssessment | None
+    required_checks: tuple[CheckItem, ...] = ()
+    other_checks: tuple[CheckItem, ...] = ()
+    activity: ReviewActivityOverview | None = None
+    mode: MergeOverviewMode = MergeOverviewMode.STANDARD
+    cursor_round: int = 0
+    cursor_head_sha: str = ""
+
+
+@dataclass(frozen=True)
+class WaitWakeFacts:
+    """Structured domain facts for one exit-2 wake notification rendered by outer adapters."""
+
+    kind: WaitWakeKind
+    loop: ReviewLoop
+    ledger: ReviewLedger | None = None
+    decision: WaitDecision | None = None
+    wait_generation: int = 0
+    overview: MergeOverviewFacts | None = None
+
 
 @dataclass(frozen=True)
 class WaitReport:
     exit_code: int
-    stderr_lines: tuple[str, ...] = ()
-    stdout_lines: tuple[str, ...] = ()
-
-    def format_stderr(self) -> str:
-        return "\n".join(self.stderr_lines)
-
-    def format_stdout(self) -> str:
-        return "\n".join(self.stdout_lines)
-
+    wake: WaitWakeFacts | None = None
 
 class ReviewWaitPolicy:
     """Pure domain rules for bounded review waiting, wake gating, and commands."""
@@ -3809,126 +3191,6 @@ class ReviewWaitPolicy:
         elif decision.action == WaitActionKind.WAKE_IMPORTANT:
             loop.revoke_lease()
 
-    def prepare_command(self, loop: ReviewLoop) -> str:
-        return ReviewFixPolicy(
-            review_policy=self.review_policy, max_rounds=self.max_rounds
-        ).prepare_command(loop.pr_number, loop.worktree, loop.session_id)
-
-    def status_command(self, loop: ReviewLoop) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} {STATUS_SUBCOMMAND} {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id}"
-        )
-
-    def important_wake_lines(
-        self, loop: ReviewLoop, ledger: ReviewLedger, overview: Sequence[str]
-    ) -> list[str]:
-        cls = ledger.classify()
-        lines = [
-            "=== Sagittarius AI 评审唤醒：当前 head 新 Review Ledger 含开放 Important（exit 2）===",
-            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
-            f"当前 head SHA: {loop.head_sha}；Ledger round={ledger.round} status={ledger.status.value} last_reviewed_head_sha={ledger.last_reviewed_head_sha}",
-            f"open Important 数量: {cls.open_important_count}（可执行 {cls.actionable_count}，歧义/冲突 {cls.ambiguous_count}）",
-            "open Important 摘要（仅本次内存读取，不写本地 findings 账本）:",
-        ]
-        for item in cls.open_important:
-            loc = f"[{item.location}] " if item.location else ""
-            tag = "可执行候选" if item.is_actionable else "歧义/冲突需门禁确认"
-            lines.append(f"  - {loc}{item.brief()}（{tag}）")
-        lines.extend([
-            "修复流程指引（当前会话模型执行，不自动合并、不碰普通 CI 或人工意见）:",
-            "  1. 先执行修复前门禁命令核对工作区/分支/三方 head/Ledger 轮次与快照；",
-            "  2. 门禁通过后由当前会话模型只修改 AI Reviewer 的可执行 Important 代码问题；",
-            "  3. 最后调用受控提交推送入口 `review publish <PR> --files <明确修复文件> --message \"fix: ...\"` 完成原生验证、验证通过后 Conventional Commit 提交与显式 refspec 推送（验证失败绝不提交推送）。",
-            "第一步请原样执行以下修复前门禁命令:",
-            f"  {self.prepare_command(loop)}",
-            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
-        ])
-        lines.extend(f"  {line}" for line in overview)
-        return lines
-
-    def merge_overview_summary(
-        self, pr: ReviewPr, ledger: ReviewLedger | None, checks: Sequence[CheckItem], activity: ReviewActivityOverview | None
-    ) -> list[str]:
-        assessment = self.review_policy.assess_ledger(ledger, pr.head_sha, None)
-        required, other = self.review_policy.partition_checks(checks)
-        act = activity or ReviewActivityOverview(0, 0, 0, 0, 0, 0, 0, 0)
-        merge_lines = self.review_policy.merge_overview_lines(pr, required, other, act)
-        lines = [f"AI 评审收敛概况: {assessment.verdict_zh()}"]
-        lines.extend(merge_lines)
-        return lines
-
-    def converged_wake_lines(
-        self, loop: ReviewLoop, ledger: ReviewLedger, overview: Sequence[str]
-    ) -> list[str]:
-        return [
-            "=== Sagittarius AI 评审唤醒：当前 head Review Ledger 已收敛（converged，exit 2）===",
-            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
-            f"当前 head SHA: {loop.head_sha}；Ledger round={ledger.round} status={ledger.status.value}",
-            "AI 评审收敛: 已收敛（仅认当前 head 且 last_reviewed_head_sha 同时匹配远端与本地跟踪 head 的 converged Ledger）",
-            "本地循环已转入终态 converged、吊销 watcher 租约并释放 session 活跃槽位；本次通知一次后不再继续后台等待。",
-            "[status 汇总（只读诊断）]",
-            f"  本地循环状态: {loop.status.value}（{loop.status.label_zh()}）",
-            f"  完整只读 status 命令: {self.status_command(loop)}",
-            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
-            *(f"  {line}" for line in overview),
-            "  说明: 普通 CI 失败与人工未解决线程仅作概况列出，本循环不自动修复、不 resolve/dismiss 线程、不合并 PR。",
-        ]
-
-    def pause_wake_lines(
-        self, loop: ReviewLoop, decision: WaitDecision, overview: Sequence[str]
-    ) -> list[str]:
-        reason = decision.pause_reason
-        reason_txt = reason.value if reason is not None else "unknown"
-        label_zh = reason.label_zh() if reason is not None else "暂停"
-        lines = [
-            f"=== Sagittarius AI 评审唤醒：循环进入暂停 {reason_txt}（exit 2，仅通知一次）===",
-            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
-            f"当前跟踪 head SHA: {loop.head_sha}；Ledger 游标 round={loop.cursor_round} head={loop.cursor_head_sha or '无'}",
-            f"pause_reason: {reason_txt}（{label_zh}）",
-            f"暂停详情: {decision.detail}",
-        ]
-        if decision.diagnostic_url:
-            lines.append(f"诊断 URL（保留供人工排查）: {decision.diagnostic_url}")
-        if reason == PauseReason.ESCALATED:
-            lines.append("建议与边界: 需人工查看评审结论并决定是否调整方案；绝不自动重置评审轮次预算，也绝不重发 `@claude review` 触发。")
-        if reason in (PauseReason.EXTERNAL_UNSUBSCRIBE, PauseReason.REMOTE_STOP):
-            lines.append(f"边界与建议: 绝不补加 `{self.subscription_label}` label、绝不重发 `@claude review always` 或 `@claude review` 逆转人工停止；如需继续必须由用户显式决定并 resume。")
-        if reason == PauseReason.REMOTE_REVIEW_ERROR:
-            lines.append("边界与建议: 保留上方诊断 URL 供人工排查；绝不自动重发 `@claude review` 或切换 label 重试远端评审（避免重复计费）。")
-        if reason == PauseReason.CONVERTED_TO_DRAFT:
-            lines.append("边界与建议: ready→draft 仅停止本地等待与后续修复推送，未向远端发送 stop；恢复需显式 `resume` 或就绪确认。")
-        if reason == PauseReason.NETWORK_ERROR:
-            lines.append("边界与建议: 只读请求重试已计入当前 540 秒单段预算；暂停期间不再自旋重试、不做任何远端写操作，需显式恢复后重新核对。")
-        if reason == PauseReason.HUMAN_REVIEW:
-            lines.append("边界与建议: 人工评审意见由人工优先处理；绝不照人工意见自动改码、绝不 resolve/dismiss 线程或 dismiss review；人工处理后须显式 `resume` 恢复。")
-        lines.extend([
-            "暂停期间停止一切后台等待/修复/推送；按 GLOSSARY「暂停」定义，只有显式 `resume` 并通过上下文校验后才能恢复。",
-            f"只读状态查看: {self.status_command(loop)}",
-            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
-            *(f"  {line}" for line in overview),
-            "  说明: 普通 CI 失败与人工未解决线程仅列出、不进入自动修复；不补 label、不重发 always、不逆转人工停止。",
-        ])
-        return lines
-
-    def rewait_command(self, loop: ReviewLoop, wait_generation: int) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} {WAIT_SUBCOMMAND} {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id} --wait-generation {wait_generation}"
-        )
-
-    def rewait_wake_lines(self, loop: ReviewLoop, wait_generation: int) -> list[str]:
-        return [
-            "=== Sagittarius 评审循环单段等待自然到期续等通知（exit 2，不消耗评审轮次）===",
-            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）；当前 head SHA: {loop.head_sha}",
-            f"单段 {int(self.segment_budget_seconds)} 秒窗口自然到期，当前 head 累计 30 分钟预算尚未耗尽且仍需继续等待。",
-            f"当前 wait_generation={wait_generation}（租约已交接释放，代次围栏保护，单飞只有一个有效等待者）。",
-            "请原样执行以下精确插件 CLI 续等命令进入下一段 ≤9 分钟（540 秒）等待（不要自行发明轮询或修改代次参数）:",
-            f"  {self.rewait_command(loop, wait_generation)}",
-            "若届时会话已关闭、循环已暂停/被接管或该 wait_generation 已过期，续等命令将立即 exit 0 no-op 静默退出。",
-        ]
-
-
 @dataclass(frozen=True)
 class PublishQuery:
     """Input for the controlled verify -> stage -> commit -> push -> watch sub-step."""
@@ -3939,7 +3201,6 @@ class PublishQuery:
     files: tuple[str, ...] = ()
     message: str = ""
     enter_wait: bool = True
-
 
 @dataclass(frozen=True)
 class PublishGateFacts:
@@ -3957,7 +3218,6 @@ class PublishGateFacts:
     snapshot_now: ReviewStandardSnapshot | None
     human_signals: HumanSignalAssessment
 
-
 @dataclass(frozen=True)
 class PublishDecision:
     proceed: bool = False
@@ -3968,35 +3228,14 @@ class PublishDecision:
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
-
-PR_STDOUT_URL_RE = re.compile(
-    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*/?(?=$|[\s\"'<>)])"
-)
-PR_CREATE_VALUE_FLAGS = frozenset({
-    "-b", "--body", "-t", "--title", "-F", "--body-file",
-    "-B", "--base", "-H", "--head", "-R", "--repo",
-    "-r", "--reviewer", "-l", "--label", "-a", "--assignee",
-    "-m", "--milestone", "-p", "--project", "-T", "--template",
-})
-
-
-@dataclass(frozen=True)
-class ShellSimpleCommand:
-    """Pure simple-command fact extracted by the outer shell parser."""
-
-    argv: tuple[str, ...]
-    cwd: str
-
-
 @dataclass(frozen=True)
 class PrCreateMatch:
-    """Verified structural match of a direct `gh pr create` simple command."""
+    """Structured invocation facts of a direct `gh pr create` simple command (parsed by outer)."""
 
     cwd: str
     repo_option: str | None = None
     base_option: str | None = None
     head_option: str | None = None
-
 
 @dataclass(frozen=True)
 class CrossCheckVerdict:
@@ -4005,9 +3244,8 @@ class CrossCheckVerdict:
     allowed: bool
     notice: str = ""
 
-
 class AutoDetectPolicy:
-    """Domain rules for Bash `gh pr create` auto-detection, cross-checks, and slot notices."""
+    """Domain rules for `gh pr create` auto-detection cross-checks over structured outer facts."""
 
     def __init__(
         self,
@@ -4032,131 +3270,15 @@ class AutoDetectPolicy:
     ) -> ReviewActivityOverview:
         return self.wait_policy.review_policy.activity_overview(reviews, threads, identity)
 
-    def merge_overview_summary(
-        self,
-        pr: ReviewPr,
-        ledger: ReviewLedger | None,
-        checks: Sequence[CheckItem],
-        activity: ReviewActivityOverview | None,
-    ) -> list[str]:
-        return self.wait_policy.merge_overview_summary(pr, ledger, checks, activity)
-
-    def extract_unique_pr_url(self, stdout: str) -> str | None:
-        if not stdout:
+    def registration_target(self, query: AutoRegisterQuery) -> tuple[str, int] | None:
+        """Validate structured repo/number and `-R` option facts; return (repo, number) or None."""
+        if query.pr_number < 1 or not REPO_SLUG_RE.match(query.pr_repo):
             return None
-        found: set[str] = set()
-        for match in PR_STDOUT_URL_RE.finditer(stdout):
-            found.add(match.group(0).rstrip("/"))
-        if len(found) != 1:
-            return None
-        return next(iter(found))
-
-    def pr_url_parts(self, url: str) -> tuple[str, int] | None:
-        match = PR_URL_RE.match((url or "").rstrip("/"))
-        if not match:
-            return None
-        return f"{match.group(1)}/{match.group(2)}", int(match.group(3))
-
-    def normalize_repo_option(self, option_repo: str | None) -> str | None:
-        clean = (option_repo or "").strip()
-        if not clean:
-            return None
-        for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
-            if clean.lower().startswith(prefix):
-                clean = clean[len(prefix):]
-                break
-        clean = clean.removesuffix(".git").strip("/")
-        if not REPO_SLUG_RE.match(clean):
-            return None
-        return clean
-
-    def parse_pr_create_invocation(self, commands: Sequence[ShellSimpleCommand]) -> PrCreateMatch | None:
-        for command in commands:
-            argv = command.argv
-            if not argv or Path(argv[0]).name != "gh":
-                continue
-            if "--help" in argv or "-h" in argv:
-                continue
-            after_pr = self._consume_to_subcommand(argv, 1, "pr", None)
-            if after_pr is None:
-                continue
-            after_create = self._consume_to_subcommand(argv, after_pr[0], "create", after_pr[1])
-            if after_create is None:
-                continue
-            repo, base, head = self._pr_create_base_head(argv[after_create[0]:], after_create[1])
-            return PrCreateMatch(
-                cwd=command.cwd,
-                repo_option=repo,
-                base_option=base,
-                head_option=head,
-            )
-        return None
-
-    def _consume_to_subcommand(
-        self, argv: tuple[str, ...], start: int, sub: str, repo: str | None
-    ) -> tuple[int, str | None] | None:
-        i = start
-        n = len(argv)
-        while i < n:
-            tok = argv[i]
-            if tok in ("-R", "--repo"):
-                if i + 1 >= n:
-                    return None
-                repo = argv[i + 1]
-                i += 2
-                continue
-            if tok.startswith("--repo="):
-                repo = tok.split("=", 1)[1]
-                i += 1
-                continue
-            if tok.startswith("-R") and len(tok) > 2:
-                repo = tok[2:]
-                i += 1
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            if tok == sub:
-                return i + 1, repo
-            return None
-        return None
-
-    def _pr_create_base_head(self, args: tuple[str, ...], repo: str | None) -> tuple[str | None, str | None, str | None]:
-        base: str | None = None
-        head: str | None = None
-        i = 0
-        n = len(args)
-        while i < n:
-            arg = args[i]
-            if arg in ("-R", "--repo") and i + 1 < n:
-                repo = args[i + 1]
-                i += 2
-                continue
-            if arg.startswith("--repo="):
-                repo = arg.split("=", 1)[1]
-            elif arg.startswith("-R") and len(arg) > 2 and not arg.startswith("--"):
-                repo = arg[2:]
-            if arg in ("--base", "-B") and i + 1 < n:
-                base = args[i + 1]
-                i += 2
-                continue
-            if arg in ("--head", "-H") and i + 1 < n:
-                head = args[i + 1]
-                i += 2
-                continue
-            if arg.startswith("--base="):
-                base = arg.split("=", 1)[1]
-            elif arg.startswith("--head="):
-                head = arg.split("=", 1)[1]
-            elif arg.startswith("-B") and len(arg) > 2 and not arg.startswith("--"):
-                base = arg[2:]
-            elif arg.startswith("-H") and len(arg) > 2 and not arg.startswith("--"):
-                head = arg[2:]
-            if arg in PR_CREATE_VALUE_FLAGS:
-                i += 2
-            else:
-                i += 1
-        return repo, base, head
+        if query.option_repo_given:
+            slug = query.option_repo_slug
+            if slug is None or slug.lower() != query.pr_repo.lower():
+                return None
+        return query.pr_repo, query.pr_number
 
     def cross_check(
         self,
@@ -4235,20 +3357,21 @@ class AutoDetectPolicy:
             "请由仓库管理员在 GitHub 配置 ANTHROPIC_API_KEY 后重跑 init（/sagittarius:init）清除禁用标记。"
         )
 
-
 @dataclass(frozen=True)
 class AutoRegisterQuery:
-    """Input facts for auto-detect registration from one Bash `gh pr create` hook."""
+    """Structured input facts for auto-detect registration from one Bash `gh pr create` hook."""
 
     session_id: str
     start: Path
     pr_url: str
+    pr_repo: str
+    pr_number: int
+    option_repo_slug: str | None = None
+    option_repo_given: bool = False
     agent_id: str = ""
     tool_use_id: str = ""
-    option_repo: str | None = None
     base_arg: str | None = None
     fallback_start: Path | None = None
-
 
 @dataclass(frozen=True)
 class AutoRegisterReport:
@@ -4256,7 +3379,7 @@ class AutoRegisterReport:
 
     exit_code: int = 0
     notice: str = ""
-    stderr_lines: tuple[str, ...] = ()
+    wake: WaitWakeFacts | None = None
     loop_status: str = ""
     pr_number: int | None = None
     pr_url: str = ""
@@ -4266,13 +3389,11 @@ class AutoRegisterReport:
     registered: bool = False
     start_wait: bool = False
 
-
 @dataclass(frozen=True)
 class ResumeQuery:
     start: Path
     selector: str | None = None
     session_id: str = ""
-
 
 @dataclass(frozen=True)
 class ResumeGateFacts:
@@ -4298,14 +3419,12 @@ class ResumeGateFacts:
     snapshot_error: str = ""
     slot_owner_key: str = ""
 
-
 @dataclass(frozen=True)
 class ResumeGateDecision:
     allowed: bool
     escalated_reset: bool = False
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
-
 
 @dataclass(frozen=True)
 class PublishReport:
@@ -4331,60 +3450,6 @@ class PublishReport:
     wait_report: WaitReport | None = None
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
-
-    def format_lines(self) -> list[str]:
-        lines = [f"review publish 结果（退出码 {self.exit_code}）"]
-        if self.pr_number is not None:
-            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
-        lines.extend([
-            f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}",
-            f"  本轮预期旧 head: {self.previous_head or '未知'}；循环当前跟踪 head: {self.head_sha or '未知'}",
-            f"  本地循环状态: {self.loop_status or '未绑定'}",
-        ])
-        if self.pause_reason is not None:
-            lines.append(f"  pause_reason: {self.pause_reason.value}（{self.pause_reason.label_zh()}）")
-        outcome = "已提交并推送"
-        if self.already_completed:
-            outcome = "幂等已完成结果（未重复提交或推送）"
-        elif self.empty_change:
-            outcome = "显式文件无相对 HEAD 改动（未制造空提交/空推送）"
-        elif not self.published:
-            outcome = "未提交/未推送"
-        lines.append(f"  提交推送结论: {outcome}")
-        if self.commit_sha:
-            lines.append(f"  commit SHA: {self.commit_sha}")
-        if self.refspec:
-            lines.append(f"  显式 refspec: git push origin {self.refspec}")
-        if self.files:
-            lines.append("  显式修复文件: " + ", ".join(self.files))
-        lines.append(f"  原生验证结论: {'全部通过' if self.verification_passed else '未通过/未执行'}")
-        for rec in self.records:
-            timeout_tag = "（超时终止）" if rec.timed_out else ""
-            lines.append(f"  - 验证命令: {rec.command.display()} -> 退出码={rec.returncode}{timeout_tag} [来源 {rec.command.source}]")
-            if rec.tail_summary:
-                for line in rec.tail_summary.splitlines()[:8]:
-                    lines.append(f"      {line}")
-        if self.wait_report is not None:
-            lines.append(
-                f"[共享有界等待用例衔接（review wait 同一用例）] 返回码={self.wait_report.exit_code}（已回 watching 并立即进入共享有界等待）"
-            )
-            err = self.wait_report.format_stderr()
-            if err:
-                lines.append("  等待段唤醒/续等指令:")
-                lines.extend(f"    {line}" for line in err.splitlines())
-            elif self.wait_report.format_stdout():
-                lines.extend(f"  {line}" for line in self.wait_report.format_stdout().splitlines())
-        if self.failures:
-            lines.append("  失败/暂停原因:")
-            lines.extend(f"    - {item}" for item in self.failures)
-        lines.extend(f"  说明: {note}" for note in self.notes)
-        lines.append(
-            "  边界声明: 代码修改始终由当前会话模型用 Edit/Write 完成（插件绝不启动 LLM/agent/后台模型进程）；"
-            "publish 绝不 stash/clean/rebase/merge base/force/delete，不 resolve/dismiss，"
-            "不写 settings.json/REVIEW.md，不建 scripts/ 或临时任务脚本。"
-        )
-        return lines
-
 
 class ReviewPublishPolicy:
     """Pure domain rules for the controlled #22 commit-and-push sub-step."""
@@ -4652,7 +3717,6 @@ class ReviewPublishPolicy:
             notes=("提交前门禁全部通过；接下来先运行原生验证，验证通过后才显式 git add 指定文件",),
         )
 
-
 @dataclass(frozen=True)
 class ResumeReport:
     exit_code: int
@@ -4675,52 +3739,8 @@ class ResumeReport:
     label_fallback_used: bool = False
     ledger_round: int | None = None
     ledger_status: str = ""
-    wait_command: str = ""
-    status_command: str = ""
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
-
-    def format_lines(self) -> list[str]:
-        lines = [f"review resume 结果（退出码 {self.exit_code}）"]
-        if self.pr_number is not None:
-            lines.append(f"  目标 PR: #{self.pr_number} {self.pr_url}（repo={self.repo}）")
-        lines.append(f"  worktree: {self.worktree or '未知'}；根 session_id: {self.session_id or '未指定'}")
-        lines.append(
-            f"  本地循环状态: {self.loop_status or '未绑定'}；"
-            f"pause_reason: {self.pause_reason.value if self.pause_reason else '无'}"
-        )
-        if self.head_sha:
-            lines.append(f"  跟踪 head_sha: {self.head_sha}")
-        if self.previous_head_sha and self.previous_head_sha != self.head_sha:
-            lines.append(f"  head 对齐: {self.previous_head_sha} -> {self.head_sha}（已重置该 head 累计 30 分钟等待计时与 Ledger 游标）")
-        if self.resumed:
-            if self.escalated_reset:
-                lines.append(
-                    "  恢复模式: escalated 显式知情预算重置（先恢复 label，再发一次精确单行 @claude review；远端 round 由 Action 重置从 1 重计）"
-                )
-            else:
-                lines.append("  恢复模式: 普通恢复（绝不重置远端轮次 round 计数，延续既有预算）")
-            label_txt = "已在 PR 上（无需补 label）" if self.label_present else "未确认存在"
-            lines.append(
-                f"  评审订阅 label: {label_txt}；本次发送 always 评论={self.always_sent}、兜底补 label={self.label_fallback_used}、"
-                f"发送精确 @claude review={self.review_comment_sent}（@claude review 精确单行={REVIEW_COMMAND!r}）"
-            )
-            if self.ledger_status or self.ledger_round is not None:
-                lines.append(
-                    f"  当前只读观察远端 Ledger: status={self.ledger_status or '无'} round={self.ledger_round if self.ledger_round is not None else '无'}"
-                )
-        if self.resumed and self.wait_command:
-            lines.append(f"  公共有界等待入口（衔接共享 review wait 子命令）: {self.wait_command}")
-            lines.append(f"  只读状态查看: {self.status_command}")
-        if self.pre_write_rejected:
-            lines.append("  恢复前校验未通过：保持原 paused 字段逐字不变，零远端评论/label 写，零本地循环状态写入。")
-        if self.failures:
-            lines.append(f"  未通过项（共 {len(self.failures)} 项）:")
-            lines.extend(f"    - {item}" for item in self.failures)
-        lines.extend(f"  提示: {note}" for note in self.notes)
-        lines.append("  边界声明: resume 不 rebase/merge/force push，不 resolve/dismiss 线程，不改 settings.json，不读取 secret 值。")
-        return lines
-
 
 class ResumePolicy:
     """Domain rules for explicit `review resume` pre-write validation and Ledger alignment."""
@@ -4784,18 +3804,6 @@ class ResumePolicy:
             if lines and lines[0].strip() == STOP_COMMAND:
                 ids.append(c.id)
         return tuple(ids)
-
-    def wait_command(self, loop: ReviewLoop) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} {WAIT_SUBCOMMAND} {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id}"
-        )
-
-    def status_command(self, loop: ReviewLoop) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} {STATUS_SUBCOMMAND} {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id}"
-        )
 
     def is_escalated_reset(self, loop: ReviewLoop, ledger: ReviewLedger | None) -> bool:
         return loop.pause_reason == PauseReason.ESCALATED or (
@@ -4942,12 +3950,10 @@ class ResumePolicy:
             notes=tuple(notes),
         )
 
-
 @dataclass(frozen=True)
 class SessionEndQuery:
     session_id: str
     reason: str = ""
-
 
 @dataclass(frozen=True)
 class SessionEndReport:
@@ -4955,8 +3961,7 @@ class SessionEndReport:
     session_id: str = ""
     paused_count: int = 0
     pr_numbers: tuple[int, ...] = ()
-    notice: str = ""
-
+    touched_count: int = 0
 
 @dataclass(frozen=True)
 class ReconcileQuery:
@@ -4967,19 +3972,24 @@ class ReconcileQuery:
     explicit: bool = False
     enter_wait: bool = True
 
-
 @dataclass(frozen=True)
 class ReconcileReport:
     exit_code: int = 0
-    stderr_lines: tuple[str, ...] = ()
-    stdout_lines: tuple[str, ...] = ()
-    notice: str = ""
     loop_status: str = ""
     pr_number: int | None = None
     pause_reason: PauseReason | None = None
     action: str = "none"
     failures: tuple[str, ...] = ()
-
+    worktree: str = ""
+    session_id: str = ""
+    reason: str = ""
+    outcome_reason: str = ""
+    comment_sent: bool = False
+    label_fallback_used: bool = False
+    pr_merged: bool = False
+    head_sha: str = ""
+    cursor_round: int = 0
+    wake: WaitWakeFacts | None = None
 
 class ReviewLifecyclePolicy:
     """Domain guards for local-only lifecycle reconcile (draft pending checks and session-closed auto-resume)."""
@@ -5103,19 +4113,3 @@ class ReviewLifecyclePolicy:
             )
         return tuple(reasons)
 
-    def reconcile_notice(self, loop: ReviewLoop, outcome_text: str) -> str:
-        return (
-            f"Sagittarius 评审轻量核对（PR #{loop.pr_number}）：{outcome_text}"
-        )
-
-    def resume_command(self, loop: ReviewLoop) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} resume {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id}"
-        )
-
-    def reconcile_command(self, loop: ReviewLoop) -> str:
-        return (
-            f"{CLI_PLUGIN_COMMAND} reconcile {loop.pr_number} "
-            f"--root {loop.worktree} --session-id {loop.session_id}"
-        )

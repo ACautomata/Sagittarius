@@ -12,12 +12,14 @@ from typing import Any, Protocol
 from adapters.process import SubprocessRunner
 from adapters.review_cli import SystemClock, TimeSleeper
 from adapters.review_github import GhReviewGateway
+from adapters.redaction import SecretRedactor
+from adapters.review_format import ReviewReportFormatter
 from adapters.review_ledger import LedgerMarkerCodec
 from adapters.review_git import LocalReviewGit
 from adapters.review_readiness import CiReviewAssets
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.secret_gate import FileSecretGateStore
-from adapters.shell_parse import ShellCommandParser
+from adapters.shell_parse import GhPrCreateParser, ShellCommandParser
 from review.model import (
     AutoDetectPolicy,
     AutoRegisterQuery,
@@ -25,8 +27,6 @@ from review.model import (
     ReconcileQuery,
     ReconcileReport,
     ReviewLifecyclePolicy,
-    SecretRedactor,
-    ShellSimpleCommand,
 )
 from review.repository import Clock, LoopStateStore, Sleeper, WaitLockPort
 from review.use_case import (
@@ -70,12 +70,15 @@ class PrCreateReviewHook:
         shell: ShellCommandParser | None = None,
         redactor: SecretRedactor | None = None,
         reconcile_use_case: ReconcileUseCasePort | None = None,
+        formatter: ReviewReportFormatter | None = None,
     ) -> None:
         self.use_case = use_case
         self.policy = policy or AutoDetectPolicy()
         self.shell = shell or ShellCommandParser()
+        self.pr_parser = GhPrCreateParser(self.shell)
         self.redactor = redactor or SecretRedactor()
         self.reconcile_use_case = reconcile_use_case
+        self.formatter = formatter or ReviewReportFormatter(self.redactor)
 
     def bash_succeeded(self, tool_response: object) -> bool:
         if not isinstance(tool_response, Mapping):
@@ -150,10 +153,10 @@ class PrCreateReviewHook:
 
     def _format_reconcile(self, report: ReconcileReport) -> HookProcessResult:
         if report.exit_code == 2:
-            text = self.redactor.redact("\n".join(report.stderr_lines)).strip("\n")
+            text = self.redactor.redact("\n".join(self.formatter.reconcile_stderr_lines(report))).strip("\n")
             stderr = f"{text}\n" if text else ""
             return HookProcessResult(exit_code=2, stdout="", stderr=stderr)
-        notice = self.redactor.redact(report.notice).strip()
+        notice = self.redactor.redact(self.formatter.reconcile_notice(report, explicit=False)).strip()
         if notice:
             out = {
                 "systemMessage": notice,
@@ -193,20 +196,13 @@ class PrCreateReviewHook:
         command = tool_input.get("command")
         if not isinstance(command, str) or not command.strip():
             return None
-        stripped = self.shell.strip_shell_comments(command)
-        if self.shell.has_shell_gh_override(stripped):
-            return None
         raw_cwd = payload.get("cwd")
         base_cwd = (
             Path(raw_cwd).expanduser().resolve()
             if isinstance(raw_cwd, str) and raw_cwd.strip()
             else Path.cwd()
         )
-        simple = [
-            ShellSimpleCommand(argv=item.argv, cwd=str(item.cwd))
-            for item in self.shell.parse(stripped, base_cwd)
-        ]
-        match = self.policy.parse_pr_create_invocation(simple)
+        match = self.pr_parser.parse_invocation_command(command, base_cwd)
         if match is None:
             return None
         response = payload.get("tool_response")
@@ -215,25 +211,38 @@ class PrCreateReviewHook:
             raw_out = response.get("stdout")
             if isinstance(raw_out, str):
                 stdout = raw_out
-        pr_url = self.policy.extract_unique_pr_url(stdout)
+        pr_url = self.pr_parser.extract_unique_pr_url(stdout)
         if pr_url is None:
             return None
+        url_parts = self.pr_parser.parse_pr_url(pr_url)
+        if url_parts is None:
+            return None
+        url_repo, url_number = url_parts
+        option_repo_slug = (
+            self.pr_parser.normalize_repo_option(match.repo_option)
+            if match.repo_option is not None
+            else None
+        )
         tool_use_id = payload.get("tool_use_id")
         agent_id = payload.get("agent_id")
         return AutoRegisterQuery(
             session_id=session_id.strip(),
             start=Path(match.cwd),
             pr_url=pr_url,
+            pr_repo=url_repo,
+            pr_number=url_number,
+            option_repo_slug=option_repo_slug,
+            option_repo_given=match.repo_option is not None,
             agent_id=agent_id.strip() if isinstance(agent_id, str) else "",
             tool_use_id=tool_use_id.strip() if isinstance(tool_use_id, str) else "",
-            option_repo=match.repo_option,
             base_arg=match.base_option,
             fallback_start=base_cwd,
         )
 
     def _format(self, report: AutoRegisterReport) -> HookProcessResult:
         if report.exit_code == 2:
-            text = self.redactor.redact("\n".join(report.stderr_lines)).strip("\n")
+            lines = self.formatter.wake_lines(report.wake)
+            text = self.redactor.redact("\n".join(lines)).strip("\n")
             stderr = f"{text}\n" if text else ""
             return HookProcessResult(exit_code=2, stdout="", stderr=stderr)
         notice = self.redactor.redact(report.notice).strip()

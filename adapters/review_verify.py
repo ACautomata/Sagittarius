@@ -12,6 +12,37 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from review.model import VerificationInputs, VerificationProcessResult
+from adapters.redaction import SecretRedactor
+
+
+class VerificationTailSummarizer:
+    """Combines, redacts, and truncates verification stdout/stderr into a bounded tail summary."""
+
+    def __init__(
+        self,
+        redactor: SecretRedactor | None = None,
+        max_chars: int = 2000,
+    ) -> None:
+        self.redactor = redactor or SecretRedactor()
+        self.max_chars = max_chars
+
+    def summarize(self, stdout: str, stderr: str) -> str:
+        return self.summarize_with_limit(stdout, stderr, None)
+
+    def summarize_with_limit(self, stdout: str, stderr: str, max_chars: int | None) -> str:
+        limit = self.max_chars if max_chars is None else max_chars
+        parts: list[str] = []
+        clean_out = (stdout or "").strip("\n")
+        clean_err = (stderr or "").strip("\n")
+        if clean_out:
+            parts.append(clean_out)
+        if clean_err:
+            parts.append(clean_err)
+        combined = "\n".join(parts)
+        combined = self.redactor.redact(combined)
+        if len(combined) > limit:
+            return "…（尾部截断）…\n" + combined[-max(0, limit - 20) :]
+        return combined
 
 
 class LocalVerificationDeclarationParser:
@@ -125,6 +156,9 @@ class LocalVerificationFiles:
 class LocalVerificationProcess:
     """Runs native verification argv arrays without shell, stdin closed, bounded timeout."""
 
+    def __init__(self, summarizer: VerificationTailSummarizer | None = None) -> None:
+        self.summarizer = summarizer or VerificationTailSummarizer()
+
     def run(
         self,
         argv: Sequence[str],
@@ -148,20 +182,28 @@ class LocalVerificationProcess:
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, bytes) else b""
             err = exc.stderr if isinstance(exc.stderr, bytes) else b""
+            out_text = out.decode("utf-8", errors="replace")
+            err_text = (err.decode("utf-8", errors="replace") + f"\n[timeout after {timeout:.1f}s]").strip()
             return VerificationProcessResult(
                 returncode=124,
-                stdout=out.decode("utf-8", errors="replace"),
-                stderr=(err.decode("utf-8", errors="replace") + f"\n[timeout after {timeout:.1f}s]").strip(),
+                stdout=out_text,
+                stderr=err_text,
                 timed_out=True,
+                output_tail=self.summarizer.summarize(out_text, err_text),
             )
         except OSError as exc:
+            err_text = f"无法启动原生验证命令: {exc}"
             return VerificationProcessResult(
                 returncode=127,
                 stdout="",
-                stderr=f"无法启动原生验证命令: {exc}",
+                stderr=err_text,
+                output_tail=self.summarizer.summarize("", err_text),
             )
+        out_text = proc.stdout.decode("utf-8", errors="replace") if proc.stdout else ""
+        err_text = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
         return VerificationProcessResult(
             returncode=proc.returncode,
-            stdout=proc.stdout.decode("utf-8", errors="replace") if proc.stdout else "",
-            stderr=proc.stderr.decode("utf-8", errors="replace") if proc.stderr else "",
+            stdout=out_text,
+            stderr=err_text,
+            output_tail=self.summarizer.summarize(out_text, err_text),
         )

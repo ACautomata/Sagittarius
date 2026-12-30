@@ -6,7 +6,9 @@ import json
 import sys
 from typing import Any, Protocol
 
-from review.model import SecretRedactor, SessionEndQuery, SessionEndReport
+from review.model import SessionEndQuery, SessionEndReport
+from adapters.redaction import SecretRedactor
+from adapters.review_format import ReviewReportFormatter
 from review.repository import Clock, LoopStateStore
 from review.use_case import EndSessionReviewLoops
 
@@ -27,9 +29,11 @@ class SessionEndHook:
         self,
         use_case: SessionEndUseCasePort,
         redactor: SecretRedactor | None = None,
+        formatter: ReviewReportFormatter | None = None,
     ) -> None:
         self.use_case = use_case
         self.redactor = redactor or SecretRedactor()
+        self.formatter = formatter or ReviewReportFormatter(self.redactor)
 
     def run(self, raw_stdin: str) -> str:
         payload = self._decode(raw_stdin)
@@ -43,7 +47,7 @@ class SessionEndHook:
         report = self.use_case.execute(
             SessionEndQuery(session_id=raw_session.strip(), reason=reason)
         )
-        notice = self.redactor.redact(report.notice).strip()
+        notice = self.redactor.redact(self.formatter.session_end_notice(report)).strip()
         if report.exit_code != 0 or not notice:
             return ""
         return json.dumps({"systemMessage": notice}, ensure_ascii=False) + "\n"

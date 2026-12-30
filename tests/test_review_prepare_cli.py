@@ -16,7 +16,8 @@ import unittest
 from pathlib import Path
 
 from adapters.review_cli import ReviewCli
-from adapters.review_verify import LocalVerificationDeclarationParser
+from adapters.review_format import ReviewReportFormatter
+from adapters.review_verify import LocalVerificationDeclarationParser, VerificationTailSummarizer
 from adapters.review_store import FileLoopStateStore
 from review.model import (
     LoopStatus,
@@ -25,7 +26,6 @@ from review.model import (
     VerificationCommand,
     VerificationPlan,
     VerificationProcessResult,
-    ReviewFixPolicy,
     VerificationOutcomeKind,
     VerificationPolicy,
 )
@@ -1176,12 +1176,19 @@ class FakeBudgetProcess:
         self.step_seconds = step_seconds
         self.fail_on_call = fail_on_call
         self.calls: list[list[str]] = []
+        self.summarizer = VerificationTailSummarizer()
 
     def run(self, argv, cwd, extra_env, timeout_seconds):
         self.calls.append(list(argv))
         self.clock.advance(self.step_seconds)
         code = 5 if self.fail_on_call is not None and len(self.calls) == self.fail_on_call else 0
-        return VerificationProcessResult(returncode=code, stdout="ok", stderr="boom" if code else "")
+        out, err = "ok", "boom" if code else ""
+        return VerificationProcessResult(
+            returncode=code,
+            stdout=out,
+            stderr=err,
+            output_tail=self.summarizer.summarize(out, err),
+        )
 
 
 class VerificationExecutorBudgetTest(unittest.TestCase):
@@ -1470,16 +1477,16 @@ class ReviewPrepareScopeAndWakeupTest(unittest.TestCase):
         self.assertEqual(str(pr["headRefOid"]), sb.git("rev-parse", "HEAD"))
 
     def test_open_important_wakeup_guidance_uses_review_prepare_consistently(self) -> None:
-        rules = ReviewFixPolicy()
+        formatter = ReviewReportFormatter()
         worktree = str(self.sb.root)
-        cmd = rules.prepare_command(18, worktree, "sess-1")
+        cmd = formatter.prepare_command(18, worktree, "sess-1")
         self.assertIn("review prepare 18", cmd)
         self.assertIn("--root", cmd)
         self.assertIn("--session-id", cmd)
         self.assertIn(worktree, cmd)
         self.assertIn("sess-1", cmd)
 
-        guidance = rules.open_important_wakeup_guidance(18, worktree, "sess-1")
+        guidance = formatter.open_important_wakeup_guidance(18, worktree, "sess-1")
         self.assertIn(cmd, guidance)
         self.assertIn("当前会话模型", guidance)
         self.assertIn("review verify", guidance)

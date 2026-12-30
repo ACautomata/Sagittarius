@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from review.model import PrCreateMatch
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
 SEPARATOR_OPS = frozenset({";", "&&", "||", "&", "|", "\n"})
@@ -401,3 +404,154 @@ class ShellCommandParser:
         expanded = Path(target).expanduser()
         resolved = expanded if expanded.is_absolute() else cwd / expanded
         return resolved.resolve()
+
+
+class GhPrCreateParser:
+    """Outer parser for Bash `gh pr create` invocations, `-R` options, and stdout PR URLs.
+
+    Converts external command text/argv tokens and stdout text into structured
+    domain facts (`PrCreateMatch` and repo option slugs) consumed by inner policies.
+    """
+
+    PR_STDOUT_URL_RE = re.compile(
+        r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*/?(?=$|[\s\"'<>)])"
+    )
+    PR_URL_RE = re.compile(
+        r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$"
+    )
+    REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    PR_CREATE_VALUE_FLAGS = frozenset({
+        "-b", "--body", "-t", "--title", "-F", "--body-file",
+        "-B", "--base", "-H", "--head", "-R", "--repo",
+        "-r", "--reviewer", "-l", "--label", "-a", "--assignee",
+        "-m", "--milestone", "-p", "--project", "-T", "--template",
+    })
+
+    def __init__(self, shell: ShellCommandParser | None = None) -> None:
+        self.shell = shell or ShellCommandParser()
+
+    def parse_invocation_command(self, raw_command: str, base_cwd: Path) -> PrCreateMatch | None:
+        stripped = self.shell.strip_shell_comments(raw_command)
+        if self.shell.has_shell_gh_override(stripped):
+            return None
+        commands = self.shell.parse(stripped, base_cwd)
+        return self.parse_pr_create_invocation(commands)
+
+    def extract_unique_pr_url(self, stdout: str) -> str | None:
+        if not stdout:
+            return None
+        found: set[str] = set()
+        for match in self.PR_STDOUT_URL_RE.finditer(stdout):
+            found.add(match.group(0).rstrip("/"))
+        if len(found) != 1:
+            return None
+        return next(iter(found))
+
+    def parse_pr_url(self, url: str) -> tuple[str, int] | None:
+        match = self.PR_URL_RE.match((url or "").rstrip("/"))
+        if not match:
+            return None
+        return f"{match.group(1)}/{match.group(2)}", int(match.group(3))
+
+    def normalize_repo_option(self, option_repo: str | None) -> str | None:
+        clean = (option_repo or "").strip()
+        if not clean:
+            return None
+        for prefix in ("https://github.com/", "http://github.com/", "github.com/", "git@github.com:"):
+            if clean.lower().startswith(prefix):
+                clean = clean[len(prefix):]
+                break
+        clean = clean.removesuffix(".git").strip("/")
+        if not self.REPO_SLUG_RE.match(clean):
+            return None
+        return clean
+
+    def parse_pr_create_invocation(self, commands: Sequence[SimpleCommand]) -> PrCreateMatch | None:
+        for command in commands:
+            argv = command.argv
+            if not argv or Path(argv[0]).name != "gh":
+                continue
+            if "--help" in argv or "-h" in argv:
+                continue
+            after_pr = self._consume_to_subcommand(argv, 1, "pr", None)
+            if after_pr is None:
+                continue
+            after_create = self._consume_to_subcommand(argv, after_pr[0], "create", after_pr[1])
+            if after_create is None:
+                continue
+            repo, base, head = self._pr_create_base_head(argv[after_create[0]:], after_create[1])
+            return PrCreateMatch(
+                cwd=str(command.cwd),
+                repo_option=repo,
+                base_option=base,
+                head_option=head,
+            )
+        return None
+
+    def _consume_to_subcommand(
+        self, argv: tuple[str, ...], start: int, sub: str, repo: str | None
+    ) -> tuple[int, str | None] | None:
+        i = start
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok in ("-R", "--repo"):
+                if i + 1 >= n:
+                    return None
+                repo = argv[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--repo="):
+                repo = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok.startswith("-R") and len(tok) > 2:
+                repo = tok[2:]
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if tok == sub:
+                return i + 1, repo
+            return None
+        return None
+
+    def _pr_create_base_head(
+        self, args: tuple[str, ...], repo: str | None
+    ) -> tuple[str | None, str | None, str | None]:
+        base: str | None = None
+        head: str | None = None
+        i = 0
+        n = len(args)
+        while i < n:
+            arg = args[i]
+            if arg in ("-R", "--repo") and i + 1 < n:
+                repo = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--repo="):
+                repo = arg.split("=", 1)[1]
+            elif arg.startswith("-R") and len(arg) > 2 and not arg.startswith("--"):
+                repo = arg[2:]
+            if arg in ("--base", "-B") and i + 1 < n:
+                base = args[i + 1]
+                i += 2
+                continue
+            if arg in ("--head", "-H") and i + 1 < n:
+                head = args[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--base="):
+                base = arg.split("=", 1)[1]
+            elif arg.startswith("--head="):
+                head = arg.split("=", 1)[1]
+            elif arg.startswith("-B") and len(arg) > 2 and not arg.startswith("--"):
+                base = arg[2:]
+            elif arg.startswith("-H") and len(arg) > 2 and not arg.startswith("--"):
+                head = arg[2:]
+            if arg in self.PR_CREATE_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+        return repo, base, head

@@ -7,6 +7,7 @@ import json
 import unittest
 
 from adapters.review_ledger import LedgerMarkerCodec
+from adapters.review_format import ReviewReportFormatter
 from review.model import (
     ABSENT_RULES_FINGERPRINT,
     DEFAULT_MAX_NITS,
@@ -33,6 +34,7 @@ class ReviewModelFixture:
         self.identity = ReviewIdentity(viewer_login=viewer_login, bot_login=bot_login)
         self.codec = LedgerMarkerCodec()
         self.policy = ReviewPolicy()
+        self.formatter = ReviewReportFormatter()
 
     def payload(self, **overrides: object) -> dict[str, object]:
         base: dict[str, object] = {
@@ -182,19 +184,19 @@ class ConvergenceAndClassificationTest(unittest.TestCase):
 
         a = self.fx.policy.assess_ledger(conv, remote_head=HEAD_A, expected_head=HEAD_A)
         self.assertTrue(a.converged)
-        self.assertIn("已收敛", a.verdict_zh())
+        self.assertIn("已收敛", self.fx.formatter.verdict_text(a))
 
         b = self.fx.policy.assess_ledger(conv, remote_head=HEAD_B, expected_head=HEAD_B)
         self.assertFalse(b.converged)
         self.assertEqual(LedgerFreshness.STALE, b.freshness)
-        self.assertIn("过期评审", b.verdict_zh())
+        self.assertIn("过期评审", self.fx.formatter.verdict_text(b))
         self.assertFalse(b.can_drive_fix)
 
         # Missing ledger is never converged even if everything else looks green.
         missing = self.fx.policy.assess_ledger(None, remote_head=HEAD_A, expected_head=HEAD_A)
         self.assertFalse(missing.converged)
         self.assertEqual(LedgerFreshness.MISSING, missing.freshness)
-        self.assertIn("无有效 Review Ledger", missing.verdict_zh())
+        self.assertIn("无有效 Review Ledger", self.fx.formatter.verdict_text(missing))
 
     def test_only_open_unambiguous_non_conflicting_important_is_actionable(self) -> None:
         ledger = self.ledger(
@@ -221,7 +223,7 @@ class ConvergenceAndClassificationTest(unittest.TestCase):
         self.assertFalse(assessment.converged)
         self.assertFalse(assessment.can_drive_fix)
         self.assertTrue(assessment.needs_confirmation)
-        self.assertIn("暂停确认", assessment.verdict_zh())
+        self.assertIn("暂停确认", self.fx.formatter.verdict_text(assessment))
 
         clean_important = self.ledger(
             status="active",
@@ -259,7 +261,7 @@ class ConvergenceAndClassificationTest(unittest.TestCase):
         self.assertFalse(a.converged)
         self.assertTrue(a.escalated)
         self.assertFalse(a.can_drive_fix)
-        self.assertIn("escalated", a.verdict_zh())
+        self.assertIn("escalated", self.fx.formatter.verdict_text(a))
 
         # Oscillation escalation may carry zero open Important findings.
         osc = self.ledger(status="escalated", round=1, findings=[], findings_oscillation=True)
