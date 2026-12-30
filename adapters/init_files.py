@@ -34,3 +34,18 @@ class LocalRepoFiles:
             return (root / rel_path).is_file()
         except OSError:
             return False
+
+    def read_text(self, root: Path, rel_path: str) -> str | None:
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            return None
+        base = root.resolve()
+        target = (base / rel).resolve()
+        if target == base or base not in target.parents:
+            return None
+        try:
+            if not target.is_file():
+                return None
+            return target.read_text(encoding=self.encoding)
+        except (OSError, UnicodeDecodeError):
+            return None

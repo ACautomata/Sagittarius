@@ -23,6 +23,7 @@ from adapters.init_guard import GitFlowGuard
 from adapters.pretooluse import PreToolUseGate
 from adapters.pr_lookup import GhPrLookup
 from adapters.process import SubprocessRunner
+from adapters.secret_gate import FileSecretGateStore
 from adapters.workspace import GitWorkspace
 from bootstrap.model import BootstrapError, InitOptions, InitStage, InitSummary, LifecycleRequest
 from bootstrap.use_case import InitializeRepository
@@ -30,9 +31,10 @@ from gitflow.model import GitFlowRules
 from pythonlint.repository import CommandResult, CommandRunner
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_7_FILES = {
+EXPECTED_8_FILES = {
     ".github/workflows/git-flow-lint.yml",
     ".github/workflows/issue-branch-lifecycle.yml",
+    ".github/workflows/claude-review.yml",
     ".github/sagittarius/flowrules.py",
     ".github/sagittarius/gitflow.toml",
     ".github/sagittarius/lifecycle.py",
@@ -166,6 +168,8 @@ class E2ERepoSandbox:
             "scopes": None,
             "auth_ok": True,
             "rulesets_403": False,
+            "secrets_403": False,
+            "secrets": [],
             "pr_checks_mode": "pass",
             "check_failures_remaining": 0,
             "issues": {},
@@ -245,7 +249,13 @@ class E2ERepoSandbox:
         github = GhInitGateway(inner, cwd=self.root)
         guard = GitFlowGuard(GitFlowRules(GitFlowConfigLoader().load()))
         return InitializeRepository(
-            git, github, CiAssetCatalog(), LocalRepoFiles(), inner, guard
+            git,
+            github,
+            CiAssetCatalog(),
+            LocalRepoFiles(),
+            inner,
+            guard,
+            secret_gate=FileSecretGateStore(self.data_dir),
         )
 
 
@@ -346,7 +356,7 @@ class InitEndToEndTest(unittest.TestCase):
             self.assertTrue(summary.merged_now)
 
             tree_files = sandbox.bare_tree_files("develop")
-            self.assertEqual(EXPECTED_7_FILES | {"README.md"}, tree_files)
+            self.assertEqual(EXPECTED_8_FILES | {"README.md"}, tree_files)
 
             catalog = CiAssetCatalog().target_files()
             for rel, content in catalog.items():
@@ -481,6 +491,171 @@ class InitEndToEndTest(unittest.TestCase):
                 sandbox.bare_rev("refs/heads/develop"),
                 sandbox.git_at(sandbox.root, "rev-parse", "refs/heads/develop"),
             )
+
+
+class InitAiReviewEndToEndTest(unittest.TestCase):
+    def run_cli(self, sandbox: E2ERepoSandbox, subcommand: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PLUGIN_ROOT / "cli.py"), subcommand, *args],
+            cwd=str(sandbox.root),
+            env=sandbox.env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+
+    def assert_readonly_secret_log(self, sandbox: E2ERepoSandbox) -> None:
+        gh_log = sandbox.read_gh_log()
+        secret_calls = [item["args"] for item in gh_log if item["args"] and item["args"][0] == "secret"]
+        self.assertTrue(secret_calls, "expected gh secret list call")
+        for argv in secret_calls:
+            self.assertEqual("list", argv[1], argv)
+            self.assertNotIn("--value", argv)
+        for item in gh_log:
+            self.assertNotIn("actions/secrets", " ".join(item["args"]))
+            self.assertNotIn("--admin", item["args"])
+            self.assertNotIn("--force", item["args"])
+            self.assertNotIn("--delete-branch", item["args"])
+
+    def assert_deployed_eight_files_and_ruleset(self, sandbox: E2ERepoSandbox, main_role: str) -> None:
+        tree_files = sandbox.bare_tree_files("develop")
+        self.assertEqual(EXPECTED_8_FILES | {"README.md"}, tree_files)
+        expected_review = CiAssetCatalog().target_files()[".github/workflows/claude-review.yml"]
+        actual_review = subprocess.run(
+            ["git", "--git-dir", str(sandbox.bare), "show", "develop:.github/workflows/claude-review.yml"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertEqual(expected_review, actual_review)
+        self.assertNotIn("branches:", actual_review)
+
+        for runner_name in ("flowrules.py", "gitflow.toml", "lifecycle.py", "lifecycle_core.py", "pr_lint.py"):
+            rel = f".github/sagittarius/{runner_name}"
+            bundled = (PLUGIN_ROOT / "assets" / "runner" / runner_name).read_bytes()
+            deployed = subprocess.run(
+                ["git", "--git-dir", str(sandbox.bare), "show", f"develop:{rel}"],
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.assertEqual(bundled, deployed, rel)
+
+        state = sandbox.read_state()
+        protect = next(r for r in state["rulesets"].values() if r["name"] == "protect-main-develop")
+        by_type = {rule["type"]: rule for rule in protect["rules"]}
+        self.assertEqual(0, by_type["pull_request"]["parameters"]["required_approving_review_count"])
+        self.assertTrue(by_type["pull_request"]["parameters"]["required_review_thread_resolution"])
+        checks = by_type["required_status_checks"]["parameters"]["required_status_checks"]
+        self.assertEqual([{"context": "git-flow", "integration_id": 15368}], checks)
+        refs = protect["conditions"]["ref_name"]["include"]
+        self.assertEqual([f"refs/heads/{main_role}", "refs/heads/develop"], refs)
+
+        hooks_path = subprocess.run(
+            ["git", "config", "--get", "core.hooksPath"],
+            cwd=str(sandbox.root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, hooks_path.returncode)
+
+    def test_init_with_secret_deploys_workflow_enabled_and_marker_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            state = sandbox.read_state()
+            state["secrets"] = ["ANTHROPIC_API_KEY"]
+            sandbox.write_state(state)
+
+            proc = self.run_cli(sandbox, "init", ["--root", str(sandbox.root)])
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("Git Flow readiness", proc.stdout)
+            self.assertIn("AI review readiness", proc.stdout)
+            self.assertIn("已启用", proc.stdout)
+            self.assertFalse(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("acme/demo"))
+            self.assertEqual(sandbox.settings_hash_before, sandbox.settings_sha256())
+            self.assert_readonly_secret_log(sandbox)
+            self.assert_deployed_eight_files_and_ruleset(sandbox, "main")
+
+            pull = sandbox.read_state()["pulls"]["1"]
+            self.assertIn("<!-- sagittarius-init -->", pull["body"])
+            self.assertIn("Closes #1", pull["body"])
+
+    def test_init_without_secret_still_deploys_and_persists_repo_disable_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            proc = self.run_cli(sandbox, "init", ["--root", str(sandbox.root)])
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("Git Flow readiness", proc.stdout)
+            self.assertIn("AI review readiness", proc.stdout)
+            self.assertIn("禁用", proc.stdout)
+            self.assertIn("自行配置 ANTHROPIC_API_KEY", proc.stdout)
+            self.assertNotIn("ANTHROPIC_API_KEY=", proc.stdout)
+            self.assertTrue(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("acme/demo"))
+            self.assertFalse(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("other/repo"))
+            self.assertEqual(sandbox.settings_hash_before, sandbox.settings_sha256())
+            self.assert_readonly_secret_log(sandbox)
+            self.assert_deployed_eight_files_and_ruleset(sandbox, "main")
+            self.assertFalse((sandbox.root / "REVIEW.md").exists())
+
+    def test_init_secret_list_403_exits_1_before_remote_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            state = sandbox.read_state()
+            state["secrets_403"] = True
+            sandbox.write_state(state)
+
+            proc = self.run_cli(sandbox, "init", ["--root", str(sandbox.root)])
+            self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+            self.assertIn("secret", proc.stderr.lower())
+            self.assertIn("403", proc.stderr)
+            self.assertIn("Secrets", proc.stderr)
+            self.assertNotIn("缺 ANTHROPIC_API_KEY secret 而禁用", proc.stdout)
+            state = sandbox.read_state()
+            self.assertEqual({}, state["issues"])
+            self.assertEqual({}, state["pulls"])
+            self.assertFalse(sandbox.bare_has_branch("develop"))
+            self.assertFalse((sandbox.data_dir / "ai-review-secret-gate.json").exists())
+            self.assertFalse(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("acme/demo"))
+            self.assert_readonly_secret_log(sandbox)
+
+    def test_setup_delivers_ai_review_assets_and_reports_secret_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            proc = self.run_cli(sandbox, "setup", ["--root", str(sandbox.root)])
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("阶段 1：用户 settings 同步已完成", proc.stdout)
+            self.assertIn("Git Flow readiness", proc.stdout)
+            self.assertIn("AI review readiness", proc.stdout)
+            self.assertIn("禁用", proc.stdout)
+            self.assertTrue(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("acme/demo"))
+            self.assert_readonly_secret_log(sandbox)
+            self.assert_deployed_eight_files_and_ruleset(sandbox, "main")
+
+    def test_master_confirm_deploys_ai_review_without_branches_filter_or_main_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "master")
+            master_sha = sandbox.bare_rev("refs/heads/master")
+            proc = self.run_cli(sandbox, "init", ["--root", str(sandbox.root), "--confirm-master"])
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("AI review readiness", proc.stdout)
+            self.assertFalse(sandbox.bare_has_branch("main"))
+            self.assertEqual(master_sha, sandbox.bare_rev("refs/heads/master"))
+            self.assertTrue(FileSecretGateStore(sandbox.data_dir).is_secret_disabled("acme/demo"))
+            self.assert_readonly_secret_log(sandbox)
+            self.assert_deployed_eight_files_and_ruleset(sandbox, "master")
+
+    def test_secret_gate_store_clears_only_target_repo_and_survives_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            store = FileSecretGateStore(data_dir)
+            store.set_secret_disabled("acme/one", True)
+            store.set_secret_disabled("acme/two", True)
+            store.set_secret_disabled("acme/one", False)
+
+            reloaded = FileSecretGateStore(data_dir)
+            self.assertFalse(reloaded.is_secret_disabled("acme/one"))
+            self.assertTrue(reloaded.is_secret_disabled("acme/two"))
 
 
 if __name__ == "__main__":

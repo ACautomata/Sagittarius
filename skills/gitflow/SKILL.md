@@ -1,6 +1,6 @@
 ---
 name: gitflow
-description: Git Flow and Conventional Commits workflow rules. Load whenever creating, switching, renaming, or deleting branches, writing or amending git commit messages, committing, pushing, opening or merging pull requests, cutting a release, applying a hotfix, tagging, syncing main back into develop, or working inside git worktrees.
+description: Git Flow and Conventional Commits workflow rules. Load whenever creating, switching, renaming, or deleting branches, writing or amending git commit messages, committing, pushing, opening or merging pull requests, cutting a release, applying a hotfix, tagging, syncing main back into develop, working inside git worktrees, or checking/taking over/stopping/resuming a PR's Sagittarius review loop (status/attach/stop/resume).
 ---
 
 # Git Flow 开发流程
@@ -183,6 +183,28 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" gitflow push HEAD:refs/heads/feature/issu
 | `GF301` | 手动删除受保护或短期分支（含 `--delete-branch`、删除 refspec） |
 | `GF401` / `GF402` | PR 缺 issue 引用 / PR 合并方式错误（应 squash 或 merge commit） |
 | `GF501` | `worktree-*` / `worktree/*` 被用作远端分支名或 PR `--head`（改用 `feature/issue-<N>-<slug>` 映射） |
+
+## PR 评审循环四命令（status / attach / stop / resume）
+
+`init` 默认在目标仓库部署只读 AI Reviewer workflow `.github/workflows/claude-review.yml`（由仓库自行配置的 `ANTHROPIC_API_KEY` Actions secret 门控，缺 secret 不调用模型；插件本身自包含、不依赖外部 skill 插件或 key）。在已部署该 workflow 的仓库中，用 Bash 调用插件 CLI 管理评审循环，不手工改 `CLAUDE_PLUGIN_DATA` 状态文件，也不需要 slash 命令：
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review status [PR_URL_OR_NUMBER] [--root <worktree>] [--session-id <id>]
+python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review attach <PR_URL_OR_NUMBER> [--root <worktree>] [--session-id <id>]
+python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review stop [PR_URL_OR_NUMBER] [--root <worktree>] [--session-id <id>]
+python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review resume [PR_URL_OR_NUMBER] [--root <worktree>] [--session-id <id>]
+```
+
+PR 选择器为完整 PR URL 或正整数编号：`status`/`stop`/`resume` 可省略（默认解析当前根 `--session-id` 或 `CLAUDE_SESSION_ID`/`CLAUDE_CODE_SESSION_ID` 拥有的循环，或当前分支唯一关联循环，歧义只报告不猜）；`attach` 必须显式给 PR。`--root` 默认当前目录（须为 git 仓库/worktree）。退出码：`0` 成功（`status` 在循环暂停或未接管时也返回 0）；`1` 权限、校验或远端业务失败；`2` 非法参数/非法选择器或非 git `--root`。
+
+| 命令 | 何时用与边界 |
+| --- | --- |
+| `review status` | 严格只读：不写本地状态/租约、不发评论、不改 label、不触发评审。报告 **收敛 ≠ 可合并**：只有当前 head 的 Review Ledger `status == converged` 算评审收敛；PR 可合并另看必需 CI、人工未解决线程与 mergeable，普通 CI 失败与人工意见只列出、不自动修。 |
+| `review attach` | 非自动路径的显式接管：只有当前根 session（含子代理，按根 `session_id` 归并）在 Bash 直接执行 `gh pr create` 才会被钩子自动登记；MCP 工具创建、网页/手工创建、包装脚本间接创建一律用 `attach`。接管前全量校验同仓库非 fork、`OPEN`、分支映射、干净工作区、head 对齐与 secret 门控；成功后原子暂停本会话旧循环（`superseded-by-attach`，不动旧远端 label）。 |
+| `review stop` | **彻底停止远端费用**的唯一本地命令入口：本地置 `stopped` 释放槽位，发一次精确单行 `@claude review stop` 并确保移除 `claude-review:auto` label。label 移除立即阻断后续 `synchronize` 复审；sticky Ledger 的 `unsubscribed` 文本待 `issue_comment` 命令 workflow 在仓库**默认分支**可用后同步（输出如实区分二者）。`SessionEnd`/会话结束只暂停本地（`paused(session-closed)`）并**保留远端订阅**，后续 push 仍可能产生 Anthropic API 按调用计费；彻底停费用用 `stop`（或在 GitHub 评论 `@claude review stop`）。 |
+| `review resume` | 恢复前先重读 Ledger 并做全量只读校验（权限、worktree/分支映射、干净工作区、`本地 HEAD == 远端 headRefOid`、无阻塞人工意见/冲突、Ledger 轮次状态允许）：任一不过保持原 `paused` 不变、零远端写、退出 1 列出未通过项。非 `escalated` 恢复绝不重置远端轮次（必要时恢复 label 并发一次精确 `@claude review` 延续原 round）；**只有对 `escalated` 的显式 `resume`** 才是知情预算重置（先恢复 label 再发一次精确 `@claude review`，远端 round 从 1 重计）。`escalated`（含 A→B→A `oscillation`）与人工远端 stop/外部移除 label 绝不自动逆转。 |
+
+**与钩子/唤醒协作入口的关系**：`PostToolUse` `Bash` `asyncRewake`（hook `timeout: 600`）后台分段调用 `review wait` 等待，单段内部预算 540 秒、退避 10→20→30 秒、当前 head 累计 30 分钟无新 Ledger 转 `paused(review-timeout)`；只在当前 head open Important、收敛/escalated、首次需告知暂停、540 秒续等（原样执行 stderr 给出的 `review wait ... --wait-generation <N>` 命令）四类情形以 `exit 2` 唤醒，其余静默 `exit 0`。被 open Important 唤醒时：先跑 `review prepare <PR> --root ... --session-id ...` 门禁与验证计划 → 由当前会话模型亲自改码（只修可执行 Important 代码问题，排除 Nit/Pre-existing/普通 CI/人工意见/图像设计稿，绝不自动合 PR、不改 `REVIEW.md`、不 resolve/dismiss 线程、不 force push/rebase）→ 跑 `review verify <PR>` 原生验证 → 跑 `review publish <PR> --root ... --session-id ... --files <明确相对路径> --message "fix(scope): ..."`（内部重跑门禁与验证、只暂存显式文件、至多一个 Conventional Commit、按显式 refspec `HEAD:refs/heads/<PR 远端 head 分支>` 推送并回 `watching` 续等）。完整参数与生命周期契约见 README「AI review loop CLI」一节。
 
 ## 新仓库初始化
 

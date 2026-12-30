@@ -14,6 +14,7 @@ from adapters.init_git import LocalInitGit
 from adapters.init_github import GhInitGateway
 from adapters.init_guard import GitFlowGuard
 from adapters.process import SubprocessRunner
+from adapters.secret_gate import FileSecretGateStore
 from bootstrap.model import (
     BootstrapError,
     BootstrapPortError,
@@ -32,7 +33,7 @@ class InitCli:
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
         parser.formatter_class = argparse.RawDescriptionHelpFormatter
         parser.description = (
-            "Initialize or converge a GitHub repository to Sagittarius Git Flow via a compliant "
+            "Initialize or converge a GitHub repository to Sagittarius Git Flow and the read-only AI review workflow via a compliant "
             "feature/issue-<N>-init PR into develop (idempotent and reentrant).\n"
             "Exit codes: 0 = success (including idempotent already-initialized convergence); "
             "1 = permission, remote, GitHub API, required check failure/timeout, or master confirmation needed; "
@@ -41,6 +42,8 @@ class InitCli:
         parser.epilog = (
             "Examples: cli.py init [--root PATH] [--timeout 600] ; "
             "after confirming master default branch mapping with the user: cli.py init --confirm-master. "
+            "First init delivers the 8 CI asset files including claude-review.yml (gated by ANTHROPIC_API_KEY secret name check); "
+            "re-runs converge idempotently on develop or open a compliant PR writing only missing/stale target files. "
             "Never passes --delete-branch or deletes remote short-lived branches via git push --delete."
         )
         parser.add_argument(
@@ -70,7 +73,16 @@ class InitCli:
         files = LocalRepoFiles()
         catalog = CiAssetCatalog()
         guard = GitFlowGuard(GitFlowRules(GitFlowConfigLoader().load()))
-        return InitializeRepository(git, github, catalog, files, runner, guard, progress=progress)
+        return InitializeRepository(
+            git,
+            github,
+            catalog,
+            files,
+            runner,
+            guard,
+            progress=progress,
+            secret_gate=FileSecretGateStore.from_environment(),
+        )
 
     def progress_line(self, stage: InitStage, message: str) -> None:
         print(f"[sagittarius:init:{stage.value}] {message}", flush=True)
