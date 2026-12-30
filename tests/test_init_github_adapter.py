@@ -104,7 +104,7 @@ class GhInitGatewayTest(unittest.TestCase):
         gw, runner = self.gateway([self.ok([{"name": "OTHER"}, {"name": "ANTHROPIC_API_KEY"}])])
         self.assertTrue(gw.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY"))
         self.assertEqual(
-            ["gh", "secret", "list", "--repo", "acme/demo", "--json", "name", "--limit", "1000"],
+            ["gh", "secret", "list", "--repo", "acme/demo", "--json", "name"],
             runner.calls[0].args,
         )
         self.assertIsNone(runner.calls[0].input_bytes)
