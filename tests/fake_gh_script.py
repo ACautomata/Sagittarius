@@ -8,6 +8,7 @@ Records every invocation argv and --input stdin body as JSONL for assertions.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -61,9 +62,13 @@ class FakeGhCli:
     def get_pr(self, number: int) -> dict | None:
         pr = self.doc["pulls"].get(str(number))
         if pr is not None:
-            sha = self.branch_sha(pr.get("headRefName", ""))
-            if sha:
-                pr["headRefOid"] = sha
+            head_overrides = self.doc.get("pr_head_overrides", {})
+            if str(number) in head_overrides:
+                pr["headRefOid"] = head_overrides[str(number)]
+            else:
+                sha = self.branch_sha(pr.get("headRefName", ""))
+                if sha:
+                    pr["headRefOid"] = sha
         return pr
 
     def run(self, argv: list[str]) -> tuple[int, str, str]:
@@ -134,6 +139,7 @@ class FakeGhCli:
         method = "GET"
         endpoint = ""
         include_headers = False
+        fields: dict[str, str] = {}
         i = 0
         while i < len(args):
             token = args[i]
@@ -144,7 +150,21 @@ class FakeGhCli:
             if token in ("--input", "-H", "--header") and i + 1 < len(args):
                 i += 2
                 continue
-            if token == "--jq" and i + 1 < len(args):
+            if token in ("-f", "--raw-field", "-F", "--field") and i + 1 < len(args):
+                kv = args[i + 1]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    fields[k] = v
+                i += 2
+                continue
+            if token.startswith("--field=") or token.startswith("--raw-field="):
+                kv = token.split("=", 1)[1]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    fields[k] = v
+                i += 1
+                continue
+            if token in ("--jq", "-q") and i + 1 < len(args):
                 i += 2
                 continue
             if token in ("-i", "--include"):
@@ -159,6 +179,13 @@ class FakeGhCli:
 
         query = endpoint.partition("?")[2]
         path = unquote(endpoint.partition("?")[0]).lstrip("/")
+        if path == "graphql":
+            return self.handle_graphql(method, fields, stdin_text, jq)
+        if path == "user" and method == "GET":
+            if self.doc.get("user_403"):
+                return 1, "", "gh: Resource not accessible (HTTP 403)"
+            return self.emit_json({"login": self.doc.get("viewer_login", "github-actions[bot]")}, jq)
+
         prefix = "repos/"
         repo_slug = ""
         rest = ""
@@ -281,10 +308,33 @@ class FakeGhCli:
                 return 1, "", "gh: Not Found (HTTP 404)"
             if override is True:
                 return self.emit_json({"path": rel_path, "type": "file"}, jq)
-            proc = self.bare_git("cat-file", "-e", f"{ref}:{rel_path}")
-            if proc.returncode != 0:
+            if isinstance(override, str):
+                raw_bytes = override.encode("utf-8")
+            else:
+                proc = self.bare_git("cat-file", "blob", f"{ref}:{rel_path}")
+                if proc.returncode != 0:
+                    return 1, "", "gh: Not Found (HTTP 404)"
+                raw_bytes = proc.stdout.encode("utf-8")
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            return self.emit_json(
+                {
+                    "path": rel_path,
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": b64,
+                    "size": len(raw_bytes),
+                },
+                jq,
+            )
+
+        if rest.startswith("actions/variables/") and method == "GET":
+            var_name = rest.removeprefix("actions/variables/")
+            variables = self.doc.get("variables", {})
+            if var_name not in variables:
                 return 1, "", "gh: Not Found (HTTP 404)"
-            return self.emit_json({"path": rel_path, "type": "file"}, jq)
+            val = variables[var_name]
+            value = val.get("value", "") if isinstance(val, dict) else str(val)
+            return self.emit_json({"name": var_name, "value": value}, jq)
 
         if rest == "branches" and method == "GET":
             proc = self.bare_git("for-each-ref", "--format=%(refname:short)", "refs/heads/")
@@ -300,13 +350,224 @@ class FakeGhCli:
             self.save()
             return 0, "", ""
 
-        if rest.startswith("issues/") and "/comments" in rest and method == "GET":
-            number = rest.split("/")[1]
-            issue = self.doc["issues"].get(str(int(number)))
-            comments = [{"body": c} for c in (issue.get("comments", []) if issue else [])]
-            return self.emit_json(comments, jq)
+        if rest.startswith("issues/") and "/comments" in rest:
+            number = str(int(rest.split("/")[1]))
+            pr = self.doc.get("pulls", {}).get(number)
+            issue = self.doc.get("issues", {}).get(number)
+            if pr is not None:
+                owner_entry = pr
+            elif issue is not None:
+                owner_entry = issue
+            else:
+                owner_entry = None
+            if method == "GET":
+                raw_comments = owner_entry.get("comments", []) if owner_entry is not None else []
+                comments = self.normalize_comments(raw_comments)
+                return self.emit_json(comments, jq)
+            if method == "POST" and owner_entry is not None:
+                payload = json.loads(stdin_text or "{}")
+                items = owner_entry.setdefault("comments", [])
+                cid = 1000 + len(items) + 1
+                comment = self.comment_dict(
+                    {
+                        "id": cid,
+                        "body": str(payload.get("body", "")),
+                        "author": self.doc.get("viewer_login", "github-actions[bot]"),
+                    },
+                    cid,
+                )
+                items.append(comment)
+                self.save()
+                return self.emit_json(comment, jq)
+
+        if rest.startswith("issues/") and "/labels" in rest:
+            number = str(int(rest.split("/")[1]))
+            pr = self.doc.get("pulls", {}).get(number)
+            if pr is not None:
+                if method == "GET":
+                    return self.emit_json(self.label_objects(pr.get("labels", [])), jq)
+                if method == "POST":
+                    payload = json.loads(stdin_text or "{}")
+                    incoming = payload.get("labels", payload if isinstance(payload, list) else [])
+                    names = self.label_names(pr.get("labels", []))
+                    for item in incoming:
+                        nm = str(item.get("name")) if isinstance(item, dict) else str(item)
+                        if nm and nm not in names:
+                            names.append(nm)
+                    pr["labels"] = names
+                    self.save()
+                    return self.emit_json(self.label_objects(names), jq)
+                if method == "DELETE" and "/labels/" in rest:
+                    target_name = unquote(rest.split("/labels/", 1)[1])
+                    names = [n for n in self.label_names(pr.get("labels", [])) if n != target_name]
+                    pr["labels"] = names
+                    self.save()
+                    return self.emit_json(self.label_objects(names), jq)
 
         return 1, "", f"unhandled api route {method} {rest} (HTTP 400)"
+
+    def label_names(self, labels: list) -> list[str]:
+        out: list[str] = []
+        for item in labels:
+            name = str(item.get("name", "")) if isinstance(item, dict) else str(item)
+            if name:
+                out.append(name)
+        return out
+
+    def label_objects(self, labels: list) -> list[dict]:
+        return [{"name": n} for n in self.label_names(labels)]
+
+    def comment_author_login(self, item: dict) -> str:
+        raw_user = item.get("user", item.get("author"))
+        if isinstance(raw_user, dict):
+            login = raw_user.get("login")
+            return str(login) if login else ""
+        if isinstance(raw_user, str):
+            return raw_user
+        author_login = item.get("author_login")
+        return str(author_login) if isinstance(author_login, str) else ""
+
+    def comment_dict(self, item: dict, fallback_id: int) -> dict:
+        author = self.comment_author_login(item)
+        cid_raw = item.get("id", fallback_id)
+        cid = int(cid_raw) if isinstance(cid_raw, (int, str)) and str(cid_raw).isdigit() else fallback_id
+        url = str(item.get("html_url") or item.get("url") or "")
+        return {
+            "id": cid,
+            "body": str(item.get("body", "")),
+            "user": {"login": author, "type": item.get("user_type", "Bot" if author.endswith("[bot]") else "User")},
+            "author": {"login": author},
+            "html_url": url or f"https://github.com/{self.doc.get('repo', 'acme/demo')}/issues/comments/{cid}",
+            "created_at": str(item.get("created_at") or item.get("createdAt") or "2026-12-30T00:00:00Z"),
+            "updated_at": str(item.get("updated_at") or item.get("updatedAt") or "2026-12-30T00:00:00Z"),
+        }
+
+    def normalize_comments(self, comments: list) -> list[dict]:
+        out: list[dict] = []
+        for idx, item in enumerate(comments):
+            if isinstance(item, str):
+                out.append(self.comment_dict({"body": item}, 100 + idx + 1))
+            elif isinstance(item, dict):
+                out.append(self.comment_dict(item, 100 + idx + 1))
+        return out
+
+    def project_pr_fields(self, pr: dict, fields: list[str]) -> dict:
+        repo = self.doc.get("repo", "acme/demo")
+        owner, repo_name = repo.split("/", 1)
+        head_repo_full = pr.get("headRepositoryNameWithOwner", repo)
+        head_owner_login = owner
+        if "/" in str(head_repo_full):
+            head_owner_login = str(head_repo_full).split("/", 1)[0]
+        head_repo_name = str(head_repo_full).split("/")[-1] if head_repo_full else repo_name
+        ho_raw = pr.get("headRepositoryOwner")
+        ho_obj = ho_raw if isinstance(ho_raw, dict) else {"login": str(ho_raw) if ho_raw else head_owner_login}
+        hr_raw = pr.get("headRepository")
+        hr_obj = hr_raw if isinstance(hr_raw, dict) else {"name": head_repo_name, "nameWithOwner": head_repo_full}
+
+        reviews: list[dict] = []
+        for r in pr.get("reviews", []):
+            if not isinstance(r, dict):
+                continue
+            ra = r.get("author")
+            rlogin = str(ra.get("login", "")) if isinstance(ra, dict) else str(ra or "")
+            reviews.append({
+                "author": {"login": rlogin},
+                "state": str(r.get("state", "COMMENTED")),
+                "body": str(r.get("body", "")),
+                "url": str(r.get("url") or ""),
+            })
+
+        defaults = {
+            "state": "OPEN",
+            "isDraft": False,
+            "labels": [],
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "",
+            "body": "",
+            "reviews": [],
+            "comments": [],
+            "isCrossRepository": False,
+        }
+        result: dict = {}
+        for key in fields:
+            if key == "labels":
+                result[key] = self.label_objects(pr.get("labels", []))
+            elif key == "reviews":
+                result[key] = reviews
+            elif key == "comments":
+                result[key] = self.normalize_comments(pr.get("comments", []))
+            elif key == "headRepositoryOwner":
+                result[key] = ho_obj
+            elif key == "headRepository":
+                result[key] = hr_obj
+            else:
+                result[key] = pr.get(key, defaults.get(key))
+        return result
+
+    def normalize_reviews(self, reviews: list) -> list[dict]:
+        out: list[dict] = []
+        for r in reviews:
+            if not isinstance(r, dict):
+                continue
+            ra = r.get("author", r.get("user"))
+            rlogin = str(ra.get("login", "")) if isinstance(ra, dict) else str(ra or "")
+            out.append({
+                "author": {"login": rlogin},
+                "state": str(r.get("state", "COMMENTED")),
+                "body": str(r.get("body", "")),
+                "url": str(r.get("url") or ""),
+            })
+        return out
+
+    def handle_graphql(self, method: str, fields: dict[str, str], stdin_text: str, jq: str | None) -> tuple[int, str, str]:
+        if method != "POST" and not method == "GET":
+            return 1, "", f"unsupported graphql method {method}"
+        if self.doc.get("graphql_403"):
+            return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
+        number_str = fields.get("number", "")
+        pr = None
+        if number_str.isdigit():
+            pr = self.get_pr(int(number_str))
+        threads_raw = pr.get("review_threads", self.doc.get("review_threads", [])) if pr is not None else []
+        nodes: list[dict] = []
+        for idx, t in enumerate(threads_raw):
+            if not isinstance(t, dict):
+                continue
+            if "comments" in t and isinstance(t["comments"], dict):
+                nodes.append(t)
+                continue
+            author = str(t.get("author", ""))
+            body = str(t.get("body", ""))
+            nodes.append({
+                "id": str(t.get("id", f"thread-{idx + 1}")),
+                "isResolved": bool(t.get("isResolved", t.get("resolved", False))),
+                "isOutdated": bool(t.get("isOutdated", False)),
+                "url": str(t.get("url", "")),
+                "path": str(t.get("path", "")),
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": author} if author else None,
+                            "body": body,
+                            "url": str(t.get("url", "")),
+                        }
+                    ]
+                },
+            })
+        payload = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": nodes,
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    }
+                }
+            }
+        }
+        return self.emit_json(payload, jq)
 
     def handle_issue(self, args: list[str], jq: str | None) -> tuple[int, str, str]:
         if not args:
@@ -359,6 +620,21 @@ class FakeGhCli:
             return 2, "", "issue number required"
         number = int(positionals[0])
         issue = self.doc["issues"].get(str(number))
+        if issue is None and sub in ("comment", "view"):
+            pr_entry = self.doc.get("pulls", {}).get(str(number))
+            if pr_entry is not None:
+                if sub == "view":
+                    return self.emit_json(pr_entry, jq)
+                items = pr_entry.setdefault("comments", [])
+                cid = 1000 + len(items) + 1
+                body_text = flag_vals.get("--body", "")
+                items.append(self.comment_dict({
+                    "id": cid,
+                    "body": body_text,
+                    "author": self.doc.get("viewer_login", "github-actions[bot]"),
+                }, cid))
+                self.save()
+                return 0, f"{pr_entry['url']}#issuecomment-{cid}\n", ""
         if issue is None:
             return 1, "", "issue not found (HTTP 404)"
 
@@ -435,12 +711,50 @@ class FakeGhCli:
                 "headRefOid": sha,
                 "baseRefName": base,
                 "isCrossRepository": False,
+                "isDraft": flag_vals.get("--draft", "false") == "true",
+                "labels": [],
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "",
+                "reviews": [],
+                "comments": [],
             }
             self.doc["pulls"][str(number)] = pr
             self.save()
             return 0, url + "\n", ""
 
-        if sub == "checks" and positionals and positionals[0].isdigit():
+        if sub == "checks" and positionals:
+            pr_obj = self.find_pr_for_target(positionals[0])
+            pr_num_str = str(pr_obj["number"]) if pr_obj is not None else positionals[0]
+            if "pr_checks" in self.doc:
+                spec = self.doc["pr_checks"]
+                if isinstance(spec, dict):
+                    entries = spec.get(pr_num_str, spec.get("default", []))
+                else:
+                    entries = spec
+                code_raw = self.doc.get("pr_checks_exit_code")
+                if code_raw is not None:
+                    code = int(code_raw)
+                else:
+                    states = [str(e.get("state", "")).upper() for e in entries if isinstance(e, dict)]
+                    buckets = [str(e.get("bucket", "")) for e in entries if isinstance(e, dict)]
+                    if any(b in ("fail", "cancel") for b in buckets) or any(
+                        s in ("FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in states
+                    ):
+                        code = 1
+                    elif any(b == "pending" for b in buckets) or any(
+                        s in ("IN_PROGRESS", "QUEUED", "PENDING") for s in states
+                    ):
+                        code = 8
+                    else:
+                        code = 0
+                fields = self._json_fields(args) if "--json" in args else []
+                payload = (
+                    [{k: e.get(k) for k in fields} for e in entries if isinstance(e, dict)]
+                    if fields
+                    else entries
+                )
+                return code, json.dumps(payload), ""
             mode = self.doc.get("pr_checks_mode", "pass")
             remaining = int(self.doc.get("check_failures_remaining", 0))
             if remaining > 0:
@@ -454,14 +768,31 @@ class FakeGhCli:
             return 1, json.dumps([{"name": "git-flow", "bucket": "fail", "state": "FAILURE"}]), ""
 
         if sub == "view":
+            if self.doc.get("pr_view_auth_401"):
+                return 1, "", "gh: Bad credentials token=super-secret-gh-token (HTTP 401)"
+            if self.doc.get("pr_view_perm_403"):
+                return 1, "", "gh: Resource not accessible by integration token=super-secret-gh-token (HTTP 403)"
             target = positionals[0] if positionals else ""
             pr = self.find_pr_for_target(target)
             if pr is None:
                 return 1, "", "PR not found (HTTP 404)"
-            if "--json" in args and "headRefName,baseRefName" in " ".join(args):
-                fields = self._json_fields(args)
-                return self.emit_json({k: pr.get(k) for k in fields}, None)
+            if "--json" in args:
+                return self.emit_json(self.project_pr_fields(pr, self._json_fields(args)), None)
             return self.emit_json(pr, None)
+
+        if sub == "comment" and positionals and positionals[0].isdigit():
+            pr = self.get_pr(int(positionals[0]))
+            if pr is None:
+                return 1, "", "PR not found (HTTP 404)"
+            items = pr.setdefault("comments", [])
+            cid = 1000 + len(items) + 1
+            items.append(self.comment_dict({
+                "id": cid,
+                "body": flag_vals.get("--body", ""),
+                "author": self.doc.get("viewer_login", "github-actions[bot]"),
+            }, cid))
+            self.save()
+            return 0, f"{pr['url']}#issuecomment-{cid}\n", ""
 
         if not positionals or not positionals[0].isdigit():
             return 2, "", "pr number required"

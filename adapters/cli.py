@@ -12,6 +12,7 @@ from adapters.files import LocalFileStore
 from adapters.gitflow_cli import GitFlowCli
 from adapters.init_cli import InitCli
 from adapters.process import SubprocessRunner
+from adapters.review_cli import ReviewCli
 from adapters.settings_cli import SettingsCli
 from adapters.setup_cli import SetupCli
 from adapters.workspace import GitWorkspace
@@ -58,8 +59,14 @@ def main(argv: list[str] | None = None) -> int:
             help="One-click explicit sync of user settings.json followed by repository Git Flow init",
         )
     )
+    review_cli = ReviewCli()
+    review_cli.configure_parser(
+        subparsers.add_parser("review", help="Inspect or control Sagittarius AI review loops (status is read-only)")
+    )
     args = parser.parse_args(argv)
 
+    if args.command == "review":
+        return review_cli.execute(args)
     if args.command == "init":
         return init_cli.execute(args)
     if args.command == "setup":

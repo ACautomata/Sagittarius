@@ -138,7 +138,7 @@ class SettingsBoundaryTest(unittest.TestCase):
             PLUGIN_ROOT / "adapters" / "settings_cli.py",
             PLUGIN_ROOT / "adapters" / "setup_cli.py",
         }
-        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap")
+        scan_roots = ("adapters", "hooks", "gitflow", "pythonlint", "settings", "bootstrap", "review")
         for folder in scan_roots:
             for py_file in (PLUGIN_ROOT / folder).rglob("*.py"):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))

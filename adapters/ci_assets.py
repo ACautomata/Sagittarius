@@ -16,6 +16,7 @@ AI_REVIEW_ACTION_SHA = "5aa19aabb3e03f3ab659ee933eb053ebf9514e33"
 CHECKOUT_ACTION_REPO = "actions/checkout"
 CHECKOUT_ACTION_SHA = "de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 DEFAULT_REVIEW_MODEL = "claude-fable-5-2"
+REVIEW_MODEL_VARIABLE = "SAGITTARIUS_REVIEW_MODEL"
 RULESET_NAMES = ("protect-main-develop", "restrict-branch-creation")
 TARGET_RUNNER_DIR = ".github/sagittarius"
 SAFE_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")

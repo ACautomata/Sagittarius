@@ -191,6 +191,12 @@ Because `init` itself works on `feature/issue-<N>-init` from `develop`, commits 
 
 ---
 
+### AI review loop CLI: `review status` (read-only diagnosis)
+
+`python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review status [PR_URL_OR_NUMBER] [--root <path>] [--session-id <id>]` inspects one review loop without mutating anything. With no selector, it resolves the loop owned by the current root `session_id` or the unique loop associated with the current worktree/branch (ambiguous associations are reported, never guessed). It prints separate sections for Git Flow and AI review readiness (including the `ANTHROPIC_API_KEY` local disable marker), session/worktree/branch/head consistency, local loop status and Chinese `pause_reason`, the authoritative Review Ledger from the Action-authored `<!-- claude-review-summary:v1 -->` sticky top-level issue comment (strict base64url/JSON/version/status decode, convergence only when `status == converged` and `last_reviewed_head_sha` matches both remote PR head and locally expected head), open Important / Nit (≤5) / Pre-existing summaries, `claude-review:auto` label state, review-standard snapshot drift (`{action_sha, review_model, rules_fingerprint}` from Action ref constant, `SAGITTARIUS_REVIEW_MODEL` override or default model, and `REVIEW.md` content hash on base or fallback default branch — never `review_rules_sha`), and separate required `git-flow` / other CI / human review thread / mergeability diagnostics (CI check green or workflow exit 0 never implies review convergence).
+
+`status` never writes `CLAUDE_PLUGIN_DATA/review-loops.json` or lock files (shared-lock read-only snapshot only), never modifies git refs or code, never posts comments, changes labels, or triggers review runs. Local cursor state in `review-loops.json` is atomically written under exclusive flock with preserved permissions and never stores findings lists or locally computed pass/fail conclusions. Exit codes: `0` diagnosis completed (including paused or un-attached loops), `1` permission/auth/remote failure or corrupted local state (corrupted files are reported and never overwritten), `2` invalid selector or non-git `--root`. Output never echoes token or secret values.
+
 ## Unified rule configuration (plugin-only)
 
 - Local hooks, `lint`, and `doctor` always load configuration **only from the plugin's bundled assets**:
@@ -306,7 +312,7 @@ Run these steps **in order** so the plugin's own CLI is still available for clea
 
 ## Architecture, development, and self-checks
 
-Sagittarius dogfoods its own rules: its Python source is organized into inner single-word business packages (`gitflow`, `pythonlint`, `settings`, `bootstrap`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports), with outer adapters in `adapters/` and a thin `cli.py` composition entry script. Its own code passes its own AST linter and its own `architecture.md` layout constraints.
+Sagittarius dogfoods its own rules: its Python source is organized into inner single-word business packages (`gitflow`, `pythonlint`, `settings`, `bootstrap`, `review`) containing `model.py`, `use_case.py`, and `repository.py` (Protocol ports), with outer adapters in `adapters/` and a thin `cli.py` composition entry script. Its own code passes its own AST linter and its own `architecture.md` layout constraints.
 
 The root `Makefile` recipes contain no inline task logic — every recipe line only invokes Python code, CLI subcommands, or the Claude plugin validator:
 
