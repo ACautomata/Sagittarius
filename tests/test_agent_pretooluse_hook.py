@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from adapters.agent_definitions import LocalAgentDefinitionResolver
+from adapters.agent_definitions import AgentFrontmatterReader, LocalAgentDefinitionResolver
 from adapters.agent_pretooluse import AgentGateJsonCodec, AgentPreToolUseHook
 from delegation.model import AgentDefinition, IsolationAdmissionPolicy
 
@@ -356,6 +356,31 @@ class AgentHookRegistrationTest(unittest.TestCase):
         )
 
 
+class AgentFrontmatterReaderParseListTest(unittest.TestCase):
+    def test_parse_list_returns_named_entries_cursor_and_explicit(self) -> None:
+        reader = AgentFrontmatterReader()
+        lines = ["tools:", "  - Read", "  # comment", "  - Grep", "next: value"]
+        result = reader.parse_list("", lines, 1, 5)
+        self.assertEqual(("Read", "Grep"), result.entries)
+        self.assertEqual(4, result.cursor)
+        self.assertTrue(result.explicit)
+
+        bare_block = reader.parse_list("", ["tools:", "next: value"], 1, 2)
+        self.assertEqual((), bare_block.entries)
+        self.assertEqual(1, bare_block.cursor)
+        self.assertFalse(bare_block.explicit)
+
+        inline_empty = reader.parse_list("[]", ["tools: []"], 0, 1)
+        self.assertEqual((), inline_empty.entries)
+        self.assertEqual(0, inline_empty.cursor)
+        self.assertTrue(inline_empty.explicit)
+
+        quoted_empty = reader.parse_list('""', ['tools: ""'], 0, 1)
+        self.assertEqual((), quoted_empty.entries)
+        self.assertEqual(0, quoted_empty.cursor)
+        self.assertTrue(quoted_empty.explicit)
+
+
 class LocalDefinitionResolverRunTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -471,6 +496,25 @@ class LocalDefinitionResolverRunTest(unittest.TestCase):
             "name: inherit-disallowed\ndisallowedTools: [Write, Edit, Bash]",
         )
         self.assert_denied(self.run_agent({"subagent_type": "inherit-disallowed"}))
+
+    def test_bash_specifier_kept_in_tools_is_write_but_disallowed_removes_whole_bash(self) -> None:
+        self.write_agent(
+            self.cfg / "agents",
+            "scoped-bash.md",
+            'name: scoped-bash\ntools: [Read, "Bash(git status:*)"]',
+        )
+        self.assert_denied(self.run_agent({"subagent_type": "scoped-bash"}))
+        self.assertEqual(
+            "", self.run_agent({"subagent_type": "scoped-bash", "isolation": "worktree"})
+        )
+
+        self.write_agent(
+            self.cfg / "agents",
+            "scoped-disallowed-bash.md",
+            'name: scoped-disallowed-bash\ntools: [Read, "Bash(ls:*)"]\n'
+            'disallowedTools: ["Bash(git push *)"]',
+        )
+        self.assertEqual("", self.run_agent({"subagent_type": "scoped-disallowed-bash"}))
 
     def test_explore_name_with_no_override_is_write_capable_but_override_follows_tools(self) -> None:
         self.assert_denied(self.run_agent({"subagent_type": "Explore"}))

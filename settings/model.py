@@ -121,24 +121,16 @@ class SettingsDiagnosis:
                 "建议运行 /sagittarius:sync 同步 Sagittarius 权限规则。",
             ]
         lines = [f"用户 settings：{path}"]
-        if self.soft_missing == 0 and self.soft_stale == 0:
-            lines.append("autoMode.soft_deny: 已全部同步")
-        else:
-            parts: list[str] = []
-            if self.soft_missing:
-                parts.append(f"缺少 {self.soft_missing} 条")
-            if self.soft_stale:
-                parts.append(f"存在 {self.soft_stale} 条待清理旧条目")
-            lines.append(f"autoMode.soft_deny: {' / '.join(parts)}")
-        if self.hard_missing == 0 and self.hard_stale == 0:
-            lines.append("autoMode.hard_deny: 已全部同步")
-        else:
-            hard_parts: list[str] = []
-            if self.hard_missing:
-                hard_parts.append(f"缺少 {self.hard_missing} 条")
-            if self.hard_stale:
-                hard_parts.append(f"存在 {self.hard_stale} 条待清理旧条目")
-            lines.append(f"autoMode.hard_deny: {' / '.join(hard_parts)}")
+        lines.append(
+            self._format_auto_deny_line(
+                "autoMode.soft_deny", self.soft_missing, self.soft_stale
+            )
+        )
+        lines.append(
+            self._format_auto_deny_line(
+                "autoMode.hard_deny", self.hard_missing, self.hard_stale
+            )
+        )
         if self.permissions_missing == 0:
             lines.append("permissions.deny: 已全部同步")
         else:
@@ -146,6 +138,16 @@ class SettingsDiagnosis:
         if not self.fully_synced:
             lines.append("建议运行 /sagittarius:sync 完成同步并清理旧条目。")
         return lines
+
+    def _format_auto_deny_line(self, label: str, missing: int, stale: int) -> str:
+        if missing == 0 and stale == 0:
+            return f"{label}: 已全部同步"
+        parts: list[str] = []
+        if missing:
+            parts.append(f"缺少 {missing} 条")
+        if stale:
+            parts.append(f"存在 {stale} 条待清理旧条目")
+        return f"{label}: {' / '.join(parts)}"
 
 
 class SettingsDocument:

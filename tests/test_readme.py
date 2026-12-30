@@ -123,6 +123,17 @@ class ReadmeDocumentationTest(unittest.TestCase):
             section = self.text.split("### Agent isolation gate", 1)[1].split("\n---", 1)[0]
             self.assertNotIn(banned, section)
 
+    def test_bash_tools_specifier_and_disallowed_tools_distinction_documented(self) -> None:
+        section = self.text.split("### Agent isolation gate", 1)[1].split("\n---", 1)[0]
+        for phrase in (
+            "`Bash` counts as write",
+            "`disallowedTools`",
+            "removes the whole `Bash` tool",
+            "`permissions.deny`",
+        ):
+            self.assertIn(phrase, section, phrase)
+        self.assertNotIn("partial command restrictions", section)
+
     def test_ai_review_secret_gate_readonly_and_supply_chain_risk_docs(self) -> None:
         for phrase in (
             ".github/workflows/claude-review.yml",

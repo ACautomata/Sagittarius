@@ -112,10 +112,16 @@ class InnerPackageBoundaryTest(unittest.TestCase):
         self.assertEqual([], offenders)
 
     def test_review_inner_package_never_imports_adapters_or_third_party(self) -> None:
+        self.assert_inner_package_uses_only_stdlib_and_itself("review")
+
+    def test_delegation_inner_package_uses_only_stdlib_and_itself(self) -> None:
+        self.assert_inner_package_uses_only_stdlib_and_itself("delegation")
+
+    def assert_inner_package_uses_only_stdlib_and_itself(self, package: str) -> None:
         stdlib_names = set(sys.stdlib_module_names)
-        allowed_roots = stdlib_names | {"review", "__future__"}
+        allowed_roots = stdlib_names | {package, "__future__"}
         offenders: list[str] = []
-        for py_file in sorted((PLUGIN_ROOT / "review").glob("*.py")):
+        for py_file in sorted((PLUGIN_ROOT / package).glob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 roots: list[str] = []
@@ -128,26 +134,6 @@ class InnerPackageBoundaryTest(unittest.TestCase):
                     roots.extend(alias.name.split(".")[0] for alias in node.names)
                 for root in roots:
                     if root not in allowed_roots or root == "adapters":
-                        offenders.append(f"{py_file.relative_to(PLUGIN_ROOT)}:{node.lineno} -> {root}")
-        self.assertEqual([], offenders)
-
-    def test_delegation_inner_package_uses_only_stdlib_and_itself(self) -> None:
-        stdlib_names = set(sys.stdlib_module_names)
-        allowed_roots = stdlib_names | {"delegation", "__future__"}
-        offenders: list[str] = []
-        for py_file in sorted((PLUGIN_ROOT / "delegation").glob("*.py")):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                roots: list[str] = []
-                if isinstance(node, ast.ImportFrom):
-                    if node.level:
-                        offenders.append(f"{py_file.name}:{node.lineno} relative import")
-                    elif node.module:
-                        roots.append(node.module.split(".")[0])
-                elif isinstance(node, ast.Import):
-                    roots.extend(alias.name.split(".")[0] for alias in node.names)
-                for root in roots:
-                    if root not in allowed_roots:
                         offenders.append(f"{py_file.relative_to(PLUGIN_ROOT)}:{node.lineno} -> {root}")
         self.assertEqual([], offenders)
 

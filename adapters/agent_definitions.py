@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from delegation.model import AgentDefinition
@@ -14,6 +15,15 @@ DEFAULT_MANAGED_AGENTS_DIR = (
     if sys.platform == "darwin"
     else Path("/etc/claude-code/.claude/agents")
 )
+
+
+@dataclass(frozen=True)
+class ParsedFrontmatterList:
+    """Parsed frontmatter list entries, next-line cursor, and explicit grant flag."""
+
+    entries: tuple[str, ...]
+    cursor: int
+    explicit: bool
 
 
 class AgentFrontmatterReader:
@@ -58,13 +68,12 @@ class AgentFrontmatterReader:
                 if memory in ("user", "project", "local"):
                     extra = ("Write", "Edit")
             elif key in ("tools", "disallowedTools"):
-                parsed_list, is_explicit = self.parse_list(value, lines, index, end)
-                index = parsed_list[1]
-                items = parsed_list[0]
+                parsed = self.parse_list(value, lines, index, end)
+                index = parsed.cursor
                 if key == "tools":
-                    tools = items if is_explicit else None
+                    tools = parsed.entries if parsed.explicit else None
                 else:
-                    disallowed = items if is_explicit else ()
+                    disallowed = parsed.entries if parsed.explicit else ()
         return name, AgentDefinition(
             tools=tools, disallowed_tools=disallowed, extra_tools=extra
         )
@@ -79,7 +88,7 @@ class AgentFrontmatterReader:
 
     def parse_list(
         self, value: str, lines: list[str], index: int, end: int
-    ) -> tuple[tuple[tuple[str, ...], int], bool]:
+    ) -> ParsedFrontmatterList:
         if value.startswith("[") and value.endswith("]"):
             inner = value[1:-1].strip()
             items = (
@@ -87,7 +96,9 @@ class AgentFrontmatterReader:
                 if inner
                 else []
             )
-            return (tuple(item for item in items if item), index), True
+            return ParsedFrontmatterList(
+                entries=tuple(item for item in items if item), cursor=index, explicit=True
+            )
         if value == "":
             items: list[str] = []
             cursor = index
@@ -102,12 +113,16 @@ class AgentFrontmatterReader:
                     cursor += 1
                 else:
                     break
-            return (tuple(items), cursor), bool(items)
+            return ParsedFrontmatterList(
+                entries=tuple(items), cursor=cursor, explicit=bool(items)
+            )
         if self.is_quoted_empty(value):
-            return ((), index), True
+            return ParsedFrontmatterList(entries=(), cursor=index, explicit=True)
         parts = self.split_commas(value)
         items = [self.parse_scalar(part) for part in parts]
-        return (tuple(item for item in items if item), index), True
+        return ParsedFrontmatterList(
+            entries=tuple(item for item in items if item), cursor=index, explicit=True
+        )
 
     def is_quoted_empty(self, value: str) -> bool:
         return value in ('""', "''")
