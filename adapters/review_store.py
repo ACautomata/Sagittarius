@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -202,3 +203,49 @@ class FileLoopStateStore:
             if isinstance(exc, OSError):
                 raise ReviewPortError("atomic replace review state", str(exc)) from exc
             raise
+
+
+class FileWaitLockStore:
+    """Non-blocking flock per (root session_id, PR) held for a waiter's lifetime."""
+
+    def __init__(self, data_dir: Path | None) -> None:
+        self.data_dir = data_dir
+        self.fds: dict[str, int] = {}
+
+    @classmethod
+    def from_environment(cls) -> FileWaitLockStore:
+        raw = os.environ.get("CLAUDE_PLUGIN_DATA")
+        data_dir = Path(raw).expanduser() if raw and raw.strip() else None
+        return cls(data_dir)
+
+    def acquire(self, key: str) -> bool:
+        if self.data_dir is None or not key or key in self.fds:
+            return False
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+            lock_path = self.data_dir / f"review-wait-{digest}.lock"
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise ReviewPortError("open wait lock", str(exc)) from exc
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return False
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise ReviewPortError("acquire wait lock", str(exc)) from exc
+        self.fds[key] = fd
+        return True
+
+    def release(self, key: str) -> None:
+        fd = self.fds.pop(key, None)
+        if fd is None:
+            return
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)

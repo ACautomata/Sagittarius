@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
@@ -61,6 +62,19 @@ class FakeGhCli:
     def issue_key(self, number: int) -> str:
         return str(number)
 
+    def wait_pr_view_barrier(self) -> None:
+        barrier_dir = self.doc.get("pr_view_barrier_dir")
+        if not barrier_dir:
+            return
+        directory = Path(str(barrier_dir))
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"started-{os.getpid()}.marker").write_text("started", encoding="utf-8")
+        release = directory / "release"
+        for _ in range(500):
+            if release.exists():
+                return
+            time.sleep(0.02)
+
     def get_pr(self, number: int) -> dict | None:
         pr = self.doc["pulls"].get(str(number))
         if pr is not None:
@@ -93,6 +107,10 @@ class FakeGhCli:
                 return 0, "Logged in to github.com\n", ""
             return 1, "", "not logged into any GitHub hosts"
 
+        failure = self.consume_transient_failure(argv)
+        if failure is not None:
+            return failure
+
         if argv[0] == "api":
             return self.handle_api(argv[1:], stdin_text, jq)
 
@@ -106,6 +124,32 @@ class FakeGhCli:
             return self.handle_secret(argv[1:])
 
         return 1, "", f"unsupported fake gh command: {argv}"
+
+    def consume_transient_failure(self, argv: list[str]) -> tuple[int, str, str] | None:
+        raw = self.doc.get("transient_failures")
+        if not raw:
+            return None
+        rules = [raw] if isinstance(raw, dict) else list(raw)
+        joined = " ".join(argv)
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            remaining = int(rule.get("remaining", 0))
+            if remaining == 0:
+                continue
+            needle = str(rule.get("match", ""))
+            if needle and needle not in joined:
+                continue
+            status_raw = rule.get("status")
+            status = int(status_raw) if isinstance(status_raw, int) and not isinstance(status_raw, bool) else None
+            rc = int(rule.get("returncode", 1))
+            default_err = f"gh: HTTP {status} Service Unavailable" if status else "gh: request timed out / connection reset"
+            err_text = str(rule.get("stderr") or default_err)
+            if remaining > 0:
+                rule["remaining"] = remaining - 1
+                self.save()
+            return rc, "", err_text
+        return None
 
     def handle_secret(self, args: list[str]) -> tuple[int, str, str]:
         if not args or args[0] != "list":
@@ -806,6 +850,7 @@ class FakeGhCli:
             if pr is None:
                 return 1, "", "PR not found (HTTP 404)"
             self.tick_pending_label_effects()
+            self.wait_pr_view_barrier()
             if "--json" in args:
                 return self.emit_json(self.project_pr_fields(pr, self._json_fields(args)), None)
             return self.emit_json(pr, None)

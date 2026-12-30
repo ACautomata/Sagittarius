@@ -13,6 +13,10 @@ and explicit `resume` (#19/#20/#21).
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Callable
+from typing import Any
+
 from review.model import (
     ALWAYS_COMMAND,
     STOP_COMMAND,
@@ -55,6 +59,12 @@ from review.model import (
     SubscriptionPlanKind,
     IssueComment,
     AttachStopPolicy,
+    PR_URL_RE,
+    ReviewWaitPolicy,
+    WaitActionKind,
+    WaitDecision,
+    WaitQuery,
+    WaitReport,
 )
 from review.repository import (
     Clock,
@@ -67,6 +77,7 @@ from review.repository import (
     Sleeper,
     VerificationFilePort,
     VerificationProcessPort,
+    WaitLockPort,
 )
 
 
@@ -1217,3 +1228,286 @@ class VerifyReviewFix:
             failures=failures,
             notes=notes + ((f"当前修复循环仍处于 fixing；只读核对请运行 review status {pr.number}。",) if pause_reason is None else ()),
         )
+
+
+class WaitReviewLoop:
+    """Bounded `review wait` use case orchestrating locks, lease, clock, and Ledger reads."""
+
+    def __init__(
+        self,
+        store: LoopStateStore,
+        github: ReviewGitHubPort,
+        git: ReviewGitPort,
+        clock: Clock,
+        sleeper: Sleeper,
+        locks: WaitLockPort,
+        policy: ReviewWaitPolicy | None = None,
+        codec: LedgerCodec | None = None,
+    ) -> None:
+        self.store = store
+        self.github = github
+        self.git = git
+        self.clock = clock
+        self.sleeper = sleeper
+        self.locks = locks
+        self.policy = policy or ReviewWaitPolicy()
+        self.codec = codec or LedgerCodec()
+
+    def execute(self, query: WaitQuery) -> WaitReport:
+        start = query.start.expanduser().resolve()
+        if not start.is_dir():
+            raise ReviewUsageError(f"--root 路径不存在或不是目录: {start}")
+        root = self.git.top_level(start)
+        if root is None:
+            raise ReviewUsageError(f"目标路径不是 Git 仓库（无法解析 git toplevel）: {start}")
+        if not query.session_id.strip():
+            return WaitReport(exit_code=0)
+
+        origin_repo = self.policy.review_policy.resolve_repo(self.git.remote_urls(root))
+        snap = self.store.snapshot()
+        loop = self._resolve_loop(snap, query, origin_repo)
+        if loop is None or not loop.can_accept_waiter(query.session_id, query.wait_generation):
+            return WaitReport(exit_code=0)
+
+        lock_key = f"{loop.session_id}#{loop.pr_number}"
+        if not self.locks.acquire(lock_key):
+            return WaitReport(exit_code=0)
+        try:
+            return self._run_locked(loop.loop_key, query)
+        finally:
+            self.locks.release(lock_key)
+
+    def _run_locked(self, loop_key: str, query: WaitQuery) -> WaitReport:
+        now = self.clock.now()
+        loop = self.store.snapshot().loop_by_key(loop_key)
+        if loop is None or not loop.can_accept_waiter(query.session_id, query.wait_generation):
+            return WaitReport(exit_code=0)
+        lease_id = uuid.uuid4().hex
+        if not loop.claim_wait_lease(
+            lease_id,
+            now,
+            query.wait_generation,
+            int(self.policy.review_policy.wait_budget_seconds),
+        ):
+            return WaitReport(exit_code=0)
+        self.store.save_batch((loop,))
+        generation = loop.lease_generation
+        segment_deadline = now + self.policy.segment_budget_seconds
+        interval = self.policy.initial_interval_seconds
+
+        identity = self.github.review_identity(loop.repo)
+        while True:
+            now = self.clock.now()
+            fresh = self.store.snapshot().loop_by_key(loop_key)
+            if fresh is None or not fresh.lease_valid(lease_id, generation) or not fresh.can_watch:
+                return WaitReport(exit_code=0)
+            loop = fresh
+
+            if self.policy.cumulative_expired(loop, now):
+                decision = self.policy.pause_decision(
+                    loop,
+                    PauseReason.REVIEW_TIMEOUT,
+                    f"当前跟踪 head {loop.head_sha} 自进入有效等待累计已满 30 分钟仍无对应新有效 Review Ledger",
+                )
+                self.policy.apply_decision(loop, decision, now)
+                self.store.save_batch((loop,))
+                overview = self._timeout_overview(loop)
+                return WaitReport(
+                    exit_code=2,
+                    stderr_lines=tuple(self.policy.pause_wake_lines(loop, decision, overview)),
+                )
+
+            if self.policy.segment_expired(now, segment_deadline):
+                next_gen = loop.handoff_wait_lease(lease_id, generation, now)
+                if next_gen is None:
+                    return WaitReport(exit_code=0)
+                self.store.save_batch((loop,))
+                return WaitReport(
+                    exit_code=2,
+                    stderr_lines=tuple(self.policy.rewait_wake_lines(loop, next_gen)),
+                )
+
+            pr, failed = self._read_with_retry(
+                loop,
+                segment_deadline,
+                "gh pr view",
+                lambda: self.github.pull_request(loop.repo, str(loop.pr_number)),
+            )
+            if failed is not None:
+                return failed
+            comments, failed = self._read_with_retry(
+                loop,
+                segment_deadline,
+                "gh api issue comments",
+                lambda: self.github.issue_comments(loop.repo, loop.pr_number),
+            )
+            if failed is not None:
+                return failed
+            sticky = self.codec.select_sticky_comment(comments, identity)
+            ledger = self.codec.decode_from_comments(comments, identity)
+
+            decision = self.policy.evaluate(loop, pr, ledger, sticky, comments, (), identity, now)
+            if decision.action == WaitActionKind.SILENT_EXIT:
+                if decision.persist:
+                    self.policy.apply_decision(loop, decision, now)
+                    self.store.save_batch((loop,))
+                return WaitReport(exit_code=0)
+
+            self.policy.apply_decision(loop, decision, now)
+            if decision.persist:
+                self.store.save_batch((loop,))
+
+            if decision.action == WaitActionKind.WAKE_IMPORTANT and ledger is not None:
+                overview = self._overview_lines(loop, pr, ledger)
+                return WaitReport(
+                    exit_code=2,
+                    stderr_lines=tuple(self.policy.important_wake_lines(loop, ledger, overview)),
+                )
+            if decision.action == WaitActionKind.WAKE_CONVERGED and ledger is not None:
+                overview = self._overview_lines(loop, pr, ledger)
+                return WaitReport(
+                    exit_code=2,
+                    stderr_lines=tuple(self.policy.converged_wake_lines(loop, ledger, overview)),
+                )
+            if decision.action == WaitActionKind.WAKE_PAUSE:
+                if not decision.notify_pause:
+                    return WaitReport(exit_code=0)
+                overview = self._overview_lines(loop, pr, ledger)
+                return WaitReport(
+                    exit_code=2,
+                    stderr_lines=tuple(self.policy.pause_wake_lines(loop, decision, overview)),
+                )
+
+            delay = self.policy.sleep_delay(interval, self.clock.now(), segment_deadline, loop)
+            if delay <= 0:
+                continue
+            self.sleeper.sleep(delay)
+            interval = self.policy.next_interval(interval)
+
+    def _read_with_retry(
+        self,
+        loop: ReviewLoop,
+        segment_deadline: float,
+        label: str,
+        read: Callable[[], Any],
+    ) -> tuple[Any, WaitReport | None]:
+        retries = 0
+        while True:
+            try:
+                return read(), None
+            except ReviewPortError as exc:
+                if not self.policy.is_retryable_error(exc):
+                    raise
+                delay = self.policy.retry_delay(retries)
+                now = self.clock.now()
+                retries += 1
+                remaining = segment_deadline - now
+                if loop.wait_deadline_at is not None:
+                    remaining = min(remaining, loop.wait_deadline_at - now)
+                if delay is None or remaining <= 0 or delay > remaining:
+                    reason_txt = "已达有界重试次数上限" if delay is None else "剩余单段/累计预算不足以容纳下一次退避"
+                    return None, self._network_pause_report(loop, label, exc, retries, reason_txt, now)
+                self.sleeper.sleep(delay)
+
+    def _network_pause_report(
+        self,
+        loop: ReviewLoop,
+        label: str,
+        exc: ReviewPortError,
+        retries: int,
+        reason_txt: str,
+        now: float,
+    ) -> WaitReport:
+        fresh = self.store.snapshot().loop_by_key(loop.loop_key)
+        target = fresh if fresh is not None and fresh.can_watch else loop
+        if not target.can_watch or target.is_terminal:
+            return WaitReport(exit_code=0)
+        notify = target.notified_pause_reason != PauseReason.NETWORK_ERROR.value
+        target.pause(PauseReason.NETWORK_ERROR, now)
+        if notify:
+            target.mark_pause_notified(PauseReason.NETWORK_ERROR, now)
+        self.store.save_batch((target,))
+        if not notify:
+            return WaitReport(exit_code=0)
+        decision = WaitDecision(
+            WaitActionKind.WAKE_PAUSE,
+            persist=True,
+            pause_reason=PauseReason.NETWORK_ERROR,
+            detail=(
+                f"只读请求 {label} 连续 {retries + 1} 次尝试失败（{reason_txt}）；"
+                f"最后错误 kind={exc.kind.value}: {exc}；重试退避与等待均计入当前单段 540 秒预算"
+            ),
+        )
+        overview = [
+            f"AI 评审收敛概况: 未收敛（因只读网络持续失败进入 network-error 暂停，本地游标 round={target.cursor_round} head={target.cursor_head_sha or '无'}；绝不以 check 绿或 exit 0 判通过）",
+            "PR 可合并概况: 暂停时远端只读接口不可用，未重新拉取 CI/线程状态（普通 CI 失败与人工意见仅列出、绝不自动修复）",
+        ]
+        return WaitReport(
+            exit_code=2,
+            stderr_lines=tuple(self.policy.pause_wake_lines(target, decision, overview)),
+        )
+
+    def _timeout_overview(self, loop: ReviewLoop) -> list[str]:
+        try:
+            pr = self.github.pull_request(loop.repo, str(loop.pr_number))
+            checks = self.github.pr_checks(loop.repo, loop.pr_number)
+            identity = self.github.review_identity(loop.repo)
+            threads = self.github.review_threads(loop.repo, loop.pr_number)
+            activity = self.policy.review_policy.activity_overview(pr.reviews, threads, identity)
+        except ReviewPortError:
+            return ["可合并概况暂不可读（只读诊断接口失败），AI 评审未收敛（review-timeout 暂停）"]
+        ledger = self.codec.decode_from_comments(
+            self.github.issue_comments(loop.repo, loop.pr_number), identity
+        )
+        return self.policy.merge_overview_summary(pr, ledger, checks, activity)
+
+    def _overview_lines(
+        self, loop: ReviewLoop, pr: ReviewPr, ledger: ReviewLedger | None
+    ) -> list[str]:
+        try:
+            checks = self.github.pr_checks(loop.repo, loop.pr_number)
+        except ReviewPortError:
+            checks = []
+        activity = None
+        try:
+            identity = self.github.review_identity(loop.repo)
+            threads = self.github.review_threads(loop.repo, loop.pr_number)
+            activity = self.policy.review_policy.activity_overview(pr.reviews, threads, identity)
+        except ReviewPortError:
+            activity = None
+        return self.policy.merge_overview_summary(pr, ledger, checks, activity)
+
+    def _resolve_loop(
+        self,
+        snap: LoopStoreSnapshot,
+        query: WaitQuery,
+        origin_repo: str | None,
+    ) -> ReviewLoop | None:
+        clean = (query.selector or "").strip()
+        if clean:
+            match = PR_URL_RE.match(clean)
+            if match:
+                repo = f"{match.group(1)}/{match.group(2)}"
+                number = int(match.group(3))
+            elif clean.isdigit() and int(clean) >= 1:
+                repo = origin_repo or ""
+                number = int(clean)
+            else:
+                raise ReviewUsageError(f"非法 PR 选择器 {clean!r}：须为 PR URL 或正整数编号")
+            candidates = [
+                l for l in snap.loops
+                if l.pr_number == number and l.session_id == query.session_id and (not repo or l.repo == repo)
+            ]
+            if not candidates:
+                return None
+            exact = [l for l in candidates if l.repo == repo]
+            pool = exact or candidates
+            return max(pool, key=lambda l: (l.updated_at, l.pr_number))
+
+        owned = snap.owner_loop(query.session_id)
+        if owned is not None:
+            return owned
+        owned_loops = [
+            l for l in snap.loops if l.session_id == query.session_id and l.occupies_slot
+        ]
+        return owned_loops[0] if len(owned_loops) == 1 else None

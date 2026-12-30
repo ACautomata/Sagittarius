@@ -17,6 +17,7 @@ import shlex
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,13 @@ SUMMARY_MARKER = "<!-- claude-review-summary:v1 -->"
 LEDGER_MARKER_PREFIX = "claude-review-ledger:v1:"
 LEDGER_MARKER_RE = re.compile(r"<!--\s*claude-review-ledger:v1:([^\r\n<>]*?)\s*-->")
 BASE64URL_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+REVIEW_ERROR_SIGNAL_RE = re.compile(
+    r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：]\s*error\b|claude-review-error)",
+    re.IGNORECASE | re.MULTILINE,
+)
+ACTION_RUN_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+"
+)
 SUBSCRIPTION_LABEL = "claude-review:auto"
 ALWAYS_COMMAND = "@claude review always"
 STOP_COMMAND = "@claude review stop"
@@ -120,6 +128,7 @@ class PauseReason(StrEnum):
     ESCALATED = "escalated"
     REVIEW_TIMEOUT = "review-timeout"
     REMOTE_REVIEW_ERROR = "remote-review-error"
+    NETWORK_ERROR = "network-error"
     BRANCH_MISMATCH = "branch-mismatch"
     WORKSPACE_MISMATCH = "workspace-mismatch"
     SESSION_CLOSED = "session-closed"
@@ -144,6 +153,7 @@ class PauseReason(StrEnum):
             PauseReason.ESCALATED: "Ledger 进入 escalated（轮次上限或 A→B→A 震荡，绝不自动重置）",
             PauseReason.REVIEW_TIMEOUT: "当前 head 累计 30 分钟无新 Review Ledger（评审等待超时）",
             PauseReason.REMOTE_REVIEW_ERROR: "远端评审以 error 结束（不自动重发评审命令或重复计费）",
+            PauseReason.NETWORK_ERROR: "只读网络请求持续超时、连接中断或 HTTP 5xx，有界退避重试后仍失败（等待显式恢复）",
             PauseReason.BRANCH_MISMATCH: "当前分支与记录的 PR head / 映射分支不一致（或 detached HEAD）",
             PauseReason.WORKSPACE_MISMATCH: "当前 worktree / 仓库路径与记录不一致",
             PauseReason.SESSION_CLOSED: "会话已关闭（本地暂停，保留远端只读订阅，仍可能产生 API 费用）",
@@ -223,6 +233,9 @@ class ReviewPortErrorKind(StrEnum):
 
     @classmethod
     def from_status(cls, status_code: int | None) -> ReviewPortErrorKind:
+        code = status_code or 0
+        if code == 408 or 500 <= code < 600:
+            return cls.TRANSIENT
         return {
             401: cls.AUTH_REQUIRED,
             403: cls.PERMISSION_DENIED,
@@ -230,7 +243,7 @@ class ReviewPortErrorKind(StrEnum):
             409: cls.CONFLICT,
             422: cls.CONFLICT,
             429: cls.RATE_LIMIT,
-        }.get(status_code or 0, cls.OTHER)
+        }.get(code, cls.OTHER)
 
 
 class ReviewPortError(ReviewError):
@@ -393,6 +406,7 @@ class ReviewLedger:
     comment_id: int = 0
     comment_url: str = ""
     content_fingerprint: str = ""
+    verdict: str = ""
 
     def freshness_for(self, remote_head: str, expected_head: str | None = None) -> LedgerFreshness:
         if self.last_reviewed_head_sha != remote_head:
@@ -492,6 +506,8 @@ class LedgerCodec:
         findings = tuple(Finding.from_mapping(it) for it in findings_raw)
         review_rules_sha = data.get("review_rules_sha")
         rules_str = review_rules_sha if isinstance(review_rules_sha, str) else ""
+        verdict_raw = data.get("verdict", data.get("review_verdict", ""))
+        verdict_str = verdict_raw.strip() if isinstance(verdict_raw, str) else ""
         return ReviewLedger(
             version=version,
             round=round_no,
@@ -500,6 +516,7 @@ class LedgerCodec:
             findings=findings,
             review_rules_sha=rules_str,
             content_fingerprint=hashlib.sha256(token.encode("ascii")).hexdigest(),
+            verdict=verdict_str,
         )
 
 
@@ -1047,6 +1064,63 @@ class ReviewLoop:
         if agent_id:
             self.agent_id = agent_id
         self.updated_at = now
+
+    def ensure_wait_window(self, now: float, wait_budget_seconds: int = WAIT_BUDGET_SECONDS) -> bool:
+        if self.wait_started_at is not None and self.wait_deadline_at is not None:
+            return False
+        self.wait_started_at = now
+        self.wait_deadline_at = now + wait_budget_seconds
+        self.updated_at = now
+        return True
+
+    def can_accept_waiter(self, session_id: str, wait_generation: int | None = None) -> bool:
+        if not session_id or self.session_id != session_id:
+            return False
+        if not self.can_watch or self.external_stop_detected:
+            return False
+        if wait_generation is not None:
+            return self.lease_id == "" and self.lease_generation == wait_generation
+        return True
+
+    def claim_wait_lease(
+        self,
+        lease_id: str,
+        now: float,
+        expected_wait_generation: int | None = None,
+        wait_budget_seconds: int = WAIT_BUDGET_SECONDS,
+    ) -> bool:
+        if not lease_id or not self.can_watch or self.external_stop_detected:
+            return False
+        if expected_wait_generation is not None and (
+            self.lease_id != "" or self.lease_generation != expected_wait_generation
+        ):
+            return False
+        self.lease_id = lease_id
+        self.lease_generation += 1
+        self.ensure_wait_window(now, wait_budget_seconds)
+        self.updated_at = now
+        return True
+
+    def handoff_wait_lease(self, lease_id: str, generation: int, now: float) -> int | None:
+        if not self.lease_valid(lease_id, generation):
+            return None
+        self.revoke_lease()
+        self.updated_at = now
+        return self.lease_generation
+
+    def release_wait_lease(self, lease_id: str, generation: int, now: float) -> bool:
+        if not self.lease_valid(lease_id, generation):
+            return False
+        self.revoke_lease()
+        self.updated_at = now
+        return True
+
+    def has_new_current_ledger(self, ledger: ReviewLedger | None) -> bool:
+        if ledger is None or ledger.last_reviewed_head_sha != self.head_sha:
+            return False
+        if self.cursor_head_sha != ledger.last_reviewed_head_sha:
+            return True
+        return ledger.round > self.cursor_round
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2186,6 +2260,7 @@ class StopReport:
         return lines
 
 
+
 @dataclass(frozen=True)
 class VerificationProcessResult:
     """Result of one native verification process invocation (argv array execution)."""
@@ -3252,3 +3327,430 @@ class VerifyReport:
             "绝不写 settings.json/REVIEW.md，绝不 resolve/dismiss。"
         )
         return lines
+
+
+PREPARE_SUBCOMMAND = "prepare"
+WAIT_SUBCOMMAND = "wait"
+STATUS_SUBCOMMAND = "status"
+CLI_PLUGIN_COMMAND = 'python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" review'
+
+
+class WaitActionKind(StrEnum):
+    CONTINUE = "continue"
+    SILENT_EXIT = "silent_exit"
+    WAKE_IMPORTANT = "wake_important"
+    WAKE_CONVERGED = "wake_converged"
+    WAKE_PAUSE = "wake_pause"
+
+
+@dataclass(frozen=True)
+class WaitQuery:
+    start: Path
+    selector: str | None = None
+    session_id: str = ""
+    wait_generation: int | None = None
+
+
+@dataclass(frozen=True)
+class WaitDecision:
+    action: WaitActionKind
+    persist: bool = False
+    ledger: ReviewLedger | None = None
+    pause_reason: PauseReason | None = None
+    align_head_to: str = ""
+    mark_external_stop: bool = False
+    notify_pause: bool = True
+    diagnostic_url: str = ""
+    detail: str = ""
+    close_merged: bool | None = None
+
+
+@dataclass(frozen=True)
+class WaitReport:
+    exit_code: int
+    stderr_lines: tuple[str, ...] = ()
+    stdout_lines: tuple[str, ...] = ()
+
+    def format_stderr(self) -> str:
+        return "\n".join(self.stderr_lines)
+
+    def format_stdout(self) -> str:
+        return "\n".join(self.stdout_lines)
+
+
+class ReviewWaitPolicy:
+    """Pure domain rules for bounded review waiting, wake gating, and commands."""
+
+    def __init__(
+        self,
+        subscription_label: str = SUBSCRIPTION_LABEL,
+        max_rounds: int = DEFAULT_MAX_ROUNDS,
+        segment_budget_seconds: float = SEGMENT_BUDGET_SECONDS,
+        initial_interval_seconds: float = 10.0,
+        max_interval_seconds: float = 30.0,
+        backoff_factor: float = 2.0,
+        review_policy: ReviewPolicy | None = None,
+        retry_delays_seconds: tuple[float, ...] = (2.0, 4.0, 8.0),
+    ) -> None:
+        self.subscription_label = subscription_label
+        self.max_rounds = max_rounds
+        self.segment_budget_seconds = segment_budget_seconds
+        self.initial_interval_seconds = initial_interval_seconds
+        self.max_interval_seconds = max_interval_seconds
+        self.backoff_factor = backoff_factor
+        self.review_policy = review_policy or ReviewPolicy(
+            subscription_label=subscription_label, max_rounds=max_rounds
+        )
+        self.retry_delays_seconds = retry_delays_seconds
+
+    def is_retryable_error(self, exc: ReviewPortError) -> bool:
+        return exc.kind in (ReviewPortErrorKind.TRANSIENT, ReviewPortErrorKind.RATE_LIMIT)
+
+    def retry_delay(self, retry_index: int) -> float | None:
+        if retry_index < 0 or retry_index >= len(self.retry_delays_seconds):
+            return None
+        return self.retry_delays_seconds[retry_index]
+
+    def next_interval(self, current: float) -> float:
+        return min(self.max_interval_seconds, current * self.backoff_factor)
+
+    def sleep_delay(
+        self, interval: float, now: float, segment_deadline: float, loop: ReviewLoop
+    ) -> float:
+        cap = segment_deadline - now
+        if loop.wait_deadline_at is not None:
+            cap = min(cap, loop.wait_deadline_at - now)
+        return max(0.0, min(interval, cap))
+
+    def cumulative_expired(self, loop: ReviewLoop, now: float) -> bool:
+        return loop.wait_timed_out(now)
+
+    def segment_expired(self, now: float, segment_deadline: float) -> bool:
+        return now >= segment_deadline
+
+    def pause_decision(
+        self,
+        loop: ReviewLoop,
+        reason: PauseReason,
+        detail: str,
+        mark_external_stop: bool = False,
+        diagnostic_url: str = "",
+    ) -> WaitDecision:
+        return WaitDecision(
+            WaitActionKind.WAKE_PAUSE,
+            persist=True,
+            pause_reason=reason,
+            mark_external_stop=mark_external_stop,
+            diagnostic_url=diagnostic_url,
+            notify_pause=loop.notified_pause_reason != reason.value,
+            detail=detail,
+        )
+
+    def iso_timestamp(self, raw: str) -> float | None:
+        if not raw or not raw.strip():
+            return None
+        try:
+            return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError):
+            return None
+
+    def find_remote_stop_comment(
+        self, loop: ReviewLoop, comments: Sequence[IssueComment], identity: ReviewIdentity
+    ) -> IssueComment | None:
+        found: IssueComment | None = None
+        for comment in comments:
+            if identity.accepts(comment.author):
+                continue
+            lines = comment.body.splitlines()
+            if not lines or lines[0].strip() != STOP_COMMAND:
+                continue
+            ts = self.iso_timestamp(comment.created_at)
+            if ts is not None and loop.created_at and ts < loop.created_at - 1.0:
+                continue
+            if found is None or comment.id > found.id:
+                found = comment
+        return found
+
+    def action_run_url(self, text: str, fallback: str) -> str:
+        match = ACTION_RUN_URL_RE.search(text or "")
+        return match.group(0) if match else fallback
+
+    def remote_review_error_signal(
+        self,
+        pr: ReviewPr,
+        loop: ReviewLoop,
+        ledger: ReviewLedger | None,
+        sticky: IssueComment | None,
+        fresh_current: bool,
+    ) -> tuple[str, str] | None:
+        if ledger is not None and ledger.verdict.strip().lower() == "error" and fresh_current:
+            body_text = sticky.body if sticky is not None else ""
+            fallback_url = ledger.comment_url or (sticky.url if sticky is not None else "") or pr.url
+            return (
+                f"当前 head Ledger 携带评审错误结论 verdict={ledger.verdict}（round={ledger.round}，绝不重发评审命令）",
+                self.action_run_url(body_text, fallback_url),
+            )
+        if sticky is not None and (ledger is None or ledger.last_reviewed_head_sha == loop.head_sha):
+            if REVIEW_ERROR_SIGNAL_RE.search(sticky.body):
+                return (
+                    f"远端 sticky 汇总报告当前跟踪 head {loop.head_sha} 评审 error 信号（保留诊断链接，绝不自动重试）",
+                    self.action_run_url(sticky.body, sticky.url or pr.url),
+                )
+        return None
+
+    def evaluate(
+        self,
+        loop: ReviewLoop,
+        pr: ReviewPr,
+        ledger: ReviewLedger | None,
+        sticky: IssueComment | None,
+        comments: Sequence[IssueComment],
+        checks: Sequence[CheckItem],
+        identity: ReviewIdentity,
+        now: float,
+    ) -> WaitDecision:
+        if not loop.can_watch or loop.is_terminal:
+            return WaitDecision(WaitActionKind.SILENT_EXIT)
+        if not pr.is_open:
+            return WaitDecision(WaitActionKind.SILENT_EXIT, persist=True, close_merged=pr.is_merged)
+
+        assessment = self.review_policy.assess_ledger(ledger, pr.head_sha, loop.head_sha)
+        fresh_current = assessment.freshness == LedgerFreshness.CURRENT and ledger is not None
+        if fresh_current and ledger is not None:
+            round_cap = ledger.round >= self.max_rounds and assessment.classification.open_important_count > 0
+            if ledger.status == LedgerStatus.ESCALATED or round_cap:
+                detail = (
+                    f"当前 head Ledger status=escalated（第 {ledger.round} 轮，open Important={assessment.classification.open_important_count}；含 A→B→A 震荡可能）"
+                    if ledger.status == LedgerStatus.ESCALATED
+                    else f"当前 head Ledger 已达 round={ledger.round} 轮上限仍有 {assessment.classification.open_important_count} 个 open Important"
+                )
+                return self.pause_decision(loop, PauseReason.ESCALATED, detail)
+
+        if pr.is_draft:
+            return self.pause_decision(
+                loop,
+                PauseReason.CONVERTED_TO_DRAFT,
+                "PR 由 ready 转为 draft：按契约停止本地等待/修复/推送（未向远端发送 stop，远端订阅保持不变）",
+            )
+
+        stop_comment = self.find_remote_stop_comment(loop, comments, identity)
+        if stop_comment is not None:
+            return self.pause_decision(
+                loop,
+                PauseReason.REMOTE_STOP,
+                f"检测到非本地发起（{stop_comment.author}）的远端精确首行 `{STOP_COMMAND}` 评论，尊重人工停止绝不逆转",
+                mark_external_stop=True,
+            )
+
+        if (
+            ledger is not None
+            and loop.subscription_requested
+            and ledger.status == LedgerStatus.UNSUBSCRIBED
+            and identity.accepts(ledger.author_login)
+        ):
+            return self.pause_decision(
+                loop,
+                PauseReason.EXTERNAL_UNSUBSCRIBE,
+                f"本地已建立订阅后，可信 Review Ledger status 变为 unsubscribed（round={ledger.round}）",
+                mark_external_stop=True,
+            )
+        if loop.subscription_requested and not pr.has_label(self.subscription_label):
+            return self.pause_decision(
+                loop,
+                PauseReason.EXTERNAL_UNSUBSCRIBE,
+                f"本地已建立订阅后，外部移除了 {self.subscription_label} label（绝不自动补 label 或重发 always）",
+                mark_external_stop=True,
+            )
+
+        error_signal = self.remote_review_error_signal(pr, loop, ledger, sticky, fresh_current)
+        if error_signal is not None:
+            detail, diagnostic_url = error_signal
+            return self.pause_decision(
+                loop, PauseReason.REMOTE_REVIEW_ERROR, detail, diagnostic_url=diagnostic_url
+            )
+
+        if pr.head_sha and pr.head_sha != loop.head_sha:
+            return WaitDecision(
+                WaitActionKind.CONTINUE,
+                persist=True,
+                align_head_to=pr.head_sha,
+                detail=f"远端 PR head 由 {loop.head_sha} 前进到 {pr.head_sha}，按新 head 重置 30 分钟累计等待窗口",
+            )
+
+        if fresh_current and ledger is not None and ledger.is_converged_for(pr.head_sha, loop.head_sha):
+            return WaitDecision(
+                WaitActionKind.WAKE_CONVERGED,
+                persist=True,
+                ledger=ledger,
+                detail=f"当前 head 第 {ledger.round} 轮 Review Ledger 为 converged",
+            )
+        if (
+            fresh_current
+            and ledger is not None
+            and ledger.status == LedgerStatus.ACTIVE
+            and assessment.classification.open_important_count > 0
+            and not assessment.round_limit_reached
+            and loop.has_new_current_ledger(ledger)
+        ):
+            return WaitDecision(
+                WaitActionKind.WAKE_IMPORTANT,
+                persist=True,
+                ledger=ledger,
+                detail=f"当前 head 出现第 {ledger.round} 轮新 Review Ledger，含 {assessment.classification.open_important_count} 个 open Important",
+            )
+        if (
+            fresh_current
+            and ledger is not None
+            and ledger.status == LedgerStatus.ACTIVE
+            and loop.has_new_current_ledger(ledger)
+        ):
+            return WaitDecision(
+                WaitActionKind.CONTINUE,
+                persist=True,
+                ledger=ledger,
+                detail="收到当前 head 新 Review Ledger（无开放 Important），推进游标并重置 30 分钟窗口后继续等待",
+            )
+        return WaitDecision(WaitActionKind.CONTINUE)
+
+    def apply_decision(
+        self, loop: ReviewLoop, decision: WaitDecision, now: float
+    ) -> None:
+        budget = int(self.review_policy.wait_budget_seconds)
+        if decision.close_merged is not None:
+            loop.close(decision.close_merged, now)
+            return
+        if decision.align_head_to:
+            loop.align_head(decision.align_head_to, now, expected_old=loop.head_sha, wait_budget_seconds=budget)
+        if decision.ledger is not None and decision.action in (
+            WaitActionKind.WAKE_IMPORTANT,
+            WaitActionKind.WAKE_CONVERGED,
+            WaitActionKind.CONTINUE,
+        ):
+            loop.advance_cursor(decision.ledger, now, wait_budget_seconds=budget)
+        if decision.action == WaitActionKind.WAKE_CONVERGED:
+            loop.mark_converged(now)
+        elif decision.action == WaitActionKind.WAKE_PAUSE and decision.pause_reason is not None:
+            if decision.mark_external_stop:
+                loop.external_stop_detected = True
+            loop.pause(decision.pause_reason, now)
+            if decision.notify_pause:
+                loop.mark_pause_notified(decision.pause_reason, now)
+        elif decision.action == WaitActionKind.WAKE_IMPORTANT:
+            loop.revoke_lease()
+
+    def prepare_command(self, loop: ReviewLoop) -> str:
+        return ReviewFixPolicy(
+            review_policy=self.review_policy, max_rounds=self.max_rounds
+        ).prepare_command(loop.pr_number, loop.worktree, loop.session_id)
+
+    def status_command(self, loop: ReviewLoop) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} {STATUS_SUBCOMMAND} {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id}"
+        )
+
+    def important_wake_lines(
+        self, loop: ReviewLoop, ledger: ReviewLedger, overview: Sequence[str]
+    ) -> list[str]:
+        cls = ledger.classify()
+        lines = [
+            "=== Sagittarius AI 评审唤醒：当前 head 新 Review Ledger 含开放 Important（exit 2）===",
+            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
+            f"当前 head SHA: {loop.head_sha}；Ledger round={ledger.round} status={ledger.status.value} last_reviewed_head_sha={ledger.last_reviewed_head_sha}",
+            f"open Important 数量: {cls.open_important_count}（可执行 {cls.actionable_count}，歧义/冲突 {cls.ambiguous_count}）",
+            "open Important 摘要（仅本次内存读取，不写本地 findings 账本）:",
+        ]
+        for item in cls.open_important:
+            loc = f"[{item.location}] " if item.location else ""
+            tag = "可执行候选" if item.is_actionable else "歧义/冲突需门禁确认"
+            lines.append(f"  - {loc}{item.brief()}（{tag}）")
+        lines.extend([
+            "修复流程指引（当前会话模型执行，不自动合并、不碰普通 CI 或人工意见）:",
+            "  1. 先执行修复前门禁命令核对工作区/分支/三方 head/Ledger 轮次与快照；",
+            "  2. 门禁通过后由当前会话模型只修改 AI Reviewer 的可执行 Important 代码问题；",
+            "  3. 最后经插件受控入口完成原生验证、验证通过后 Conventional Commit 提交与显式 refspec 推送（验证失败绝不提交推送）。",
+            "第一步请原样执行以下修复前门禁命令:",
+            f"  {self.prepare_command(loop)}",
+            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
+        ])
+        lines.extend(f"  {line}" for line in overview)
+        return lines
+
+    def merge_overview_summary(
+        self, pr: ReviewPr, ledger: ReviewLedger | None, checks: Sequence[CheckItem], activity: ReviewActivityOverview | None
+    ) -> list[str]:
+        assessment = self.review_policy.assess_ledger(ledger, pr.head_sha, None)
+        required, other = self.review_policy.partition_checks(checks)
+        act = activity or ReviewActivityOverview(0, 0, 0, 0, 0, 0, 0, 0)
+        merge_lines = self.review_policy.merge_overview_lines(pr, required, other, act)
+        lines = [f"AI 评审收敛概况: {assessment.verdict_zh()}"]
+        lines.extend(merge_lines)
+        return lines
+
+    def converged_wake_lines(
+        self, loop: ReviewLoop, ledger: ReviewLedger, overview: Sequence[str]
+    ) -> list[str]:
+        return [
+            "=== Sagittarius AI 评审唤醒：当前 head Review Ledger 已收敛（converged，exit 2）===",
+            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
+            f"当前 head SHA: {loop.head_sha}；Ledger round={ledger.round} status={ledger.status.value}",
+            "AI 评审收敛: 已收敛（仅认当前 head 且 last_reviewed_head_sha 同时匹配远端与本地跟踪 head 的 converged Ledger）",
+            "本地循环已转入终态 converged、吊销 watcher 租约并释放 session 活跃槽位；本次通知一次后不再继续后台等待。",
+            "[status 汇总（只读诊断）]",
+            f"  本地循环状态: {loop.status.value}（{loop.status.label_zh()}）",
+            f"  完整只读 status 命令: {self.status_command(loop)}",
+            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
+            *(f"  {line}" for line in overview),
+            "  说明: 普通 CI 失败与人工未解决线程仅作概况列出，本循环不自动修复、不 resolve/dismiss 线程、不合并 PR。",
+        ]
+
+    def pause_wake_lines(
+        self, loop: ReviewLoop, decision: WaitDecision, overview: Sequence[str]
+    ) -> list[str]:
+        reason = decision.pause_reason
+        reason_txt = reason.value if reason is not None else "unknown"
+        label_zh = reason.label_zh() if reason is not None else "暂停"
+        lines = [
+            f"=== Sagittarius AI 评审唤醒：循环进入暂停 {reason_txt}（exit 2，仅通知一次）===",
+            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）",
+            f"当前跟踪 head SHA: {loop.head_sha}；Ledger 游标 round={loop.cursor_round} head={loop.cursor_head_sha or '无'}",
+            f"pause_reason: {reason_txt}（{label_zh}）",
+            f"暂停详情: {decision.detail}",
+        ]
+        if decision.diagnostic_url:
+            lines.append(f"诊断 URL（保留供人工排查）: {decision.diagnostic_url}")
+        if reason == PauseReason.ESCALATED:
+            lines.append("建议与边界: 需人工查看评审结论并决定是否调整方案；绝不自动重置评审轮次预算，也绝不重发 `@claude review` 触发。")
+        if reason in (PauseReason.EXTERNAL_UNSUBSCRIBE, PauseReason.REMOTE_STOP):
+            lines.append(f"边界与建议: 绝不补加 `{self.subscription_label}` label、绝不重发 `@claude review always` 或 `@claude review` 逆转人工停止；如需继续必须由用户显式决定并 resume。")
+        if reason == PauseReason.REMOTE_REVIEW_ERROR:
+            lines.append("边界与建议: 保留上方诊断 URL 供人工排查；绝不自动重发 `@claude review` 或切换 label 重试远端评审（避免重复计费）。")
+        if reason == PauseReason.CONVERTED_TO_DRAFT:
+            lines.append("边界与建议: ready→draft 仅停止本地等待与后续修复推送，未向远端发送 stop；恢复需显式 `resume` 或就绪确认。")
+        if reason == PauseReason.NETWORK_ERROR:
+            lines.append("边界与建议: 只读请求重试已计入当前 540 秒单段预算；暂停期间不再自旋重试、不做任何远端写操作，需显式恢复后重新核对。")
+        lines.extend([
+            "暂停期间停止一切后台等待/修复/推送；按 GLOSSARY「暂停」定义，只有显式 `resume` 并通过上下文校验后才能恢复。",
+            f"只读状态查看: {self.status_command(loop)}",
+            "[AI 评审收敛 vs PR 可合并概况（普通 CI 失败与人工未解决线程仅列出、不自动修复）]",
+            *(f"  {line}" for line in overview),
+            "  说明: 普通 CI 失败与人工未解决线程仅列出、不进入自动修复；不补 label、不重发 always、不逆转人工停止。",
+        ])
+        return lines
+
+    def rewait_command(self, loop: ReviewLoop, wait_generation: int) -> str:
+        return (
+            f"{CLI_PLUGIN_COMMAND} {WAIT_SUBCOMMAND} {loop.pr_number} "
+            f"--root {loop.worktree} --session-id {loop.session_id} --wait-generation {wait_generation}"
+        )
+
+    def rewait_wake_lines(self, loop: ReviewLoop, wait_generation: int) -> list[str]:
+        return [
+            "=== Sagittarius 评审循环单段等待自然到期续等通知（exit 2，不消耗评审轮次）===",
+            f"PR: #{loop.pr_number} {loop.pr_url}（repo={loop.repo}）；当前 head SHA: {loop.head_sha}",
+            f"单段 {int(self.segment_budget_seconds)} 秒窗口自然到期，当前 head 累计 30 分钟预算尚未耗尽且仍需继续等待。",
+            f"当前 wait_generation={wait_generation}（租约已交接释放，代次围栏保护，单飞只有一个有效等待者）。",
+            "请原样执行以下精确插件 CLI 续等命令进入下一段 ≤9 分钟（540 秒）等待（不要自行发明轮询或修改代次参数）:",
+            f"  {self.rewait_command(loop, wait_generation)}",
+            "若届时会话已关闭、循环已暂停/被接管或该 wait_generation 已过期，续等命令将立即 exit 0 no-op 静默退出。",
+        ]
