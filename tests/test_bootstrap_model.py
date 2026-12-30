@@ -14,6 +14,7 @@ from bootstrap.model import (
     CheckState,
     InitOptions,
     InitStage,
+    InitSummary,
     IssueInfo,
     PermissionReport,
     PortErrorKind,
@@ -77,9 +78,35 @@ class BootstrapModelTest(unittest.TestCase):
         self.assertLessEqual(len(policy.commit_message(123456)), 100)
         self.assertFalse(policy.commit_message(8).endswith("."))
         self.assertIn("Closes #8", policy.pr_body(8))
+        self.assertIn(policy.issue_marker(), policy.pr_body(8))
+        self.assertIn("<!-- sagittarius-init -->", policy.pr_body(8))
         self.assertIn(policy.issue_marker(), policy.issue_body())
         with self.assertRaises(ValueError):
             policy.feature_branch(0)
+
+    def test_ai_review_asset_paths_and_secret_permission_error_classification(self) -> None:
+        policy = self.policy()
+        workflow_rel = policy.ai_review_workflow_path()
+        self.assertEqual(".github/workflows/claude-review.yml", workflow_rel)
+        self.assertEqual("ANTHROPIC_API_KEY", policy.secret_name())
+
+        policy.check_asset_paths({
+            workflow_rel: "name: review\n",
+            ".github/sagittarius/lifecycle.py": "# ok\n",
+        })
+        with self.assertRaises(BootstrapError):
+            policy.check_asset_paths({"REVIEW.md": "# forbidden\n"})
+
+        port_error = BootstrapPortError(
+            "gh secret list",
+            "Resource not accessible by integration (HTTP 403)",
+            status_code=403,
+        )
+        classified = policy.classify_port_error(InitStage.PREFLIGHT, port_error)
+        self.assertIn("secret", classified.format().lower())
+        self.assertIn("403", classified.format())
+        self.assertIn("ANTHROPIC_API_KEY", classified.remedy)
+        self.assertTrue("Secrets" in classified.remedy or "admin" in classified.remedy.lower())
 
     def test_guard_violations_block_generated_commands(self) -> None:
         guard = FakeFlowGuard(problems=["GF999 simulated violation"])
@@ -274,6 +301,108 @@ class BootstrapModelTest(unittest.TestCase):
         rules_err = BootstrapPortError("gh api rulesets", "HTTP 403 Resource not accessible by integration", status_code=403)
         rules_bootstrap_err = policy.classify_port_error(InitStage.RULESETS, rules_err)
         self.assertIn("Administration", rules_bootstrap_err.remedy)
+    def test_remote_readiness_requires_ai_review_latest_and_compares_exact_content(self) -> None:
+        policy = self.policy()
+        expected = "# sagittarius-ai-review-asset-version: 1\nname: review\n"
+        self.assertTrue(policy.ai_review_asset_is_current(expected, expected))
+        self.assertFalse(policy.ai_review_asset_is_current(None, expected))
+        self.assertFalse(policy.ai_review_asset_is_current(expected.replace("1", "0"), expected))
+
+        self.assertTrue(policy.already_initialized_on_remote(False, True, True, True))
+        self.assertFalse(policy.already_initialized_on_remote(False, True, True, False))
+        self.assertFalse(policy.already_initialized_on_remote(False, False, True, True))
+        self.assertFalse(policy.already_initialized_on_remote(False, True, False, True))
+
+    def test_select_open_issue_and_files_to_update_skip_closed_issue_and_git_flow_files(self) -> None:
+        policy = self.policy()
+        candidates = [IssueInfo(1, "CLOSED"), IssueInfo(4, "CLOSED"), IssueInfo(3, "OPEN"), IssueInfo(7, "OPEN")]
+        open_issue = policy.select_open_issue(candidates)
+        self.assertIsNotNone(open_issue)
+        assert open_issue is not None
+        self.assertEqual(7, open_issue.number)
+        self.assertIsNone(policy.select_open_issue([IssueInfo(1, "CLOSED")]))
+        self.assertIsNone(policy.select_open_issue([]))
+
+        all_files = {
+            ".github/workflows/git-flow-lint.yml": "lint",
+            ".github/workflows/issue-branch-lifecycle.yml": "life",
+            ".github/sagittarius/lifecycle.py": "runner",
+            ".github/workflows/claude-review.yml": "ai-v2",
+        }
+        only_ai = policy.select_files_to_update(
+            all_files,
+            {".github/workflows/git-flow-lint.yml", ".github/workflows/issue-branch-lifecycle.yml", ".github/sagittarius/lifecycle.py"},
+            ai_review_current=False,
+        )
+        self.assertEqual({".github/workflows/claude-review.yml": "ai-v2"}, only_ai)
+
+        fresh = policy.select_files_to_update(all_files, set(), ai_review_current=False)
+        self.assertEqual(all_files, fresh)
+
+        nothing = policy.select_files_to_update(
+            all_files,
+            set(all_files) - {".github/workflows/claude-review.yml"},
+            ai_review_current=True,
+        )
+        self.assertEqual({}, nothing)
+
+    def test_plan_steps_never_skip_pr_steps_when_asset_update_still_needed(self) -> None:
+        policy = self.policy()
+        closed_issue = IssueInfo(1, "CLOSED")
+        merged_pr = PullRequestInfo(
+            number=1, state=PullRequestState.MERGED, head="feature/issue-1-init", base="develop"
+        )
+        plan = policy.plan_steps(closed_issue, merged_pr, False, needs_asset_update=True)
+        kinds = [step.kind for step in plan]
+        for required in (
+            StepKind.PREPARE_BRANCH,
+            StepKind.WRITE_ASSETS,
+            StepKind.COMMIT_ASSETS,
+            StepKind.PUSH_BRANCH,
+            StepKind.ENSURE_PULL_REQUEST,
+            StepKind.WAIT_REQUIRED_CHECK,
+            StepKind.MERGE_PULL_REQUEST,
+        ):
+            self.assertIn(required, kinds)
+        self.assertLess(kinds.index(StepKind.PREPARE_BRANCH), kinds.index(StepKind.WRITE_ASSETS))
+        self.assertLess(kinds.index(StepKind.WAIT_REQUIRED_CHECK), kinds.index(StepKind.MERGE_PULL_REQUEST))
+
+    def test_summary_reports_latest_default_branch_hint_and_secret_clear_resume_note(self) -> None:
+        base = {
+            "root": Path("/tmp/r"),
+            "repo": "acme/demo",
+            "default_branch": "main",
+            "develop_created": False,
+            "issue_number": 0,
+            "branch": "",
+            "pull_request_number": 0,
+            "pull_request_url": "",
+            "merged_now": False,
+            "files_written": 0,
+            "rulesets_created": (),
+            "rulesets_updated": (),
+            "steps": (),
+            "notes": (),
+            "ai_review_workflow_deployed": True,
+            "ai_review_secret_present": True,
+        }
+        pending_main = InitSummary(
+            **base,  # type: ignore[arg-type]
+            ai_review_workflow_latest=True,
+            ai_review_on_default_branch=False,
+            secret_disable_cleared=True,
+        )
+        lines = "\n".join(pending_main.format_lines())
+        self.assertIn("资产已部署且最新", lines)
+        self.assertIn("已启用", lines)
+        self.assertIn("issue_comment", lines)
+        self.assertIn("默认分支", lines)
+        self.assertIn("main", lines)
+        self.assertIn("resume", lines)
+        self.assertIn("暂停", lines)
+
+        on_main = InitSummary(**base, ai_review_workflow_latest=True, ai_review_on_default_branch=True)  # type: ignore[arg-type]
+        self.assertNotIn("issue_comment", "\n".join(on_main.format_lines()))
 
 
 if __name__ == "__main__":

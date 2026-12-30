@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -113,6 +114,39 @@ class GhInitGateway:
         if err.kind == PortErrorKind.NOT_FOUND or err.status_code == 404:
             return False
         raise err
+
+    def branch_file_content(self, repo: str, branch: str, rel_path: str) -> str | None:
+        """Reads file body via read-only contents API; returns None on HTTP 404."""
+        endpoint = f"repos/{repo}/contents/{quote(rel_path, safe='/')}?ref={quote(branch, safe='')}"
+        result = self._gh(["api", endpoint])
+        if result.returncode != 0:
+            err = self._port_error("gh api contents", result)
+            if err.kind == PortErrorKind.NOT_FOUND or err.status_code == 404:
+                return None
+            raise err
+        body = self._json_object(result.stdout.decode("utf-8", errors="replace"), "gh api contents")
+        raw_content = body.get("content")
+        encoding = str(body.get("encoding") or "").lower()
+        if isinstance(raw_content, str):
+            if encoding == "base64":
+                try:
+                    decoded = base64.b64decode(raw_content, validate=False)
+                    return decoded.decode("utf-8")
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise BootstrapPortError("gh api contents", f"invalid base64 file body: {exc}") from exc
+            return raw_content
+        raise BootstrapPortError(
+            "gh api contents",
+            f"contents response for {branch}:{rel_path} has no file content field",
+        )
+
+    def has_actions_secret(self, repo: str, name: str) -> bool:
+        raw = self._run_ok(
+            ["secret", "list", "--repo", repo, "--json", "name", "--limit", "1000"],
+            "gh secret list",
+        )
+        items = self._json_list(raw, "gh secret list")
+        return any(str(item.get("name") or "") == name for item in items)
 
     def create_remote_ref(self, repo: str, ref: str, sha: str) -> None:
         payload = json.dumps({"ref": ref, "sha": sha}).encode("utf-8")

@@ -3,6 +3,13 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+from adapters.ci_assets import (
+    AI_REVIEW_ACTION_REPO,
+    AI_REVIEW_ACTION_SHA,
+    CHECKOUT_ACTION_REPO,
+    CHECKOUT_ACTION_SHA,
+)
+
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -31,8 +38,49 @@ class GitFlowSkillTest(unittest.TestCase):
         self.assertNotIn("/review restart", body.lower())
         self.assertNotIn("/review dismiss", body.lower())
         self.assertNotIn("review:rethink", body.lower())
-        self.assertNotIn("ai review", body.lower())
-        self.assertNotIn("ai 审查", body.lower())
+
+    def test_gitflow_skill_review_loop_four_commands_and_boundaries(self) -> None:
+        fields, body = self.load_skill("gitflow")
+        self.assertNotEqual("true", fields.get("disable-model-invocation"))
+        for needle in (
+            "review status",
+            "review attach",
+            "review stop",
+            "review resume",
+            "review wait",
+            "review prepare",
+            "review publish",
+            '${CLAUDE_PLUGIN_ROOT}/cli.py',
+            "--root",
+            "--session-id",
+            "退出码",
+            "只读",
+            "收敛",
+            "可合并",
+            "gh pr create",
+            "MCP",
+            "网页",
+            "包装",
+            "彻底",
+            "费用",
+            "Anthropic",
+            "@claude review stop",
+            "claude-review:auto",
+            "SessionEnd",
+            "escalated",
+            "重置",
+            "轮次",
+        ):
+            self.assertIn(needle, body, needle)
+        skills = PLUGIN_ROOT / "skills"
+        self.assertEqual(
+            {"doctor", "gitflow", "init", "lint", "setup", "sync"},
+            {p.name for p in skills.iterdir() if p.is_dir()},
+        )
+        self.assertFalse((PLUGIN_ROOT / "commands").exists())
+        for user_only in ("init", "lint", "doctor", "sync", "setup"):
+            cmd_fields, _ = self.load_skill(user_only)
+            self.assertEqual("true", cmd_fields.get("disable-model-invocation"), user_only)
 
     def test_gitflow_skill_covers_flow_and_worktree_rules(self) -> None:
         _, body = self.load_skill("gitflow")
@@ -65,6 +113,28 @@ class GitFlowSkillTest(unittest.TestCase):
             self.assertIn(needle, body, needle)
         self.assertIn("gitflow", body)
         self.assertIn("pull-request", body)
+
+    def test_ai_review_skill_gate_readonly_and_supply_chain_match_constants(self) -> None:
+        for sha in (AI_REVIEW_ACTION_SHA, CHECKOUT_ACTION_SHA):
+            self.assertEqual(40, len(sha))
+            int(sha, 16)
+        _, init_body = self.load_skill("init")
+        for needle in (
+            ".github/workflows/claude-review.yml",
+            "develop",
+            "ANTHROPIC_API_KEY",
+            "只读",
+            "review_mode: observe",
+            f"{AI_REVIEW_ACTION_REPO}@{AI_REVIEW_ACTION_SHA}",
+            f"{CHECKOUT_ACTION_REPO}@{CHECKOUT_ACTION_SHA}",
+            AI_REVIEW_ACTION_REPO,
+            "bun install",
+            "--frozen-lockfile",
+            "curl",
+            "install.sh",
+            "adapters/ci_assets.py",
+        ):
+            self.assertIn(needle, init_body, needle)
 
     def test_lint_skill_supports_both_python_and_gitflow(self) -> None:
         fields, body = self.load_skill("lint")

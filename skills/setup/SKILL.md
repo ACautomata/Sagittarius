@@ -11,7 +11,7 @@ disable-model-invocation: true
 与 `/sagittarius:init` 不同，它会做两类**真实变更**：
 
 1. **阶段 1（写用户级 settings）**：执行与 `/sagittarius:sync` 默认模式完全相同的同步，原子写入用户级 `$CLAUDE_CONFIG_DIR/settings.json`（未设置 `CLAUDE_CONFIG_DIR` 时为 `~/.claude/settings.json`）：合并 7 条 `autoMode.soft_deny`、2 条 `autoMode.hard_deny` 与 13 条 `permissions.deny`，按精确白名单清理 17 条已知旧规则，保留 `"$defaults"` 位置语义、用户自定义条目与 `env` 等无关键。**绝不写项目级 `.claude/settings.json` 或 `.claude/settings.local.json`**。
-2. **阶段 2（改远端仓库）**：在目标 git 仓库执行与 `/sagittarius:init` 完全相同的 bootstrap 初始化：校验 GitHub remote 与 `gh` 登录/权限，创建或确认远端 `develop` ref、创建初始化 issue、拉 `feature/issue-<N>-init` 分支、推送 `.github/` CI 资产、开 PR 到 `develop`、等 `git-flow` check 通过后 squash merge、补关 issue 与清理远端短期分支、设置 `delete_branch_on_merge=false` 并创建/更新 rulesets。目标始终包含 `issue`、远端 `分支`（branch/ref）、`PR`（含 squash 合并）与 `ruleset` 等远端写操作；全程幂等可重入。
+2. **阶段 2（改远端仓库）**：在目标 git 仓库执行与 `/sagittarius:init` 完全相同的 bootstrap 初始化：校验 GitHub remote、`gh` 登录/权限并用只读 `gh secret list --json name` 核对 `ANTHROPIC_API_KEY` 名称是否存在（403 权限失败退出 1 并给权限说明，预检阶段零远端 mutation），创建或确认远端 `develop` ref、创建初始化 issue、拉 `feature/issue-<N>-init` 分支、推送 8 个 `.github/` CI 资产（原有 7 个 Git Flow 文件 + `.github/workflows/claude-review.yml`，绝不写 `REVIEW.md`/`Makefile`/`scripts/`）、开正文含 `Closes #N` 与 `<!-- sagittarius-init -->` 的 PR 到 `develop`、只等 `git-flow` 必需 check 通过后 squash merge、补关 issue 与清理远端短期分支、设置 `delete_branch_on_merge=false` 并创建/更新 rulesets（ruleset 必需检查仍只有 `git-flow`，AI review workflow 对 init 分支/`sagittarius-init` 标记 PR 精确豁免）。缺 `ANTHROPIC_API_KEY` 时资产照部署、远端评审步骤跳过、在 `CLAUDE_PLUGIN_DATA` 写按仓库禁用标记，摘要分别汇报 `Git Flow readiness` 与 `AI review readiness`；绝不在对话中索要 API key 或代写 secret，提示用户去 GitHub **Settings → Secrets and variables → Actions** 自行配置后重跑 `init`/`setup`。AI Reviewer 只读评审，本地修复由当前会话模型完成。目标始终包含 `issue`、远端 `分支`（branch/ref）、`PR`（含 squash 合并）与 `ruleset` 等远端写操作；全程幂等可重入。
 
 ## 安全解析参数（禁止把 `$ARGUMENTS` 原样拼进 shell）
 
@@ -41,7 +41,7 @@ disable-model-invocation: true
 
 ## 退出码与两阶段结果汇报
 
-- **退出码 `0`（两阶段都成功）**：读取 stdout 的非敏感摘要，向用户汇报阶段 1 的 settings 路径与新增/清理条数（以及 `changed=False` 的幂等情况），并汇报阶段 2 的 `develop`、初始化 issue、PR squash merge、生命周期清理与 rulesets 结果。
+- **退出码 `0`（两阶段都成功）**：读取 stdout 的非敏感摘要，向用户汇报阶段 1 的 settings 路径与新增/清理条数（以及 `changed=False` 的幂等情况），并汇报阶段 2 的 `develop`、初始化 issue、PR squash merge、生命周期清理、rulesets 结果，以及分开的 `Git Flow readiness` 与 `AI review readiness`（若因缺 `ANTHROPIC_API_KEY` 禁用，说明如何在 GitHub Settings → Secrets and variables → Actions 自行配置 secret 后重跑启用，切勿让用户在对话里贴 key）。
 - **阶段 1 失败（退出码非零，stderr 含「阶段 1 用户 settings 同步失败，未执行仓库初始化」）**：说明阶段 1 因 settings JSON 损坏、字段形状非法或写盘权限等原因在写入前/原子写时失败，原 settings 未被破坏，且**阶段 2 仓库初始化根本没有执行**。请用户先手动修复该 settings 文件的格式或文件权限，不要建议绕过校验。
 - **阶段 2 失败但阶段 1 已成功（退出码 `1` 或 `2`）**：stdout 与 stderr 都会明确报告「阶段 1：用户 settings 同步已完成（保留不回滚）」以及「阶段 2：仓库初始化失败」。向用户**如实同时汇报这两点**：第一阶段用户 settings 已经写入并保留（不回滚），第二阶段失败的具体阶段/原因（非 git 目录、非 GitHub remote、`gh` 未登录、权限不足、`master` 待确认、必需 check 失败或超时等）。所需权限参考：issue/分支/PR/合并需仓库写权限（classic `repo` scope 或 fine-grained Contents/Issues/Pull requests 写权限）；推送 `.github/workflows/` 需 `workflow` scope；rulesets 与 `delete_branch_on_merge` 需 admin/maintain 角色或 fine-grained `Administration: Read and write`；未登录先执行 `gh auth login`。非 git 目录或路径问题（退出码 `2`）提示用 `--root` 指向正确的 git 仓库。
 - **绝不隐瞒或绕过失败**：第二阶段失败时，不要建议用户手动改 settings 去绕过权限或检查，也不要假装整条命令成功。修复原因后可安全重跑 `/sagittarius:setup` 或 `/sagittarius:init`（幂等，复用既有 issue/PR，不重复创建）。

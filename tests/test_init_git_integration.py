@@ -107,7 +107,8 @@ class LocalInitGitIntegrationTest(unittest.TestCase):
             self.assertEqual("main", git.current_branch(fx.root))
 
             assets = catalog.target_files()
-            self.assertEqual(7, len(assets))
+            self.assertEqual(8, len(assets))
+            self.assertIn(".github/workflows/claude-review.yml", assets)
             files.write_files(checkout, assets)
             for rel, content in assets.items():
                 self.assertEqual(content, (checkout / rel).read_text(encoding="utf-8"))

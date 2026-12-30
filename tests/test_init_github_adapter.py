@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import unittest
 from dataclasses import dataclass
@@ -99,6 +100,25 @@ class GhInitGatewayTest(unittest.TestCase):
             gw403.remote_branch_sha("acme/demo", "develop")
         self.assertEqual(403, ctx.exception.status_code)
 
+    def test_has_actions_secret_queries_names_only_via_read_only_list(self) -> None:
+        gw, runner = self.gateway([self.ok([{"name": "OTHER"}, {"name": "ANTHROPIC_API_KEY"}])])
+        self.assertTrue(gw.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY"))
+        self.assertEqual(
+            ["gh", "secret", "list", "--repo", "acme/demo", "--json", "name", "--limit", "1000"],
+            runner.calls[0].args,
+        )
+        self.assertIsNone(runner.calls[0].input_bytes)
+
+        gw_missing, _ = self.gateway([self.ok([{"name": "OTHER"}])])
+        self.assertFalse(gw_missing.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY"))
+
+        gw403, _ = self.gateway([
+            CommandResult(1, b"", b"Resource not accessible by integration (HTTP 403)")
+        ])
+        with self.assertRaises(BootstrapPortError) as ctx:
+            gw403.has_actions_secret("acme/demo", "ANTHROPIC_API_KEY")
+        self.assertEqual(403, ctx.exception.status_code)
+
     def test_create_remote_ref_and_delete_branch_on_merge_use_json_input(self) -> None:
         gw, runner = self.gateway([
             self.ok({"ref": "refs/heads/develop"}),
@@ -175,6 +195,25 @@ class GhInitGatewayTest(unittest.TestCase):
         self.assertNotIn("--delete-branch", merge_argv)
         self.assertNotIn("--admin", merge_argv)
         self.assertNotIn("--delete", merge_argv)
+
+    def test_branch_file_content_decodes_base64_and_maps_404_to_none(self) -> None:
+        encoded = base64.b64encode(b"name: claude-review\n# version: 1\n").decode("ascii")
+        gw, runner = self.gateway([
+            self.ok({"type": "file", "encoding": "base64", "content": encoded}),
+            CommandResult(1, b"", b"gh: Not Found (HTTP 404)"),
+        ])
+        content = gw.branch_file_content("acme/demo", "develop", ".github/workflows/claude-review.yml")
+        self.assertEqual("name: claude-review\n# version: 1\n", content)
+        self.assertEqual(
+            ["gh", "api", "repos/acme/demo/contents/.github/workflows/claude-review.yml?ref=develop"],
+            runner.calls[0].args,
+        )
+        self.assertIsNone(gw.branch_file_content("acme/demo", "main", ".github/workflows/claude-review.yml"))
+
+        gw403, _ = self.gateway([CommandResult(1, b"", b"Resource not accessible (HTTP 403)")])
+        with self.assertRaises(BootstrapPortError) as ctx:
+            gw403.branch_file_content("acme/demo", "develop", ".github/workflows/claude-review.yml")
+        self.assertEqual(403, ctx.exception.status_code)
 
     def test_wait_for_check_polls_pending_then_pass_and_detects_fail(self) -> None:
         gw, _ = self.gateway([
