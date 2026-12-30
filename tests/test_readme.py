@@ -84,6 +84,32 @@ class ReadmeDocumentationTest(unittest.TestCase):
             self.assertIn(phrase, self.text, phrase)
         self.assertIn(".github/sagittarius/gitflow.toml", self.text)
 
+    def test_agent_pretooluse_gate_and_delegation_package_documented(self) -> None:
+        for phrase in (
+            "Agent isolation gate (PreToolUse, matcher `Agent`)",
+            "hooks/agent_pretooluse.py",
+            "`subagent_type`",
+            "`name`",
+            "`description`",
+            "`prompt`",
+            "`model`",
+            "`read_only`",
+            "`merger`",
+            "`implementer`",
+            "isolation=\"worktree\"",
+            "integration worktree",
+            "fail-open",
+            "permissionDecision",
+            "permissionDecisionReason",
+            "hookSpecificOutput",
+            "ensure_ascii=False",
+            "`0`",
+            "`delegation`",
+            "no `repository`",
+        ):
+            self.assertIn(phrase, self.text, phrase)
+        self.assertIn("does not write `CLAUDE_PLUGIN_DATA`", self.text)
+
     def test_ai_review_secret_gate_readonly_and_supply_chain_risk_docs(self) -> None:
         for phrase in (
             ".github/workflows/claude-review.yml",
