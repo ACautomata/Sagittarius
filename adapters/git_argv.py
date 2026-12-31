@@ -499,7 +499,7 @@ class GitArgvParser:
                 continue
             if arg.startswith("--"):
                 name = arg.split("=", 1)[0]
-                if name in BRANCH_QUERY_LONG_FLAGS:
+                if name in BRANCH_QUERY_LONG_FLAGS or self.is_branch_delete_long_flag(arg):
                     return None
                 if "=" not in arg and name in BRANCH_VALUE_LONG_FLAGS and i + 1 < n:
                     i += 2
@@ -518,6 +518,9 @@ class GitArgvParser:
             i += 1
         return positionals[0] if positionals else None
 
+    def is_branch_delete_long_flag(self, arg: str) -> bool:
+        return arg.startswith("--") and len(arg) > 2 and "--delete".startswith(arg)
+
     def branch_delete_targets(self, args: tuple[str, ...]) -> list[str]:
         deleting = False
         targets: list[str] = []
@@ -527,14 +530,13 @@ class GitArgvParser:
                 after_dashdash = True
                 continue
             if not after_dashdash and arg.startswith("-") and arg != "-":
-                if arg == "--delete" or (
+                if self.is_branch_delete_long_flag(arg) or (
                     not arg.startswith("--") and ("d" in arg[1:] or "D" in arg[1:])
                 ):
                     deleting = True
                 continue
-            if deleting:
-                targets.append(arg)
-        return targets
+            targets.append(arg)
+        return targets if deleting else []
 
     def gh_invocation(self, argv: list[str], cwd: Path) -> GhInvocation | None:
         if "--help" in argv or "-h" in argv:

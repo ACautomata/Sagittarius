@@ -123,7 +123,7 @@ class ReviewReportFormatter:
         if secret_disabled:
             return (
                 f"因缺 ANTHROPIC_API_KEY secret 而禁用（本地禁用标记生效，资产本地存在={readiness.ai_workflow_present}；"
-                "远端跳过 AI 评审，本地不发订阅命令/label、不启动 watcher。请在 GitHub 仓库 Settings -> "
+                "远端 workflow 报告 disabled: secret-missing 且不调用模型，本地不发订阅命令/label、不启动 watcher。请在 GitHub 仓库 Settings -> "
                 "Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY（切勿在对话粘贴 API key），"
                 "配置后重跑 init 清除禁用标记）"
             )

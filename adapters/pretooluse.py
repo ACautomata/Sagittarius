@@ -81,7 +81,7 @@ class PreToolUseGate:
             reasons = [
                 item.format()
                 for target in self.argv.branch_delete_targets(inv.args)
-                for item in self.lint.check_deletion(target).violations
+                for item in self.lint.check_local_deletion(target).violations
             ]
             reasons.extend(self.new_branch_reasons(root, "branch", inv.args))
             return reasons

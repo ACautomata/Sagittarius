@@ -140,9 +140,13 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "ANTHROPIC_API_KEY",
             "gh secret list",
             "claude-review:auto",
-            "claude-fable-5-2",
+            'review_max_turns: "100"',
+            "glm-5.4[1m]",
+            "https://open.bigmodel.cn/api/anthropic",
+            "disabled: secret-missing",
+            "docs/code-review.md",
             "SAGITTARIUS_REVIEW_MODEL",
-            "ACautomata/claude-code-action@5aa19aabb3e03f3ab659ee933eb053ebf9514e33",
+            "ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
             "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
             "feature/issue-*-init",
             "<!-- sagittarius-init -->",
@@ -157,7 +161,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "Secrets and variables",
         ):
             self.assertIn(phrase, self.text, phrase)
-        for banned in ("The exact 7 files", "no AI code review", "no `ANTHROPIC_API_KEY`"):
+        for banned in ("The exact 7 files", "no AI code review", "no `ANTHROPIC_API_KEY`", "claude-fable-5-2", "those steps skip cleanly and the job succeeds without calling the model", "5aa19aabb3e03f3ab659ee933eb053ebf9514e33", "v2.0.0"):
             self.assertNotIn(banned, self.text)
         init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
         setup_skill = (PLUGIN_ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
@@ -165,8 +169,68 @@ class ReadmeDocumentationTest(unittest.TestCase):
             self.assertIn(".github/workflows/claude-review.yml", skill_text)
             self.assertIn("ANTHROPIC_API_KEY", skill_text)
             self.assertNotIn("7 个 CI 资产文件", skill_text)
+            self.assertNotIn("claude-fable-5-2", skill_text)
         self.assertIn("<!-- sagittarius-init -->", init_skill)
         self.assertIn("Secrets and variables", init_skill)
+        self.assertIn("disabled: secret-missing", setup_skill)
+        self.assertIn("skipped: fork-refused", setup_skill)
+        self.assertNotIn("远端评审步骤跳过", setup_skill)
+
+    def test_ai_review_client_side_auto_mode_classifier_docs(self) -> None:
+        for phrase in (
+            'CLAUDE_CODE_AUTO_MODE_SERVER: "0"',
+            "server-side safeguard",
+            "client-side",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+            "SAGITTARIUS_FAST_REVIEW_MODEL",
+            "does not disable permission checks",
+            "--permission-mode auto",
+            'review_max_turns: "100"',
+        ):
+            self.assertIn(phrase, self.text, phrase)
+        init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
+        for phrase in (
+            'CLAUDE_CODE_AUTO_MODE_SERVER: "0"',
+            "server-side safeguard",
+            "客户端",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+            "SAGITTARIUS_FAST_REVIEW_MODEL",
+            "不是关闭权限检查",
+            "--permission-mode auto",
+            'review_max_turns: "100"',
+        ):
+            self.assertIn(phrase, init_skill, phrase)
+
+    def test_ai_review_docs_describe_opt_in_subscription_and_default_branch_command_path(self) -> None:
+        init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
+        docs_url = "https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md"
+        for needle in (
+            "glm-5.4[1m]",
+            "v2.0.2",
+            "https://open.bigmodel.cn/api/anthropic",
+            "SAGITTARIUS_ANTHROPIC_BASE_URL",
+            "SAGITTARIUS_REVIEW_MODEL",
+            "disabled: secret-missing",
+            "skipped: fork-refused",
+            "always()",
+            "fork",
+            "@claude review always",
+            "@claude review stop",
+            "claude-review:auto",
+            "review attach",
+            "issue_comment",
+            "默认分支",
+            "skipped",
+            docs_url,
+        ):
+            self.assertIn(needle, init_skill, needle)
+            self.assertIn(needle, self.text, needle)
+        for stale_ref in ("5aa19aabb3e03f3ab659ee933eb053ebf9514e33",):
+            self.assertNotIn(stale_ref, init_skill)
+            self.assertNotIn(stale_ref, self.text)
+        for needle in ("显式", "opt-in", "首轮"):
+            self.assertIn(needle, init_skill, needle)
+        self.assertIn("review_mode: observe", init_skill)
 
     def test_worktree_mapping_and_native_permission_rule_details(self) -> None:
         for phrase in (

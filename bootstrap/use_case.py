@@ -153,7 +153,9 @@ class InitializeRepository:
             InitStage.DEVELOP,
             lambda: self.github.branch_file_content(repo, base_branch, ai_rel),
         )
-        on_default = default_ai_content is not None
+        on_default = policy.ai_review_asset_is_current(
+            default_ai_content, expected_files[ai_rel]
+        )
         secret_cleared_now = was_secret_disabled and secret_present
         if policy.already_initialized_on_remote(
             develop_created, has_lint_develop, has_life_develop, ai_current

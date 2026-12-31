@@ -25,7 +25,7 @@ from review.model import (
 
 PR_VIEW_FIELDS = (
     "number,url,state,isDraft,headRefName,headRefOid,baseRefName,"
-    "headRepositoryNameWithOwner,headRepository,headRepositoryOwner,isCrossRepository,labels,mergeable,mergeStateStatus,"
+    "headRepository,headRepositoryOwner,isCrossRepository,labels,mergeable,mergeStateStatus,"
     "reviewDecision,reviews,body"
 )
 
@@ -34,7 +34,7 @@ THREADS_QUERY = (
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "reviewThreads(first: 100) { "
-    "nodes { id isResolved isOutdated path url comments(first: 50) { nodes { author { login } body url } } } "
+    "nodes { id isResolved isOutdated path comments(first: 50) { nodes { author { login } body url } } } "
     "pageInfo { hasNextPage endCursor } "
     "} } } }"
 )
