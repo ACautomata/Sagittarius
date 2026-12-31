@@ -140,6 +140,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "ANTHROPIC_API_KEY",
             "gh secret list",
             "claude-review:auto",
+            'review_max_turns: "100"',
             "glm-5.4[1m]",
             "https://open.bigmodel.cn/api/anthropic",
             "disabled: secret-missing",

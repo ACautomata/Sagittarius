@@ -14,6 +14,7 @@ from adapters.ci_assets import (
     AI_REVIEW_ACTION_SHA,
     AI_REVIEW_ASSET_VERSION,
     CHECKOUT_ACTION_SHA,
+    DEFAULT_REVIEW_MAX_TURNS,
     DEFAULT_REVIEW_MODEL,
     CiAssetCatalog,
 )
@@ -292,6 +293,30 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIn("--permission-mode auto", with_block["claude_args"])
         self.assertIn("--model", with_block["claude_args"])
         self.assertIn("vars.SAGITTARIUS_REVIEW_MODEL", with_block["claude_args"])
+
+    def test_ai_review_workflow_review_max_turns_budget_supports_full_review(self) -> None:
+        for label, text in (
+            ("rendered asset", self.files[AI_REVIEW_WORKFLOW_REL]),
+            ("dogfood workflow", (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")),
+        ):
+            step_text = "\n".join(self.review_step_lines(text))
+            with_block = self.mapping_under(step_text, "        ", "with")
+            raw_turns = with_block.get("review_max_turns")
+            self.assertIsNotNone(
+                raw_turns,
+                f"{label} must set review_max_turns explicitly instead of inheriting the 30-turn action default",
+            )
+            assert raw_turns is not None
+            self.assertTrue(raw_turns.startswith('"') and raw_turns.endswith('"'), raw_turns)
+            turns = int(raw_turns.strip('"'))
+            self.assertGreaterEqual(
+                turns,
+                100,
+                f"{label} review_max_turns must cover multi-pass discovery, verification and structured output",
+            )
+            self.assertEqual(f'"{DEFAULT_REVIEW_MAX_TURNS}"', raw_turns)
+            self.assertNotIn("--max-turns", with_block.get("claude_args", ""))
+            self.assertEqual("observe", with_block.get("review_mode"))
 
     def test_ai_review_workflow_init_exemption_and_secret_step_gate(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]

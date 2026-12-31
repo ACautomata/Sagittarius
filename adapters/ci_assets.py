@@ -18,6 +18,7 @@ CHECKOUT_ACTION_SHA = "de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 DEFAULT_REVIEW_MODEL = "glm-5.4[1m]"
 FAST_REVIEW_MODEL = "glm-5.3-flash[1m]"
 DEFAULT_ANTHROPIC_BASE_URL = "https://open.bigmodel.cn/api/anthropic"
+DEFAULT_REVIEW_MAX_TURNS = "100"
 REVIEW_MODEL_VARIABLE = "SAGITTARIUS_REVIEW_MODEL"
 RULESET_NAMES = ("protect-main-develop", "restrict-branch-creation")
 TARGET_RUNNER_DIR = ".github/sagittarius"
@@ -62,6 +63,7 @@ class CiAssetCatalog:
             "__REVIEW_MODEL__": DEFAULT_REVIEW_MODEL,
             "__FAST_REVIEW_MODEL__": FAST_REVIEW_MODEL,
             "__ANTHROPIC_BASE_URL__": DEFAULT_ANTHROPIC_BASE_URL,
+            "__REVIEW_MAX_TURNS__": DEFAULT_REVIEW_MAX_TURNS,
         }
         rendered = template
         for token, value in replacements.items():
