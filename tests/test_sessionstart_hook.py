@@ -179,6 +179,24 @@ class SessionStartHookTest(unittest.TestCase):
         self.assert_clean_target_and_settings(repo, settings_before)
         self.assertEqual(before_status, self.sandbox.git_status(repo))
 
+    def test_gitflow_guards_distinguish_remote_deletion_ban_from_local_cleanup(self) -> None:
+        repo = self.sandbox.make_repo("repo-guard-deletion")
+        proc = self.sandbox.run_hook("startup", repo)
+        context = self.decode_context(proc)
+
+        self.assertIn("Never delete short-lived remote branches manually", context)
+        self.assertNotIn("Never delete short-lived branches manually", context)
+        self.assertIn("`git push --delete`", context)
+        self.assertIn("refspec", context)
+        self.assertIn("`--delete-branch`", context)
+        self.assertIn("`git branch -D <branch>`", context)
+        self.assertIn("never delete local `main`/`develop`", context)
+
+        remote_sentence = next(
+            sentence for sentence in context.split(". ") if "Never delete short-lived" in sentence
+        )
+        self.assertNotIn("git branch -D", remote_sentence)
+
     def test_all_sources_and_compact_reinject_in_git_and_non_git_dirs(self) -> None:
         repo = self.sandbox.make_repo("repo-sources")
         plain_dir = self.sandbox.base / "plain-non-git"

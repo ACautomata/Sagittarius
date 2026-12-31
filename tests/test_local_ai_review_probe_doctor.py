@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from adapters.ci_assets import CiAssetCatalog
+from adapters.ci_assets import AI_REVIEW_ASSET_VERSION, CiAssetCatalog
 from adapters.gitflow_git import LocalGitFlowGateway
 from adapters.init_files import LocalRepoFiles
 from adapters.init_git import LocalInitGit
@@ -146,7 +146,7 @@ class LocalAiReviewProbeDoctorTest(unittest.TestCase):
             (repo / AI_REVIEW_WORKFLOW_REL).write_text(CiAssetCatalog().render_ai_review_workflow(), encoding="utf-8")
             snap_wt = probe.inspect(repo)
             self.assertTrue(snap_wt.has_ai_review_workflow)
-            self.assertEqual("1", snap_wt.ai_review_asset_version)
+            self.assertEqual(AI_REVIEW_ASSET_VERSION, snap_wt.ai_review_asset_version)
             self.assertEqual(
                 CiAssetCatalog().render_ai_review_workflow(),
                 files.read_text(repo, AI_REVIEW_WORKFLOW_REL),

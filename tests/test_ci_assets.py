@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from adapters.ci_assets import (
     AI_REVIEW_ACTION_SHA,
     AI_REVIEW_ASSET_VERSION,
     CHECKOUT_ACTION_SHA,
+    DEFAULT_REVIEW_MAX_TURNS,
     DEFAULT_REVIEW_MODEL,
     CiAssetCatalog,
 )
@@ -28,7 +31,7 @@ EXPECTED_WORKFLOWS = {
     ".github/workflows/issue-branch-lifecycle.yml",
     AI_REVIEW_WORKFLOW_REL,
 }
-PINNED_ACTION_REF = "ACautomata/claude-code-action@5aa19aabb3e03f3ab659ee933eb053ebf9514e33"
+PINNED_ACTION_REF = "ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
 PINNED_CHECKOUT_REF = "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 EXPECTED_RUNNER_NAMES = {
     "flowrules.py",
@@ -107,6 +110,91 @@ class CiAssetTemplateTest(unittest.TestCase):
                 return block
         self.fail("missing pinned AI review action step")
 
+    def step_by_id(self, text: str, step_id: str) -> list[str]:
+        for block in self.step_blocks(self.job_block(text)):
+            if f"        id: {step_id}" in block:
+                return block
+        self.fail(f"missing workflow step with id {step_id!r}")
+
+    def step_run_script(self, block: list[str]) -> str:
+        run_indent = "        "
+        for index, line in enumerate(block):
+            if line == f"{run_indent}run: |":
+                body: list[str] = []
+                for follow in block[index + 1:]:
+                    if follow.strip() and not follow.startswith(run_indent + "  "):
+                        break
+                    body.append(follow[len(run_indent) + 2:] if follow.strip() else "")
+                return "\n".join(body) + "\n"
+            if line.startswith(f"{run_indent}run: "):
+                return line[len(run_indent) + 5:] + "\n"
+        self.fail(f"step has no run script: {block[:2]}")
+
+    def run_preflight_script(
+        self, text: str, api_key: str, overrides: dict[str, str] | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        script = self.step_run_script(self.step_by_id(text, "preflight"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_file = root / "github_output"
+            summary_file = root / "step_summary"
+            out_file.write_text("", encoding="utf-8")
+            summary_file.write_text("", encoding="utf-8")
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+                "ANTHROPIC_API_KEY": api_key,
+                "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+                "EVENT_NAME": "pull_request",
+                "HEAD_REPO_FULL_NAME": "ACautomata/Sagittarius",
+                "REPO_FULL_NAME": "ACautomata/Sagittarius",
+            }
+            if overrides is not None:
+                env.update(overrides)
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc, out_file.read_text(encoding="utf-8"), summary_file.read_text(encoding="utf-8")
+
+    def run_verdict_script(
+        self, text: str, overrides: dict[str, str]
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        block = self.step_by_id(text, "verdict")
+        script = self.step_run_script(block)
+        step_env = self.mapping_under("\n".join(block), "        ", "env")
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "",
+            "DEFAULT_BRANCH": "main",
+            "ACTION_DOC_URL": "https://github.com/ACautomata/claude-code-action/blob/x/docs/code-review.md",
+        }
+        self.assertIn("REVIEW_VERDICT", step_env)
+        self.assertIn("REVIEW_CONCLUSION", step_env)
+        self.assertIn("REVIEW_STEP_OUTCOME", step_env)
+        env.update(overrides)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_file = Path(tmp) / "step_summary"
+            summary_file.write_text("", encoding="utf-8")
+            env["GITHUB_STEP_SUMMARY"] = str(summary_file)
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc, summary_file.read_text(encoding="utf-8")
+
     def test_target_files_mapping_is_exact_and_never_writes_forbidden_paths(self) -> None:
         expected = set(EXPECTED_WORKFLOWS) | {
             f"{RUNNER_SUBDIR}/{name}" for name in EXPECTED_RUNNER_NAMES
@@ -155,6 +243,7 @@ class CiAssetTemplateTest(unittest.TestCase):
             text,
         )
         self.assertIn(f"sagittarius-ai-review-asset-version: {AI_REVIEW_ASSET_VERSION}", text)
+        self.assertTrue(text.startswith("# sagittarius-ai-review-asset-version: 3\n"), text.splitlines()[0])
 
     def test_ai_review_workflow_permissions_auth_inputs_and_readonly(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -205,6 +294,30 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIn("--model", with_block["claude_args"])
         self.assertIn("vars.SAGITTARIUS_REVIEW_MODEL", with_block["claude_args"])
 
+    def test_ai_review_workflow_review_max_turns_budget_supports_full_review(self) -> None:
+        for label, text in (
+            ("rendered asset", self.files[AI_REVIEW_WORKFLOW_REL]),
+            ("dogfood workflow", (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")),
+        ):
+            step_text = "\n".join(self.review_step_lines(text))
+            with_block = self.mapping_under(step_text, "        ", "with")
+            raw_turns = with_block.get("review_max_turns")
+            self.assertIsNotNone(
+                raw_turns,
+                f"{label} must set review_max_turns explicitly instead of inheriting the 30-turn action default",
+            )
+            assert raw_turns is not None
+            self.assertTrue(raw_turns.startswith('"') and raw_turns.endswith('"'), raw_turns)
+            turns = int(raw_turns.strip('"'))
+            self.assertGreaterEqual(
+                turns,
+                100,
+                f"{label} review_max_turns must cover multi-pass discovery, verification and structured output",
+            )
+            self.assertEqual(f'"{DEFAULT_REVIEW_MAX_TURNS}"', raw_turns)
+            self.assertNotIn("--max-turns", with_block.get("claude_args", ""))
+            self.assertEqual("observe", with_block.get("review_mode"))
+
     def test_ai_review_workflow_init_exemption_and_secret_step_gate(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
         job_text = self.job_block(text)
@@ -234,13 +347,334 @@ class CiAssetTemplateTest(unittest.TestCase):
             line for line in text.splitlines()
             if line.strip() == "if: ${{ env.ANTHROPIC_API_KEY == '' }}"
         ]
-        self.assertEqual(1, len(skip_condition_lines))
+        self.assertEqual([], skip_condition_lines)
+        self.assertIn('echo "review_status=disabled: secret-missing" >> "$GITHUB_OUTPUT"', text)
+
+    def test_ai_review_workflow_missing_secret_reports_disabled_secret_missing_not_silent_success(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        self.assertNotIn("ANTHROPIC_API_KEY secret is not configured; skipping AI review.", text)
+
+        preflight = self.step_by_id(text, "preflight")
+        preflight_text = "\n".join(preflight)
+        self.assertNotIn("if: ${{ always()", preflight_text)
+        job_outputs = self.mapping_under(self.job_block(text), "    ", "outputs")
+        self.assertEqual("${{ steps.preflight.outputs.review_status }}", job_outputs.get("review_status"))
+
+        proc, gh_output, summary = self.run_preflight_script(text, "")
+        self.assertNotEqual(0, proc.returncode, "missing secret must not end in silent success exit 0")
+        self.assertIn("disabled: secret-missing", proc.stdout + proc.stderr)
+        self.assertIn("::error", proc.stdout + proc.stderr)
+        self.assertIn("review_status=disabled: secret-missing", gh_output)
+        self.assertIn("disabled: secret-missing", summary)
+
+        sentinel = "sk-test-sentinel-not-a-real-key-000000"
+        ok_proc, ok_output, ok_summary = self.run_preflight_script(text, sentinel)
+        self.assertEqual(0, ok_proc.returncode, ok_proc.stderr)
+        self.assertIn("review_status=ready", ok_output)
+        for stream in (ok_proc.stdout, ok_proc.stderr, ok_output, ok_summary):
+            self.assertNotIn(sentinel, stream)
+
+        review_step = "\n".join(self.review_step_lines(text))
+        self.assertIn("if: ${{ env.ANTHROPIC_API_KEY != '' }}", review_step)
+
+    def test_ai_review_workflow_fork_pr_preflight_skips_visibly_exit_zero_without_model_or_secret_error(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        dogfood = (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")
+        self.assertEqual(text, dogfood, "dogfood claude-review.yml must match rendered asset")
+
+        fork_pr_env = {
+            "EVENT_NAME": "pull_request",
+            "HEAD_REPO_FULL_NAME": "contributor/Sagittarius",
+            "REPO_FULL_NAME": "ACautomata/Sagittarius",
+        }
+        proc, gh_output, summary = self.run_preflight_script(text, "", fork_pr_env)
+        self.assertEqual(0, proc.returncode, f"fork PR must skip normally, stderr={proc.stderr}, stdout={proc.stdout}")
+        self.assertIn("review_status=skipped: fork-refused", gh_output)
+        self.assertNotIn("disabled: secret-missing", gh_output)
+        self.assertNotIn("review_status=ready", gh_output)
+        self.assertIn("::notice", proc.stdout + proc.stderr)
+        self.assertIn("fork-refused", proc.stdout + proc.stderr)
+        self.assertNotIn("::error", proc.stdout + proc.stderr)
+        self.assertIn("skipped: fork-refused", summary)
+        self.assertIn("did not run", summary)
+        self.assertIn("not a review pass", summary)
+
+        # Even if a secret value were present in env, a fork PR is refused before any review-ready state.
+        sentinel = "sk-fork-sentinel-not-a-real-key-111111"
+        fork_with_key_proc, fork_with_key_out, fork_with_key_summary = self.run_preflight_script(
+            text, sentinel, fork_pr_env
+        )
+        self.assertEqual(0, fork_with_key_proc.returncode, fork_with_key_proc.stderr)
+        self.assertIn("review_status=skipped: fork-refused", fork_with_key_out)
+        for stream in (
+            fork_with_key_proc.stdout,
+            fork_with_key_proc.stderr,
+            fork_with_key_out,
+            fork_with_key_summary,
+        ):
+            self.assertNotIn(sentinel, stream)
+
+        # issue_comment has no pull_request.head.repo and must still be treated as non-fork.
+        comment_proc, comment_out, _ = self.run_preflight_script(
+            text, "", {"EVENT_NAME": "issue_comment", "HEAD_REPO_FULL_NAME": ""}
+        )
+        self.assertEqual(1, comment_proc.returncode, comment_proc.stdout)
+        self.assertIn("review_status=disabled: secret-missing", comment_out)
+
+        same_repo_proc, same_repo_out, _ = self.run_preflight_script(text, "", {
+            "EVENT_NAME": "pull_request",
+            "HEAD_REPO_FULL_NAME": "ACautomata/Sagittarius",
+            "REPO_FULL_NAME": "ACautomata/Sagittarius",
+        })
+        self.assertEqual(1, same_repo_proc.returncode)
+        self.assertIn("review_status=disabled: secret-missing", same_repo_out)
+
+        preflight = self.step_by_id(text, "preflight")
+        preflight_env = self.mapping_under("\n".join(preflight), "        ", "env")
+        self.assertEqual("${{ github.event_name }}", preflight_env.get("EVENT_NAME"))
+        self.assertEqual(
+            "${{ github.event.pull_request.head.repo.full_name }}",
+            preflight_env.get("HEAD_REPO_FULL_NAME"),
+        )
+        self.assertEqual("${{ github.repository }}", preflight_env.get("REPO_FULL_NAME"))
+        self.assertNotIn("${{", self.step_run_script(preflight))
+
+        # On real fork runs secrets are never injected, so the existing secret gate keeps review and verdict steps off.
+        review_step = "\n".join(self.review_step_lines(text))
+        self.assertIn("if: ${{ env.ANTHROPIC_API_KEY != '' }}", review_step)
+        verdict_step = "\n".join(self.step_by_id(text, "verdict"))
+        self.assertIn("env.ANTHROPIC_API_KEY != ''", verdict_step)
+
+    def test_ai_review_workflow_uses_consistent_glm_model_endpoint_and_token_config(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        job_text = self.job_block(text)
+        job_env = self.mapping_under(job_text, "    ", "env")
+        self.assertEqual("${{ secrets.ANTHROPIC_API_KEY }}", job_env.get("ANTHROPIC_API_KEY"))
+        self.assertEqual("${{ secrets.ANTHROPIC_API_KEY }}", job_env.get("ANTHROPIC_AUTH_TOKEN"))
+        self.assertEqual(
+            "${{ vars.SAGITTARIUS_ANTHROPIC_BASE_URL || vars.ANTHROPIC_BASE_URL || 'https://open.bigmodel.cn/api/anthropic' }}",
+            job_env.get("ANTHROPIC_BASE_URL"),
+        )
+        for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"):
+            self.assertEqual("${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}", job_env.get(key), key)
+        for key in ("ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL"):
+            self.assertEqual(
+                "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}",
+                job_env.get(key),
+                key,
+            )
+        self.assertEqual('"3000000"', job_env.get("API_TIMEOUT_MS"))
+        self.assertEqual('"1"', job_env.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
+
+        self.assertNotIn("claude-fable-5-2", text)
+        self.assertNotIn("api.anthropic.com", text)
+        self.assertNotIn("__REVIEW_MODEL__", text)
+        self.assertNotIn("__ANTHROPIC_BASE_URL__", text)
+
+        step_text = "\n".join(self.review_step_lines(text))
+        with_block = self.mapping_under(step_text, "        ", "with")
+        self.assertEqual("${{ secrets.ANTHROPIC_API_KEY }}", with_block.get("anthropic_api_key"))
+        claude_args = with_block.get("claude_args", "")
+        self.assertIn("--permission-mode auto", claude_args)
+        self.assertIn("--model", claude_args)
+        self.assertIn("vars.SAGITTARIUS_REVIEW_MODEL", claude_args)
+        self.assertIn("glm-5.4[1m]", claude_args)
+
+    def test_ai_review_workflow_uses_client_side_auto_mode_classifier_for_glm(self) -> None:
+        for label, text in (
+            ("rendered asset", self.files[AI_REVIEW_WORKFLOW_REL]),
+            ("dogfood workflow", (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")),
+        ):
+            with self.subTest(workflow=label):
+                job_text = self.job_block(text)
+                job_env = self.mapping_under(job_text, "    ", "env")
+                self.assertEqual(
+                    '"0"',
+                    job_env.get("CLAUDE_CODE_AUTO_MODE_SERVER"),
+                    f"{label} job env must set CLAUDE_CODE_AUTO_MODE_SERVER: \"0\" for GLM client-side checks",
+                )
+                self.assertEqual(
+                    "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}",
+                    job_env.get("CLAUDE_CODE_AUTO_MODE_MODEL"),
+                )
+
+                step_text = "\n".join(self.review_step_lines(text))
+                with_block = self.mapping_under(step_text, "        ", "with")
+                self.assertEqual(f'"{DEFAULT_REVIEW_MAX_TURNS}"', with_block.get("review_max_turns"))
+                self.assertEqual("100", with_block.get("review_max_turns", "").strip('"'))
+                claude_args = with_block.get("claude_args", "")
+                self.assertIn("--permission-mode auto", claude_args)
+                for forbidden_mode in ("bypassPermissions", "acceptEdits", "--dangerously-skip-permissions", "dontAsk"):
+                    self.assertNotIn(forbidden_mode, claude_args)
+                for block in self.step_blocks(job_text):
+                    if "        env:" in block:
+                        self.assertNotIn("CLAUDE_CODE_AUTO_MODE_SERVER", "\n".join(block))
+
+    def test_ai_review_workflow_fast_review_model_supports_repository_variable_override(self) -> None:
+        expected = "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}"
+        fast_keys = (
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+        )
+        rendered = self.files[AI_REVIEW_WORKFLOW_REL]
+        dogfood = (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")
+        self.assertEqual(rendered, dogfood, "dogfood claude-review.yml must match rendered asset")
+        for label, text in (("rendered asset", rendered), ("dogfood workflow", dogfood)):
+            with self.subTest(workflow=label):
+                job_env = self.mapping_under(self.job_block(text), "    ", "env")
+                for key in fast_keys:
+                    self.assertEqual(expected, job_env.get(key), f"{label} {key}")
+                    self.assertNotIn("secrets.", job_env.get(key, ""))
+                self.assertEqual("observe", self.mapping_under(
+                    "\n".join(self.review_step_lines(text)), "        ", "with"
+                ).get("review_mode"))
+                perms = self.mapping_under(text, "", "permissions")
+                self.assertEqual(
+                    {"contents": "read", "pull-requests": "write", "issues": "write"},
+                    perms,
+                )
+        self.assertNotIn("__FAST_REVIEW_MODEL__", rendered)
+
+    def test_ai_review_workflow_label_bootstrap_and_subscription_entries(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+
+        label_step = self.step_by_id(text, "label")
+        label_text = "\n".join(label_step)
+        self.assertIn("if:", label_text)
+        label_if = next(line.strip() for line in label_step if line.strip().startswith("if:"))
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", label_if)
+        self.assertNotIn("secrets.", label_if)
+        label_env = self.mapping_under(label_text, "        ", "env")
+        self.assertEqual("${{ github.token }}", label_env.get("GH_TOKEN"))
+        self.assertEqual("claude-review:auto", label_env.get("SUBSCRIPTION_LABEL"))
+        label_script = self.step_run_script(label_step)
+        self.assertIn("gh label create", label_script)
+        self.assertIn('"$SUBSCRIPTION_LABEL"', label_script)
+        self.assertIn("--force", label_script)
+
+        verdict_step = self.step_by_id(text, "verdict")
+        verdict_if = next(line.strip() for line in verdict_step if line.strip().startswith("if:"))
+        self.assertIn("always()", verdict_if)
+        self.assertIn("env.ANTHROPIC_API_KEY != ''", verdict_if)
+        verdict_env = self.mapping_under("\n".join(verdict_step), "        ", "env")
+        self.assertEqual("${{ github.event.repository.default_branch }}", verdict_env.get("DEFAULT_BRANCH"))
+        self.assertEqual("${{ steps.review.outputs.review_verdict }}", verdict_env.get("REVIEW_VERDICT"))
+        doc_url = verdict_env.get("ACTION_DOC_URL", "").strip("'\"")
+        self.assertIn(f"https://github.com/{AI_REVIEW_ACTION_REPO}/blob/{AI_REVIEW_ACTION_SHA}/docs/code-review.md", doc_url)
+        verdict_script = self.step_run_script(verdict_step)
+        for entry in ("@claude review always", "@claude review stop", "claude-review:auto", "issue_comment", "$DEFAULT_BRANCH", "$ACTION_DOC_URL"):
+            self.assertIn(entry, verdict_script, entry)
+
+        for block in self.step_blocks(self.job_block(text)):
+            if not any(line.strip().startswith("run:") for line in block):
+                continue
+            script = self.step_run_script(block)
+            self.assertNotIn("${{", script)
+            self.assertNotIn("secrets.", script)
+            syntax = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-n"],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(0, syntax.returncode, syntax.stderr)
+
+        step_text = "\n".join(self.review_step_lines(text))
+        with_block = self.mapping_under(step_text, "        ", "with")
+        self.assertEqual('"claude-review:auto"', with_block.get("review_subscription_label"))
+        self.assertEqual("observe", with_block.get("review_mode"))
+
+    def test_ai_review_workflow_label_step_runs_after_same_repo_preflight_failure_repo_label_only_never_fork(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        self.assertEqual(text, (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8"))
+
+        label_step = self.step_by_id(text, "label")
+        label_text = "\n".join(label_step)
+        label_if = next(line.strip() for line in label_step if line.strip().startswith("if:"))
+        # Official GitHub Actions semantics: a bare custom `if` without a status check function
+        # still applies implicit `success()` and would skip after preflight exit 1.
+        self.assertEqual(
+            "if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}",
+            label_if,
+        )
+        self.assertNotIn("env.ANTHROPIC_API_KEY", label_if)
+        self.assertNotIn("secrets.", label_if)
+
+        label_env = self.mapping_under(label_text, "        ", "env")
+        self.assertEqual("${{ github.token }}", label_env.get("GH_TOKEN"))
+        self.assertEqual("claude-review:auto", label_env.get("SUBSCRIPTION_LABEL"))
+        label_script = self.step_run_script(label_step)
+        self.assertIn("gh label create \"$SUBSCRIPTION_LABEL\"", label_script)
+        self.assertIn('--repo "$GITHUB_REPOSITORY"', label_script)
+        self.assertIn("--force", label_script)
+        # Repository label only: never add the label to a PR/issue (explicit opt-in preserved).
+        for forbidden in (
+            "--add-label",
+            "gh pr edit",
+            "gh issue edit",
+            "gh api",
+            "addLabels",
+            "graphql",
+            "@claude",
+        ):
+            self.assertNotIn(forbidden, label_script, forbidden)
+
+        # Repository label must be ensured before the review action can try to use it.
+        blocks = self.step_blocks(self.job_block(text))
+        label_index = next(i for i, b in enumerate(blocks) if "        id: label" in b)
+        review_index = next(
+            i for i, b in enumerate(blocks) if f"uses: {PINNED_ACTION_REF}" in "\n".join(b)
+        )
+        self.assertLess(label_index, review_index)
+
+    def test_ai_review_workflow_runtime_error_fails_but_gate_skipped_exits_zero(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+
+        skipped_proc, skipped_summary = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "skipped",
+            "REVIEW_CONCLUSION": "",
+            "REVIEW_STEP_OUTCOME": "success",
+        })
+        self.assertEqual(0, skipped_proc.returncode, skipped_proc.stderr)
+        self.assertNotIn("::error", skipped_proc.stdout + skipped_proc.stderr)
+        self.assertIn("@claude review always", skipped_summary)
+
+        error_proc, error_summary = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "error",
+            "REVIEW_CONCLUSION": "failure",
+            "REVIEW_STEP_OUTCOME": "success",
+        })
+        self.assertNotEqual(0, error_proc.returncode, "runtime review error must not be reported as green job")
+        self.assertIn("::error", error_proc.stdout + error_proc.stderr)
+        self.assertIn("error", error_summary)
+
+        failed_step_proc, _ = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "",
+            "REVIEW_CONCLUSION": "",
+            "REVIEW_STEP_OUTCOME": "failure",
+        })
+        self.assertNotEqual(0, failed_step_proc.returncode)
+
+        pass_proc, _ = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "pass",
+            "REVIEW_CONCLUSION": "success",
+            "REVIEW_STEP_OUTCOME": "success",
+        })
+        self.assertEqual(0, pass_proc.returncode, pass_proc.stderr)
 
     def test_centralized_supply_chain_constants_and_mirror_seam(self) -> None:
         self.assertEqual("ACautomata/claude-code-action", AI_REVIEW_ACTION_REPO)
-        self.assertEqual("5aa19aabb3e03f3ab659ee933eb053ebf9514e33", AI_REVIEW_ACTION_SHA)
+        self.assertEqual("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", AI_REVIEW_ACTION_SHA)
+        self.assertEqual("3", AI_REVIEW_ASSET_VERSION)
+        self.assertIn(
+            "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md",
+            self.files[AI_REVIEW_WORKFLOW_REL],
+        )
         self.assertEqual("de0fac2e4500dabe0009e67214ff5f5447ce83dd", CHECKOUT_ACTION_SHA)
-        self.assertEqual("claude-fable-5-2", DEFAULT_REVIEW_MODEL)
+        self.assertEqual("glm-5.4[1m]", DEFAULT_REVIEW_MODEL)
 
         policy = BootstrapPolicy(GitFlowGuard(GitFlowRules(GitFlowConfigLoader().load())))
         master_files = policy.target_assets(self.catalog.target_files(), "master")

@@ -23,7 +23,7 @@ GITFLOW_GUARD_TEXT = """## Git Flow Core Guards (Sagittarius)
   - `hotfix/<major>.<minor>.<patch>` from `main` into `main`.
   - `support/<major>.x` from `main`.
 - Commits follow Conventional Commits: types `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`; optional lowercase scope; header <= 100 chars with no trailing period.
-- Pull requests: link an issue in the body (`Closes #N`, `Fixes #N`, or `Resolves #N`); squash-merge `feature`, `release`, and `hotfix` PRs. Never delete short-lived branches manually (`git push --delete`, `git branch -D`, or `--delete-branch`); issue lifecycle automation reclaims them after merge or close.
+- Pull requests: link an issue in the body (`Closes #N`, `Fixes #N`, or `Resolves #N`); squash-merge `feature`, `release`, and `hotfix` PRs. Never delete short-lived remote branches manually (`git push --delete`, a delete refspec such as `git push origin :<branch>`, or `--delete-branch`); issue lifecycle automation reclaims them after merge or close. After merge, local refs may be cleaned up with `git branch -D <branch>`; never delete local `main`/`develop`.
 - Isolated worktrees: local `worktree-*` or `worktree/*` branches may commit locally (never `main`/`develop`). Push to a compliant remote branch via `git push origin HEAD:refs/heads/feature/issue-<N>-<slug>` and open the PR from that remote branch."""
 
 

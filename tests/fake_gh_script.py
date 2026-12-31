@@ -20,6 +20,16 @@ from urllib.parse import parse_qs, unquote
 
 VALUE_FLAGS = ("-X", "--method", "--input", "-H", "--header", "--jq", "-q", "--repo", "-R")
 LEDGER_MARKER_PATTERN = re.compile(r"(<!--\s*claude-review-ledger:v1:)([A-Za-z0-9_-]+={0,2})(\s*-->)")
+PR_VIEW_JSON_FIELDS = frozenset({
+    "additions", "assignees", "author", "autoMergeRequest", "baseRefName", "baseRefOid", "body",
+    "changedFiles", "closed", "closedAt", "closingIssuesReferences", "comments", "commits",
+    "createdAt", "deletions", "files", "fullDatabaseId", "headRefName", "headRefOid",
+    "headRepository", "headRepositoryOwner", "id", "isCrossRepository", "isDraft", "labels",
+    "latestReviews", "maintainerCanModify", "mergeCommit", "mergeStateStatus", "mergeable",
+    "mergedAt", "mergedBy", "milestone", "number", "potentialMergeCommit", "projectCards",
+    "projectItems", "reactionGroups", "reviewDecision", "reviewRequests", "reviews", "state",
+    "statusCheckRollup", "title", "updatedAt", "url",
+})
 
 
 class FakeGhCli:
@@ -564,7 +574,6 @@ class FakeGhCli:
             "reviews": [],
             "comments": [],
             "isCrossRepository": False,
-            "headRepositoryNameWithOwner": head_repo_full,
         }
         result: dict = {}
         for key in fields:
@@ -582,11 +591,43 @@ class FakeGhCli:
                 result[key] = pr.get(key, defaults.get(key))
         return result
 
+    def thread_level_fields(self, query: str) -> set[str]:
+        tokens = re.findall(r"[{}()]|[A-Za-z_][A-Za-z0-9_]*", query)
+        brace_depth = 0
+        paren_depth = 0
+        rt_depth: int | None = None
+        nodes_depth: int | None = None
+        fields: set[str] = set()
+        for tok in tokens:
+            if tok == "(":
+                paren_depth += 1
+            elif tok == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif tok == "{":
+                brace_depth += 1
+            elif tok == "}":
+                if nodes_depth is not None and brace_depth == nodes_depth:
+                    return fields
+                if rt_depth is not None and brace_depth == rt_depth:
+                    rt_depth = None
+                brace_depth = max(0, brace_depth - 1)
+            elif paren_depth == 0:
+                if nodes_depth is not None and brace_depth == nodes_depth:
+                    fields.add(tok)
+                elif tok == "nodes" and rt_depth is not None and brace_depth == rt_depth:
+                    nodes_depth = brace_depth + 1
+                elif tok == "reviewThreads" and rt_depth is None:
+                    rt_depth = brace_depth + 1
+        return fields
+
     def handle_graphql(self, method: str, fields: dict[str, str], stdin_text: str, jq: str | None) -> tuple[int, str, str]:
         if method != "POST" and not method == "GET":
             return 1, "", f"unsupported graphql method {method}"
         if self.doc.get("graphql_403"):
             return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
+        query = fields.get("query", "")
+        if query and "url" in self.thread_level_fields(query):
+            return 1, "", "gh: Field 'url' doesn't exist on type 'PullRequestReviewThread'\n"
         number_str = fields.get("number", "")
         pr = None
         if number_str.isdigit():
@@ -605,7 +646,6 @@ class FakeGhCli:
                 "id": str(t.get("id", f"thread-{idx + 1}")),
                 "isResolved": bool(t.get("isResolved", t.get("resolved", False))),
                 "isOutdated": bool(t.get("isOutdated", False)),
-                "url": str(t.get("url", "")),
                 "path": str(t.get("path", "")),
                 "comments": {
                     "nodes": [
@@ -875,6 +915,11 @@ class FakeGhCli:
             return 1, json.dumps([{"name": "git-flow", "bucket": "fail", "state": "FAILURE"}]), ""
 
         if sub == "view":
+            fields = self._json_fields(args) if "--json" in args else []
+            unknown = [f for f in fields if f not in PR_VIEW_JSON_FIELDS]
+            if unknown:
+                available = "\n".join(f"  {name}" for name in sorted(PR_VIEW_JSON_FIELDS))
+                return 1, "", f'Unknown JSON field: "{unknown[0]}"\nAvailable fields:\n{available}\n'
             if self.doc.get("pr_view_auth_401"):
                 return 1, "", "gh: Bad credentials token=super-secret-gh-token (HTTP 401)"
             if self.doc.get("pr_view_perm_403"):
@@ -886,7 +931,7 @@ class FakeGhCli:
             self.tick_pending_label_effects()
             self.wait_pr_view_barrier()
             if "--json" in args:
-                return self.emit_json(self.project_pr_fields(pr, self._json_fields(args)), None)
+                return self.emit_json(self.project_pr_fields(pr, fields), None)
             return self.emit_json(pr, None)
 
         if sub == "comment" and positionals and positionals[0].isdigit():
