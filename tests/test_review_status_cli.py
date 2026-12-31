@@ -31,7 +31,7 @@ from review.model import LoopStatus, PauseReason, ReviewLoop, ReviewStandardSnap
 from tests.test_init_end_to_end import E2ERepoSandbox, PLUGIN_ROOT
 
 BOT = "github-actions[bot]"
-ACTION_SHA = "5aa19aabb3e03f3ab659ee933eb053ebf9514e33"
+ACTION_SHA = "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
 
 
 class ReviewStatusSandbox:

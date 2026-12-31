@@ -30,7 +30,7 @@ EXPECTED_WORKFLOWS = {
     ".github/workflows/issue-branch-lifecycle.yml",
     AI_REVIEW_WORKFLOW_REL,
 }
-PINNED_ACTION_REF = "ACautomata/claude-code-action@5aa19aabb3e03f3ab659ee933eb053ebf9514e33"
+PINNED_ACTION_REF = "ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
 PINNED_CHECKOUT_REF = "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 EXPECTED_RUNNER_NAMES = {
     "flowrules.py",
@@ -242,6 +242,7 @@ class CiAssetTemplateTest(unittest.TestCase):
             text,
         )
         self.assertIn(f"sagittarius-ai-review-asset-version: {AI_REVIEW_ASSET_VERSION}", text)
+        self.assertTrue(text.startswith("# sagittarius-ai-review-asset-version: 3\n"), text.splitlines()[0])
 
     def test_ai_review_workflow_permissions_auth_inputs_and_readonly(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -581,7 +582,12 @@ class CiAssetTemplateTest(unittest.TestCase):
 
     def test_centralized_supply_chain_constants_and_mirror_seam(self) -> None:
         self.assertEqual("ACautomata/claude-code-action", AI_REVIEW_ACTION_REPO)
-        self.assertEqual("5aa19aabb3e03f3ab659ee933eb053ebf9514e33", AI_REVIEW_ACTION_SHA)
+        self.assertEqual("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", AI_REVIEW_ACTION_SHA)
+        self.assertEqual("3", AI_REVIEW_ASSET_VERSION)
+        self.assertIn(
+            "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md",
+            self.files[AI_REVIEW_WORKFLOW_REL],
+        )
         self.assertEqual("de0fac2e4500dabe0009e67214ff5f5447ce83dd", CHECKOUT_ACTION_SHA)
         self.assertEqual("glm-5.4[1m]", DEFAULT_REVIEW_MODEL)
 

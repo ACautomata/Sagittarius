@@ -145,7 +145,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "disabled: secret-missing",
             "docs/code-review.md",
             "SAGITTARIUS_REVIEW_MODEL",
-            "ACautomata/claude-code-action@5aa19aabb3e03f3ab659ee933eb053ebf9514e33",
+            "ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
             "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
             "feature/issue-*-init",
             "<!-- sagittarius-init -->",
@@ -160,7 +160,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "Secrets and variables",
         ):
             self.assertIn(phrase, self.text, phrase)
-        for banned in ("The exact 7 files", "no AI code review", "no `ANTHROPIC_API_KEY`", "claude-fable-5-2", "those steps skip cleanly and the job succeeds without calling the model"):
+        for banned in ("The exact 7 files", "no AI code review", "no `ANTHROPIC_API_KEY`", "claude-fable-5-2", "those steps skip cleanly and the job succeeds without calling the model", "5aa19aabb3e03f3ab659ee933eb053ebf9514e33", "v2.0.0"):
             self.assertNotIn(banned, self.text)
         init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
         setup_skill = (PLUGIN_ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
@@ -177,9 +177,10 @@ class ReadmeDocumentationTest(unittest.TestCase):
 
     def test_ai_review_docs_describe_opt_in_subscription_and_default_branch_command_path(self) -> None:
         init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
-        docs_url = "https://github.com/ACautomata/claude-code-action/blob/5aa19aabb3e03f3ab659ee933eb053ebf9514e33/docs/code-review.md"
+        docs_url = "https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md"
         for needle in (
             "glm-5.4[1m]",
+            "v2.0.2",
             "https://open.bigmodel.cn/api/anthropic",
             "SAGITTARIUS_ANTHROPIC_BASE_URL",
             "SAGITTARIUS_REVIEW_MODEL",
@@ -198,6 +199,9 @@ class ReadmeDocumentationTest(unittest.TestCase):
         ):
             self.assertIn(needle, init_skill, needle)
             self.assertIn(needle, self.text, needle)
+        for stale_ref in ("5aa19aabb3e03f3ab659ee933eb053ebf9514e33",):
+            self.assertNotIn(stale_ref, init_skill)
+            self.assertNotIn(stale_ref, self.text)
         for needle in ("显式", "opt-in", "首轮"):
             self.assertIn(needle, init_skill, needle)
         self.assertIn("review_mode: observe", init_skill)

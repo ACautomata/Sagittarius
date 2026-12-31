@@ -1,4 +1,4 @@
-# sagittarius-ai-review-asset-version: 2
+# sagittarius-ai-review-asset-version: 3
 name: claude-review
 
 on:
@@ -82,7 +82,7 @@ jobs:
       - name: Run read-only AI review
         id: review
         if: ${{ env.ANTHROPIC_API_KEY != '' }}
-        uses: ACautomata/claude-code-action@5aa19aabb3e03f3ab659ee933eb053ebf9514e33
+        uses: ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -103,7 +103,7 @@ jobs:
           REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
           REVIEW_STEP_OUTCOME: ${{ steps.review.outcome }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/5aa19aabb3e03f3ab659ee933eb053ebf9514e33/docs/code-review.md
+          ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md
         run: |
           verdict="${REVIEW_VERDICT:-unknown}"
           {
