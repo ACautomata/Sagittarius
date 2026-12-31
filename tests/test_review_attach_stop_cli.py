@@ -20,8 +20,9 @@ from pathlib import Path
 from unittest import mock
 
 from adapters.cli import main as cli_main
+from adapters.process import SubprocessRunner
 from adapters.review_cli import ReviewCli
-from adapters.review_github import GhReviewGateway
+from adapters.review_github import PR_VIEW_FIELDS, GhReviewGateway
 from adapters.review_store import FileLoopStateStore
 from adapters.secret_gate import FileSecretGateStore
 from bootstrap.model import (
@@ -348,6 +349,91 @@ class ReviewAttachCliTest(unittest.TestCase):
         self.assertEqual(before_head, sb.git("rev-parse", "HEAD"))
         self.assertEqual(settings_before, sb.sandbox.settings_sha256())
         self.assert_forbidden_gh_absent()
+
+    def test_fake_gh_pr_view_rejects_unknown_json_field_fail_closed(self) -> None:
+        sb = self.sb
+        pr = sb.create_pr(46)
+        before_state = sb.read_doc()
+
+        proc = subprocess.run(
+            [
+                "gh", "pr", "view", str(pr["number"]), "--repo", "acme/demo",
+                "--json", "number,headRepositoryNameWithOwner",
+            ],
+            cwd=str(sb.root),
+            env=sb.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertEqual("", proc.stdout)
+        self.assertIn('Unknown JSON field: "headRepositoryNameWithOwner"', proc.stderr)
+        self.assertEqual(before_state, sb.read_doc(), "unknown field rejection must not mutate fake gh state")
+        self.assertEqual([], sb.gh_write_calls())
+
+        self.assertNotIn("headRepositoryNameWithOwner", PR_VIEW_FIELDS.split(","))
+        ok_proc = subprocess.run(
+            [
+                "gh", "pr", "view", str(pr["number"]), "--repo", "acme/demo",
+                "--json", PR_VIEW_FIELDS,
+            ],
+            cwd=str(sb.root),
+            env=sb.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, ok_proc.returncode, ok_proc.stdout + ok_proc.stderr)
+        payload = json.loads(ok_proc.stdout)
+        self.assertNotIn("headRepositoryNameWithOwner", payload)
+        self.assertEqual("acme/demo", payload["headRepository"]["nameWithOwner"])
+        self.assertEqual("acme", payload["headRepositoryOwner"]["login"])
+
+    def test_attach_resolves_head_repo_from_nested_fields_and_preserves_fork_gate(self) -> None:
+        sb = self.sb
+        same_pr = sb.create_pr(47)
+        fork_pr = sb.create_pr(48, headRepositoryNameWithOwner="forker/demo")
+        doc = sb.read_doc()
+        same_entry = doc["pulls"][str(same_pr["number"])]
+        same_entry["headRepository"] = {"name": "demo", "nameWithOwner": "acme/demo"}
+        same_entry["headRepositoryOwner"] = {"login": "acme"}
+        same_entry.pop("headRepositoryNameWithOwner", None)
+        fork_entry = doc["pulls"][str(fork_pr["number"])]
+        fork_entry["headRepository"] = {"name": "demo", "nameWithOwner": "forker/demo"}
+        fork_entry["headRepositoryOwner"] = {"login": "forker"}
+        fork_entry.pop("headRepositoryNameWithOwner", None)
+        sb.write_doc(doc)
+
+        sb.git("switch", "-q", same_pr["headRefName"])
+        with mock.patch.dict(os.environ, sb.env, clear=True):
+            viewed = GhReviewGateway(SubprocessRunner(), cwd=sb.root).pull_request("acme/demo", str(same_pr["number"]))
+        self.assertEqual("acme/demo", viewed.head_repo)
+        self.assertFalse(viewed.is_cross_repository)
+
+        code, out, err = sb.run_cli("attach", [str(same_pr["number"]), "--session-id", "s-head-fields"])
+        self.assertEqual(0, code, out + err)
+        loop = sb.loop_for("s-head-fields", same_pr["number"])
+        assert loop is not None
+        self.assertEqual(LoopStatus.WATCHING, loop.status)
+        view_args = [
+            entry["args"] for entry in sb.gh_log() if entry["args"][:2] == ["pr", "view"]
+        ]
+        self.assertTrue(view_args)
+        for args in view_args:
+            requested = args[args.index("--json") + 1].split(",")
+            self.assertNotIn("headRepositoryNameWithOwner", requested)
+            self.assertIn("headRepository", requested)
+            self.assertIn("headRepositoryOwner", requested)
+
+        sb.git("switch", "-q", fork_pr["headRefName"])
+        sb.clear_log()
+        before_data = sb.data_tree()
+        before_refs = sb.git("show-ref")
+        code, out, err = sb.run_cli("attach", [str(fork_pr["number"]), "--session-id", "s-fork-fields"])
+        self.assertEqual(1, code, out + err)
+        self.assertIn("fork", (out + err).lower())
+        self.assert_zero_attach_side_effects(sb, before_data, before_refs)
 
     def assert_zero_attach_side_effects(self, sb: ReviewLoopControlSandbox, before_data: dict[str, bytes], before_refs: str) -> None:
         self.assertEqual([], sb.gh_write_calls(), f"expected zero gh writes, got {sb.gh_write_calls()}")

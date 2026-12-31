@@ -19,7 +19,9 @@ from unittest import mock
 
 from adapters.ci_assets import DEFAULT_REVIEW_MODEL, CiAssetCatalog
 from adapters.cli import main as cli_main
+from adapters.process import SubprocessRunner
 from adapters.review_cli import ReviewCli
+from adapters.review_github import THREADS_QUERY, GhReviewGateway
 from adapters.review_store import FileLoopStateStore
 from adapters.secret_gate import FileSecretGateStore
 from bootstrap.model import (
@@ -358,6 +360,100 @@ class ReviewStatusCliTest(unittest.TestCase):
         self.assertTrue(log)
         self.assertTrue(any(c["args"][:2] == ["api", "user"] for c in log), "identity must be verified via read-only gh api user")
         self.assert_readonly_gh(log)
+
+    def test_review_threads_query_has_no_thread_url_and_status_reads_human_threads(self) -> None:
+        sb = self.sb
+        comment_url_1 = "https://github.com/acme/demo/pull/78#discussion_r1001"
+        comment_url_2 = "https://github.com/acme/demo/pull/78#discussion_r1002"
+        threads = [
+            {
+                "id": "PRRT_1",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "src/login.py",
+                "comments": {
+                    "nodes": [
+                        {"author": {"login": "human-1"}, "body": "please explain login", "url": comment_url_1},
+                        {"author": {"login": BOT}, "body": "reply url", "url": "https://github.com/acme/demo/pull/78#discussion_r1003"},
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_2",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "src/auth.py",
+                "comments": {
+                    "nodes": [
+                        {"author": {"login": "human-2"}, "body": "why this token?", "url": comment_url_2},
+                    ]
+                },
+            },
+        ]
+        pr = sb.create_pr(78, review_threads=threads)
+
+        current_proc = subprocess.run(
+            [
+                "gh", "api", "graphql",
+                "-f", f"query={THREADS_QUERY}",
+                "-f", "owner=acme", "-f", "name=demo", "-F", f"number={pr['number']}",
+            ],
+            cwd=str(sb.root), env=sb.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, current_proc.returncode, current_proc.stderr)
+
+        legacy_query = (
+            "query($owner: String!, $name: String!, $number: Int!) { "
+            "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+            "reviewThreads(first: 100) { nodes { id isResolved path url comments(first: 50) { nodes { url } } } } } } }"
+        )
+        reject_proc = subprocess.run(
+            [
+                "gh", "api", "graphql",
+                "-f", f"query={legacy_query}",
+                "-f", "owner=acme", "-f", "name=demo", "-F", f"number={pr['number']}",
+            ],
+            cwd=str(sb.root), env=sb.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(1, reject_proc.returncode)
+        self.assertIn("Field 'url' doesn't exist on type 'PullRequestReviewThread'", reject_proc.stderr)
+
+        comment_only_query = (
+            "query($owner: String!, $name: String!, $number: Int!) { "
+            "repository(owner: $owner, name: $name) { pullRequest(number: $number) { "
+            "reviewThreads(first: 100) { nodes { id path comments(first: 50) { nodes { url } } } } } } }"
+        )
+        allow_proc = subprocess.run(
+            [
+                "gh", "api", "graphql",
+                "-f", f"query={comment_only_query}",
+                "-f", "owner=acme", "-f", "name=demo", "-F", f"number={pr['number']}",
+            ],
+            cwd=str(sb.root), env=sb.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, allow_proc.returncode, allow_proc.stderr)
+        raw_nodes = json.loads(allow_proc.stdout)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        self.assertNotIn("url", raw_nodes[0])
+        self.assertEqual(comment_url_1, raw_nodes[0]["comments"]["nodes"][0]["url"])
+
+        before_data = sb.data_tree()
+        before_refs = sb.git_refs_snapshot()
+        proc = sb.run_cli([str(pr["number"]), "--root", str(sb.root), "--session-id", "sess-threads"])
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        self.assertIn("人工", proc.stdout)
+        self.assertEqual(before_data, sb.data_tree(), "status with review threads must stay strictly read-only")
+        self.assertEqual(before_refs, sb.git_refs_snapshot())
+        self.assert_readonly_gh(sb.sandbox.read_gh_log())
+
+        with mock.patch.dict(os.environ, sb.env, clear=True):
+            parsed = GhReviewGateway(SubprocessRunner(), cwd=sb.root).review_threads("acme/demo", pr["number"])
+        self.assertEqual(2, len(parsed))
+        self.assertEqual("https://github.com/acme/demo/pull/78#discussion_r1001", parsed[0].url)
+        self.assertEqual("please explain login", parsed[0].body)
+        self.assertEqual("human-1", parsed[0].author)
+        self.assertEqual("https://github.com/acme/demo/pull/78#discussion_r1003", parsed[0].replies[0].url)
+        self.assertEqual("https://github.com/acme/demo/pull/78#discussion_r1002", parsed[1].url)
+        self.assertFalse(any(t.is_resolved for t in parsed))
 
     def test_converged_only_on_matching_current_head_and_separate_from_checks(self) -> None:
         sb = self.sb
