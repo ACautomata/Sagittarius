@@ -17,7 +17,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from adapters.ci_assets import CiAssetCatalog
+from adapters.ci_assets import DEFAULT_REVIEW_MODEL, CiAssetCatalog
 from adapters.cli import main as cli_main
 from adapters.review_cli import ReviewCli
 from adapters.review_store import FileLoopStateStore
@@ -142,7 +142,7 @@ class ReviewStatusSandbox:
             "updated_at": 1000.0,
             "standard_snapshot": ReviewStandardSnapshot(
                 ACTION_SHA,
-                "claude-fable-5-2",
+                DEFAULT_REVIEW_MODEL,
                 hashlib.sha256(b"rule v1").hexdigest(),
             ),
         }
@@ -338,7 +338,7 @@ class ReviewStatusCliTest(unittest.TestCase):
         self.assertIn("label", out)
         self.assertIn("存在", out)
         self.assertIn(ACTION_SHA, out)
-        self.assertIn("claude-fable-5-2", out)
+        self.assertIn(DEFAULT_REVIEW_MODEL, out)
         self.assertIn(hashlib.sha256(b"rule v1").hexdigest(), out)
         self.assertIn("无漂移", out)
         self.assertIn("git-flow", out)
@@ -528,7 +528,7 @@ class ReviewStatusCliTest(unittest.TestCase):
             pr,
             standard_snapshot=ReviewStandardSnapshot(
                 ACTION_SHA,
-                "claude-fable-5-2",
+                DEFAULT_REVIEW_MODEL,
                 hashlib.sha256(b"main-default-rules").hexdigest(),
             ),
         ))

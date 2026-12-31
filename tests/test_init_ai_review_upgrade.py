@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from adapters.ci_assets import CiAssetCatalog
+from adapters.ci_assets import AI_REVIEW_ASSET_VERSION, CiAssetCatalog
 from adapters.init_github import GhInitGateway
 from adapters.process import SubprocessRunner
 from adapters.secret_gate import FileSecretGateStore
@@ -399,6 +399,63 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             sandbox.clear_gh_log()
             again = self.run_cli(sandbox, ["--confirm-master"])
             self.assertEqual(0, again.returncode, again.stderr + again.stdout)
+            self.assert_no_github_writes(sandbox)
+
+    def test_deployed_v1_ai_review_workflow_upgrades_to_v2_and_reports_stale_default_branch_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            expected_ai = CiAssetCatalog().render_ai_review_workflow()
+            version_marker_line = expected_ai.splitlines()[0]
+            v1_ai = (
+                expected_ai
+                .replace(version_marker_line, "# sagittarius-ai-review-asset-version: 1")
+                .replace("glm-5.4[1m]", "claude-fable-5-2")
+            )
+            self.assertNotEqual(expected_ai, v1_ai)
+            self.assertIn("# sagittarius-ai-review-asset-version: 1", v1_ai)
+
+            self.seed_stock_git_flow(sandbox, ai_content=v1_ai, default_too=True)
+            state = sandbox.read_state()
+            state["secrets"] = ["ANTHROPIC_API_KEY"]
+            sandbox.write_state(state)
+            develop_before = sandbox.bare_rev("refs/heads/develop")
+            main_before = sandbox.bare_rev("refs/heads/main")
+
+            proc = self.run_cli(sandbox)
+            self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+            develop_blob = self.bare_show(sandbox, "develop", AI_REVIEW_WORKFLOW_REL)
+            self.assertIsNotNone(develop_blob)
+            assert develop_blob is not None
+            develop_text = develop_blob.decode("utf-8")
+            self.assertIn("# sagittarius-ai-review-asset-version: 2\n", develop_text)
+            self.assertEqual(AI_REVIEW_ASSET_VERSION, "2")
+            self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
+            self.assertEqual(v1_ai.encode("utf-8"), self.bare_show(sandbox, "main", AI_REVIEW_WORKFLOW_REL))
+            self.assertEqual(main_before, sandbox.bare_rev("refs/heads/main"))
+
+            develop_after = sandbox.bare_rev("refs/heads/develop")
+            changed = sandbox.git_at(sandbox.root, "diff", "--name-only", develop_before, develop_after).splitlines()
+            self.assertEqual([AI_REVIEW_WORKFLOW_REL], changed)
+            self.assertIn("资产已部署且最新", proc.stdout)
+            self.assertIn("已启用", proc.stdout)
+            self.assertIn("待回流默认分支", proc.stdout)
+            self.assertIn("@claude review always", proc.stdout)
+            self.assertIn("claude-review:auto", proc.stdout)
+
+            sandbox.clear_gh_log()
+            proc2 = self.run_cli(sandbox)
+            self.assertEqual(0, proc2.returncode, proc2.stderr + proc2.stdout)
+            self.assertIn("资产已部署且最新", proc2.stdout)
+            self.assertIn("待回流默认分支", proc2.stdout)
+            self.assert_no_github_writes(sandbox)
+            self.assertEqual(develop_after, sandbox.bare_rev("refs/heads/develop"))
+
+            sandbox.git_at(sandbox.root, "push", "origin", "origin/develop:refs/heads/main")
+            sandbox.clear_gh_log()
+            proc3 = self.run_cli(sandbox)
+            self.assertEqual(0, proc3.returncode, proc3.stderr + proc3.stdout)
+            self.assertIn("已启用", proc3.stdout)
+            self.assertNotIn("待回流默认分支", proc3.stdout)
             self.assert_no_github_writes(sandbox)
 
     def test_fake_gh_contents_supports_base64_body_and_per_ref_overrides(self) -> None:

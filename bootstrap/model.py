@@ -390,12 +390,15 @@ class InitSummary:
             if self.ai_review_secret_present:
                 ai_line = (
                     f"AI review readiness: {state_label}（{AI_REVIEW_WORKFLOW_REL}），已启用"
-                    "（ANTHROPIC_API_KEY secret 已存在；AI Reviewer 只读评审，本地修复由当前会话模型执行）"
+                    "（ANTHROPIC_API_KEY secret 已存在；AI Reviewer 只读评审，本地修复由当前会话模型执行；"
+                    "首轮评审不默认自动订阅后续 push，显式订阅可加 claude-review:auto label 或本地 review attach，"
+                    "退订用 review stop）"
                 )
             else:
                 ai_line = (
                     f"AI review readiness: {state_label}（{AI_REVIEW_WORKFLOW_REL}），但因缺 ANTHROPIC_API_KEY secret 而禁用"
-                    "（已在 CLAUDE_PLUGIN_DATA 写入按仓库禁用标记，远端跳过 AI 评审步骤、本地不启动评审循环。"
+                    "（已在 CLAUDE_PLUGIN_DATA 写入按仓库禁用标记，远端 workflow 输出 disabled: secret-missing "
+                    "annotation/summary/output 并以失败结束、不冒充评审通过，本地不启动评审循环。"
                     "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 自行配置 ANTHROPIC_API_KEY，"
                     "切勿在对话中粘贴 API key；配好 secret 后重跑 init 即可启用）"
                 )
@@ -403,7 +406,9 @@ class InitSummary:
         if self.ai_review_workflow_deployed and not self.ai_review_on_default_branch:
             lines.append(
                 f"默认分支提示: AI review workflow 已合入部署目标分支 {DEVELOP_BRANCH}，但尚未回流默认分支 {self.default_branch}；"
-                "issue_comment 命令工作流待回流默认分支后更完整生效（GitHub 只在默认分支执行 issue_comment 触发的 workflow）。"
+                "issue_comment 命令工作流（评论 @claude review always 订阅、@claude review stop 退订）只在默认分支执行 "
+                ".github/workflows/claude-review.yml，待回流默认分支后按当前版本生效；回流前可用 claude-review:auto label "
+                "或本地 review attach / review stop 显式管理订阅。"
             )
         return lines
 
