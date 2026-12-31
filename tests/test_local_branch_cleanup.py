@@ -65,6 +65,52 @@ class LocalBranchCleanupHookTest(unittest.TestCase):
                 specific = self.assert_denied(self.sandbox.run_hook(command, repo))
                 self.assertIn("GF301", specific["permissionDecisionReason"])
 
+    def test_local_protected_branch_abbreviated_delete_denied(self) -> None:
+        repo = self.sandbox.make_repo("local-protected-abbrev", "feature/issue-42-login")
+        for command in (
+            "git branch --d main",
+            "git branch --de main",
+            "git branch --del develop",
+            "git branch --dele develop",
+            "git branch main --de",
+            "git branch --de -f main",
+        ):
+            with self.subTest(command=command):
+                specific = self.assert_denied(self.sandbox.run_hook(command, repo))
+                self.assertIn("GF301", specific["permissionDecisionReason"])
+
+    def test_local_non_protected_abbreviated_delete_allowed(self) -> None:
+        repo = self.sandbox.make_repo("local-abbrev-cleanup", "feature/issue-42-login")
+        for command in (
+            "git branch --de feature/old-topic",
+            "git branch --del release/1.0.0",
+            "git branch --de hotfix/1.0.1",
+            "git branch --de random-topic",
+            "git branch --del legacy-cleanup",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.sandbox.run_hook(command, repo))
+
+    def test_branch_double_dash_and_delete_merged_not_treated_as_delete(self) -> None:
+        repo = self.sandbox.make_repo("double-dash", "feature/issue-42-login")
+        for command in (
+            "git branch -- main",
+            "git branch -- develop",
+            "git branch --delete-merged main",
+            "git branch -D -- feature/old-topic",
+            "git branch --de -- feature/old-topic",
+        ):
+            with self.subTest(allowed=command):
+                self.assert_allowed(self.sandbox.run_hook(command, repo))
+        for command in (
+            "git branch --delete -- main",
+            "git branch --de -- develop",
+            "git branch -D -- main",
+        ):
+            with self.subTest(denied=command):
+                specific = self.assert_denied(self.sandbox.run_hook(command, repo))
+                self.assertIn("GF301", specific["permissionDecisionReason"])
+
     def test_remote_and_pr_merge_branch_delete_still_denied(self) -> None:
         repo = self.sandbox.make_repo("remote-delete", "feature/issue-42-login")
         for command in (
