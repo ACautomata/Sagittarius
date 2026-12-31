@@ -458,7 +458,11 @@ class CiAssetTemplateTest(unittest.TestCase):
         for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"):
             self.assertEqual("${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}", job_env.get(key), key)
         for key in ("ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL"):
-            self.assertEqual('"glm-5.3-flash[1m]"', job_env.get(key), key)
+            self.assertEqual(
+                "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}",
+                job_env.get(key),
+                key,
+            )
         self.assertEqual('"3000000"', job_env.get("API_TIMEOUT_MS"))
         self.assertEqual('"1"', job_env.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"))
 
@@ -489,7 +493,10 @@ class CiAssetTemplateTest(unittest.TestCase):
                     job_env.get("CLAUDE_CODE_AUTO_MODE_SERVER"),
                     f"{label} job env must set CLAUDE_CODE_AUTO_MODE_SERVER: \"0\" for GLM client-side checks",
                 )
-                self.assertEqual('"glm-5.3-flash[1m]"', job_env.get("CLAUDE_CODE_AUTO_MODE_MODEL"))
+                self.assertEqual(
+                    "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}",
+                    job_env.get("CLAUDE_CODE_AUTO_MODE_MODEL"),
+                )
 
                 step_text = "\n".join(self.review_step_lines(text))
                 with_block = self.mapping_under(step_text, "        ", "with")
@@ -502,6 +509,32 @@ class CiAssetTemplateTest(unittest.TestCase):
                 for block in self.step_blocks(job_text):
                     if "        env:" in block:
                         self.assertNotIn("CLAUDE_CODE_AUTO_MODE_SERVER", "\n".join(block))
+
+    def test_ai_review_workflow_fast_review_model_supports_repository_variable_override(self) -> None:
+        expected = "${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}"
+        fast_keys = (
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+        )
+        rendered = self.files[AI_REVIEW_WORKFLOW_REL]
+        dogfood = (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")
+        self.assertEqual(rendered, dogfood, "dogfood claude-review.yml must match rendered asset")
+        for label, text in (("rendered asset", rendered), ("dogfood workflow", dogfood)):
+            with self.subTest(workflow=label):
+                job_env = self.mapping_under(self.job_block(text), "    ", "env")
+                for key in fast_keys:
+                    self.assertEqual(expected, job_env.get(key), f"{label} {key}")
+                    self.assertNotIn("secrets.", job_env.get(key, ""))
+                self.assertEqual("observe", self.mapping_under(
+                    "\n".join(self.review_step_lines(text)), "        ", "with"
+                ).get("review_mode"))
+                perms = self.mapping_under(text, "", "permissions")
+                self.assertEqual(
+                    {"contents": "read", "pull-requests": "write", "issues": "write"},
+                    perms,
+                )
+        self.assertNotIn("__FAST_REVIEW_MODEL__", rendered)
 
     def test_ai_review_workflow_label_bootstrap_and_subscription_entries(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]

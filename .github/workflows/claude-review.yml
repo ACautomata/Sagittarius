@@ -27,9 +27,9 @@ jobs:
       ANTHROPIC_MODEL: ${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}
       ANTHROPIC_DEFAULT_FABLE_MODEL: ${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}
-      ANTHROPIC_DEFAULT_SONNET_MODEL: "glm-5.3-flash[1m]"
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "glm-5.3-flash[1m]"
-      CLAUDE_CODE_AUTO_MODE_MODEL: "glm-5.3-flash[1m]"
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}
+      CLAUDE_CODE_AUTO_MODE_MODEL: ${{ vars.SAGITTARIUS_FAST_REVIEW_MODEL || 'glm-5.3-flash[1m]' }}
       # GLM gateway lacks server-side auto-mode safeguard verdicts; use the client-side classifier (permission checks stay on).
       CLAUDE_CODE_AUTO_MODE_SERVER: "0"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "512000"
