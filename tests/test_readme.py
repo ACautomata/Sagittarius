@@ -176,6 +176,29 @@ class ReadmeDocumentationTest(unittest.TestCase):
         self.assertIn("skipped: fork-refused", setup_skill)
         self.assertNotIn("远端评审步骤跳过", setup_skill)
 
+    def test_ai_review_client_side_auto_mode_classifier_docs(self) -> None:
+        for phrase in (
+            'CLAUDE_CODE_AUTO_MODE_SERVER: "0"',
+            "server-side safeguard",
+            "client-side",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+            "does not disable permission checks",
+            "--permission-mode auto",
+            'review_max_turns: "100"',
+        ):
+            self.assertIn(phrase, self.text, phrase)
+        init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
+        for phrase in (
+            'CLAUDE_CODE_AUTO_MODE_SERVER: "0"',
+            "server-side safeguard",
+            "客户端",
+            "CLAUDE_CODE_AUTO_MODE_MODEL",
+            "不是关闭权限检查",
+            "--permission-mode auto",
+            'review_max_turns: "100"',
+        ):
+            self.assertIn(phrase, init_skill, phrase)
+
     def test_ai_review_docs_describe_opt_in_subscription_and_default_branch_command_path(self) -> None:
         init_skill = (PLUGIN_ROOT / "skills" / "init" / "SKILL.md").read_text(encoding="utf-8")
         docs_url = "https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md"

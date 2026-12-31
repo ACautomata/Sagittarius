@@ -476,6 +476,33 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIn("vars.SAGITTARIUS_REVIEW_MODEL", claude_args)
         self.assertIn("glm-5.4[1m]", claude_args)
 
+    def test_ai_review_workflow_uses_client_side_auto_mode_classifier_for_glm(self) -> None:
+        for label, text in (
+            ("rendered asset", self.files[AI_REVIEW_WORKFLOW_REL]),
+            ("dogfood workflow", (ROOT / AI_REVIEW_WORKFLOW_REL).read_text(encoding="utf-8")),
+        ):
+            with self.subTest(workflow=label):
+                job_text = self.job_block(text)
+                job_env = self.mapping_under(job_text, "    ", "env")
+                self.assertEqual(
+                    '"0"',
+                    job_env.get("CLAUDE_CODE_AUTO_MODE_SERVER"),
+                    f"{label} job env must set CLAUDE_CODE_AUTO_MODE_SERVER: \"0\" for GLM client-side checks",
+                )
+                self.assertEqual('"glm-5.3-flash[1m]"', job_env.get("CLAUDE_CODE_AUTO_MODE_MODEL"))
+
+                step_text = "\n".join(self.review_step_lines(text))
+                with_block = self.mapping_under(step_text, "        ", "with")
+                self.assertEqual(f'"{DEFAULT_REVIEW_MAX_TURNS}"', with_block.get("review_max_turns"))
+                self.assertEqual("100", with_block.get("review_max_turns", "").strip('"'))
+                claude_args = with_block.get("claude_args", "")
+                self.assertIn("--permission-mode auto", claude_args)
+                for forbidden_mode in ("bypassPermissions", "acceptEdits", "--dangerously-skip-permissions", "dontAsk"):
+                    self.assertNotIn(forbidden_mode, claude_args)
+                for block in self.step_blocks(job_text):
+                    if "        env:" in block:
+                        self.assertNotIn("CLAUDE_CODE_AUTO_MODE_SERVER", "\n".join(block))
+
     def test_ai_review_workflow_label_bootstrap_and_subscription_entries(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
 
