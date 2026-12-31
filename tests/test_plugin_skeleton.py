@@ -55,6 +55,15 @@ class PluginSkeletonTest(unittest.TestCase):
         hooks = self.load_json("hooks/hooks.json")
         self.assertIsInstance(hooks.get("hooks"), dict)
 
+    def test_manifest_does_not_redeclare_standard_hooks_file(self) -> None:
+        manifest = self.load_json(".claude-plugin/plugin.json")
+        entries = manifest.get("hooks", [])
+        if isinstance(entries, str):
+            entries = [entries]
+        standard = (PLUGIN_ROOT / "hooks" / "hooks.json").resolve()
+        for entry in entries:
+            self.assertNotEqual(standard, (PLUGIN_ROOT / entry).resolve())
+
     def test_five_single_word_skills_have_descriptions_and_invocation_flags(self) -> None:
         command_skills = ("init", "lint", "doctor", "sync")
         for name in (*command_skills, "gitflow"):
