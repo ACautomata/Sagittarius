@@ -5,6 +5,5 @@
   "author": {
     "name": "ACautomata"
   },
-  "license": "GPL-3.0",
-  "hooks": "./hooks/hooks.json"
+  "license": "GPL-3.0"
 }
