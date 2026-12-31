@@ -447,6 +447,11 @@ class GitFlowRules:
             ]
         return []
 
+    def check_local_deletion(self, branch: str) -> list[GitFlowViolation]:
+        if not self.is_protected(branch):
+            return []
+        return self.check_deletion(branch)
+
     def commit_pattern_hint(self) -> str:
         return (
             f"<type>(<scope>): <description> (types: {', '.join(self.config.commit_types)}; "

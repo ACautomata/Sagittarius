@@ -112,6 +112,9 @@ class GitFlowLint:
     def check_deletion(self, branch: str) -> GitFlowReport:
         return GitFlowReport(violations=self.rules.check_deletion(branch))
 
+    def check_local_deletion(self, branch: str) -> GitFlowReport:
+        return GitFlowReport(violations=self.rules.check_local_deletion(branch))
+
     def check_message(self, message: str) -> GitFlowReport:
         return GitFlowReport(violations=self.rules.check_message(message))
 

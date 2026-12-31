@@ -532,9 +532,8 @@ class GitArgvParser:
                 ):
                     deleting = True
                 continue
-            if deleting:
-                targets.append(arg)
-        return targets
+            targets.append(arg)
+        return targets if deleting else []
 
     def gh_invocation(self, argv: list[str], cwd: Path) -> GhInvocation | None:
         if "--help" in argv or "-h" in argv:

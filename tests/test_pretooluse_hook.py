@@ -557,7 +557,8 @@ class PreToolUsePushGateTest(unittest.TestCase):
     def test_branch_deletion_rules(self) -> None:
         repo = self.sandbox.make_repo("branch-delete", "feature/branch-del")
         self.assert_denied(self.sandbox.run_hook("git branch -D main", repo))
-        self.assert_denied(self.sandbox.run_hook("git branch -d feature/old-topic", repo))
+        self.assert_allowed(self.sandbox.run_hook("git branch -d feature/old-topic", repo))
+        self.assert_allowed(self.sandbox.run_hook("git branch -D feature/old-topic", repo))
         self.assert_allowed(self.sandbox.run_hook("git branch --list", repo))
         self.assert_denied(self.sandbox.run_hook("git branch new-branch-name", repo))
         self.assert_allowed(self.sandbox.run_hook("git branch feature/new-branch-name", repo))
