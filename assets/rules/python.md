@@ -8,13 +8,20 @@ paths:
 
 Applies to all `*.py` files.
 
-## 1. No Free Functions Except `main`
+## 1. No Free Functions Except `main` and Host Entries
 
 * Do not implement business or domain logic as module-level free functions. Encapsulate it in object methods.
-* Module-level `def` is allowed only for `main` and the minimal `if __name__ == "__main__":` entry-point glue.
+* Module-level `def` is allowed for `main` and the minimal `if __name__ == "__main__":` entry-point glue.
 * Exemptions: `@dataclass`, `NamedTuple`, `enum.Enum`, `typing.Protocol`, `abc.ABC`, type aliases, and module-level constants.
 
-**Why:** Free functions scatter state and behavior, reducing cohesion, testability, and reuse.
+**Host entry (宿主入口).** A module-level `def` other than `main` is also allowed when it is directly decorated by a decorator from an external source, judged by the same source rule as Rule 2:
+
+* an import alias that resolves to a full dotted name whose module is outside this project's module index (for example `from langchain_core.tools import tool` followed by `@tool`), including the call form `@tool()` and the module-qualified form `@fastmcp.tool()`;
+* an attribute on a host object created by a single-hop module-level assignment `name = <call expression>` whose constructor resolves to an external source (for example `mcp = FastMCP(...)` followed by `@mcp.tool()`). Only a single hop within the same module counts.
+
+Decorators from project-local code, unresolved names, and multi-hop or cross-file assignments are not host entries: they fail closed and still violate Rule 1.
+
+**Why:** Free functions scatter state and behavior, reducing cohesion, testability, and reuse. Frameworks register module-level handlers through their own decorators; permitting externally sourced decorators keeps framework integration out of a framework allowlist.
 
 ## 2. No Implementation Inheritance — Use Interfaces, Host Interfaces, and Composition
 

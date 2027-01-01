@@ -79,6 +79,154 @@ class PythonRulesModelTest(unittest.TestCase):
         self.assertIn("PY101", self.codes("handler = lambda x: x\n"))
         self.assertIn("PY101", self.codes("handler: object = lambda x: x\n"))
 
+    def test_rule1_external_decorator_host_entry_allowed(self) -> None:
+        sources = {
+            "langchain_tool": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "def search(query: str) -> str:\n"
+                "    return query\n"
+            ),
+            "aliased_tool": (
+                "from langchain_core.tools import tool as external_tool\n"
+                "@external_tool\n"
+                "def search(query: str) -> str:\n"
+                "    return query\n"
+            ),
+            "called_tool": (
+                "from langchain_core.tools import tool\n"
+                "@tool()\n"
+                "def search(query: str) -> str:\n"
+                "    return query\n"
+            ),
+            "module_qualified_tool": (
+                "import fastmcp\n"
+                "@fastmcp.tool()\n"
+                "def ping() -> int:\n"
+                "    return 1\n"
+            ),
+            "async_tool": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "async def search(query: str) -> str:\n"
+                "    return query\n"
+            ),
+        }
+        for label, src in sources.items():
+            with self.subTest(label):
+                self.assertNotIn("PY101", self.codes(src))
+
+    def test_rule1_host_object_decorator_single_hop_allowed(self) -> None:
+        sources = {
+            "from_import": (
+                "from fastmcp import FastMCP\n"
+                "mcp = FastMCP('server')\n"
+                "@mcp.tool()\n"
+                "def ping() -> int:\n"
+                "    return 1\n"
+            ),
+            "annotated_module_call": (
+                "import fastmcp\n"
+                "mcp: fastmcp.FastMCP = fastmcp.FastMCP('server')\n"
+                "@mcp.tool()\n"
+                "def ping() -> int:\n"
+                "    return 1\n"
+            ),
+            "bare_attribute": (
+                "from fastmcp import FastMCP\n"
+                "mcp = FastMCP('server')\n"
+                "@mcp.tool\n"
+                "def ping() -> int:\n"
+                "    return 1\n"
+            ),
+        }
+        for label, src in sources.items():
+            with self.subTest(label):
+                self.assertNotIn("PY101", self.codes(src))
+
+    def test_rule1_local_and_untraceable_decorators_still_rejected(self) -> None:
+        local_same_module = (
+            "def register(fn):\n"
+            "    return fn\n"
+            "@register\n"
+            "def handler() -> int:\n"
+            "    return 1\n"
+        )
+        self.assertIn("PY101", self.codes(local_same_module))
+        untraceable = "@server.tool()\ndef ping() -> int:\n    return 1\n"
+        self.assertIn("PY101", self.codes(untraceable))
+        multi_hop = (
+            "from fastmcp import FastMCP\n"
+            "mcp = FastMCP('server')\n"
+            "alias = mcp\n"
+            "@alias.tool()\n"
+            "def ping() -> int:\n"
+            "    return 1\n"
+        )
+        self.assertIn("PY101", self.codes(multi_hop))
+        local_host = (
+            "class FakeMcp:\n"
+            "    def tool(self):\n"
+            "        return lambda fn: fn\n"
+            "mcp = FakeMcp()\n"
+            "@mcp.tool()\n"
+            "def ping() -> int:\n"
+            "    return 1\n"
+        )
+        self.assertIn("PY101", self.codes(local_host))
+
+    def test_rule1_cross_file_and_project_decorators_rejected(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        project_decorator = {
+            "pkg/decorators.py": "def register(fn):\n    return fn\n",
+            "pkg/handlers.py": (
+                "from pkg.decorators import register\n"
+                "@register\n"
+                "def handle() -> int:\n"
+                "    return 1\n"
+            ),
+        }
+        violations = rules.check_sources(
+            {"pkg/handlers.py": project_decorator["pkg/handlers.py"]},
+            project_decorator,
+            ["pkg/handlers.py"],
+        )
+        self.assertEqual(["PY101"], [v.code for v in violations])
+        cross_file_assignment = {
+            "pkg/server.py": "from fastmcp import FastMCP\nmcp = FastMCP('server')\n",
+            "pkg/handlers.py": (
+                "from pkg.server import mcp\n"
+                "@mcp.tool()\n"
+                "def ping() -> int:\n"
+                "    return 1\n"
+            ),
+        }
+        violations = rules.check_sources(
+            {"pkg/handlers.py": cross_file_assignment["pkg/handlers.py"]},
+            cross_file_assignment,
+            ["pkg/handlers.py"],
+        )
+        self.assertEqual(["PY101"], [v.code for v in violations])
+
+    def test_rule1_main_and_methods_ignore_decorator_source(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        src = (
+            "from pkg.decorators import register\n"
+            "@register\n"
+            "def main() -> int:\n"
+            "    return 0\n"
+            "class Worker:\n"
+            "    @register\n"
+            "    def run(self) -> int:\n"
+            "        return 1\n"
+        )
+        sources = {
+            "pkg/decorators.py": "def register(fn):\n    return fn\n",
+            "pkg/mod.py": src,
+        }
+        violations = rules.check_sources({"pkg/mod.py": src}, sources, ["pkg/mod.py"])
+        self.assertEqual([], violations)
+
     def test_rule2_concrete_inheritance_rejected(self) -> None:
         self.assertIn("PY201", self.codes("class Base:\n    pass\nclass Child(Base):\n    pass\n"))
 

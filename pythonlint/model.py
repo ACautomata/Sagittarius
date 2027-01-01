@@ -2,7 +2,8 @@
 
 Rule codes:
     PY000  syntax error
-    PY101  module-level free function (other than `main`) or module-level lambda assignment
+    PY101  module-level free function (other than `main` or an external-source host entry)
+           or module-level lambda assignment
     PY201  implementation inheritance outside interfaces / exceptions / data bases / external host bases
     PY301  non-exempt class owns more than max_instance_attributes instance attributes
     PY302  unstructured dict bag stored on self.context/state/data/options
@@ -140,6 +141,7 @@ class ModuleInfo:
     path: str
     tree: ast.Module
     aliases: dict[str, str]
+    host_object_constructors: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def build(cls, path: str, source: str) -> ModuleInfo:
@@ -169,7 +171,30 @@ class ModuleInfo:
                 for alias in node.names:
                     if alias.name != "*":
                         aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-        return cls(path=path, tree=tree, aliases=aliases)
+        module = cls(path=path, tree=tree, aliases=aliases)
+        module.host_object_constructors = module.find_host_object_constructors()
+        return module
+
+    def find_host_object_constructors(self) -> dict[str, str]:
+        """Single-hop module-level `name = <call>` bindings and their constructors."""
+        constructors: dict[str, str] = {}
+        for statement in self.tree.body:
+            if isinstance(statement, ast.Assign):
+                targets = list(statement.targets)
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+            else:
+                continue
+            value = statement.value
+            if not isinstance(value, ast.Call):
+                continue
+            constructor = self.resolve_imported(value.func)
+            if constructor is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constructors[target.id] = constructor
+        return constructors
 
     def resolve(self, node: ast.AST) -> str:
         if isinstance(node, ast.Name):
@@ -221,11 +246,13 @@ class ProjectIndex:
         """
         if "." not in canonical:
             return False
-        module_part = canonical.rsplit(".", 1)[0]
-        if module_part == "builtins" or module_part.startswith("builtins."):
+        if canonical == "builtins" or canonical.startswith("builtins."):
             return False
+        parts = canonical.split(".")
+        prefixes = {".".join(parts[:length]) for length in range(1, len(parts))}
         return not any(
-            name == module_part or name.endswith(f".{module_part}")
+            name == prefix or name.endswith(f".{prefix}")
+            for prefix in prefixes
             for name in self.module_dotted_names
         )
 
@@ -361,13 +388,35 @@ class ModuleChecker:
                 continue
             if node.name == "main":
                 continue
-            if not self.has_ancestor(node, (ast.ClassDef,)) and not self.has_ancestor(node, FUNCTION_NODES):
-                self.add(
-                    node,
-                    "PY101",
-                    f'module-level free function "{node.name}" is not allowed; '
-                    "encapsulate logic in object methods (only `main` is allowed)",
-                )
+            if self.has_ancestor(node, (ast.ClassDef,)) or self.has_ancestor(node, FUNCTION_NODES):
+                continue
+            if any(self.is_external_decorator(d) for d in node.decorator_list):
+                continue
+            self.add(
+                node,
+                "PY101",
+                f'module-level free function "{node.name}" is not allowed; '
+                "encapsulate logic in object methods (only `main` and external host "
+                "entries are allowed)",
+            )
+
+    def is_external_decorator(self, decorator: ast.expr) -> bool:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        canonical = self.module.resolve_imported(target)
+        if canonical is not None and self.index.is_external_source(canonical):
+            return True
+        return self.is_host_object_decorator(target)
+
+    def is_host_object_decorator(self, target: ast.expr) -> bool:
+        if not isinstance(target, ast.Attribute):
+            return False
+        root = target
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        constructor = self.module.host_object_constructors.get(root.id)
+        return constructor is not None and self.index.is_external_source(constructor)
 
     def check_imports(self) -> None:
         for node in ast.walk(self.module.tree):
