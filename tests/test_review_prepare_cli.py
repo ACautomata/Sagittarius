@@ -17,12 +17,19 @@ from pathlib import Path
 
 from adapters.review_cli import ReviewCli
 from adapters.review_format import ReviewReportFormatter
-from adapters.review_verify import LocalVerificationDeclarationParser, VerificationTailSummarizer
+from adapters.review_verify import (
+    EnvironmentVerificationPolicyLoader,
+    LocalVerificationDeclarationParser,
+    VerificationTailSummarizer,
+)
 from adapters.review_store import FileLoopStateStore
 from review.model import (
+    CommandExecutionRecord,
     LoopStatus,
     PauseReason,
+    ReviewFixPolicy,
     ReviewLoop,
+    ReviewUsageError,
     VerificationCommand,
     VerificationPlan,
     VerificationProcessResult,
@@ -1088,6 +1095,78 @@ class NativeVerificationDiscoveryTest(unittest.TestCase):
         self.assertEqual([("make", "test")], [c.argv for c in only_test.commands])
         self.assertNotIn(("make", "lint"), [c.argv for c in only_test.commands])
 
+    def test_makefile_prerequisites_aggregate_target_dedupes_covered_targets(self) -> None:
+        makefile = (
+            ".PHONY: test lint gitflow-selfcheck check typecheck\n"
+            "test:\n\t@echo t\n"
+            "lint:\n\t@echo l\n"
+            "gitflow-selfcheck:\n\t@echo g\n"
+            "check: lint gitflow-selfcheck test\n\t@echo c\n"
+            "typecheck:\n\t@echo tc\n"
+        )
+        inputs = self.parser.build_inputs(makefile=makefile)
+        self.assertIn(("check", ("lint", "gitflow-selfcheck", "test")), inputs.make_prerequisites)
+        plan = self.policy.discover(inputs)
+        self.assertEqual(
+            [("make", "check"), ("make", "typecheck")],
+            [c.argv for c in plan.commands],
+        )
+        no_typecheck = makefile.replace("typecheck:\n\t@echo tc\n", "")
+        plan_only = self.policy.discover(self.parser.build_inputs(makefile=no_typecheck))
+        self.assertEqual([("make", "check")], [c.argv for c in plan_only.commands])
+
+    def test_makefile_transitive_dependency_through_intermediate_target(self) -> None:
+        makefile = (
+            ".PHONY: test build check\n"
+            "test:\n\t@echo t\n"
+            "build: test\n\t@echo b\n"
+            "check: build\n\t@echo c\n"
+        )
+        plan = self.policy.discover(self.parser.build_inputs(makefile=makefile))
+        self.assertEqual([("make", "check")], [c.argv for c in plan.commands])
+
+    def test_makefile_dependency_cycle_keeps_all_selected_targets(self) -> None:
+        makefile = (
+            "test: check\n\t@echo t\n"
+            "check: test\n\t@echo c\n"
+        )
+        plan = self.policy.discover(self.parser.build_inputs(makefile=makefile))
+        self.assertEqual(
+            [("make", "test"), ("make", "check")],
+            [c.argv for c in plan.commands],
+        )
+        self.assertEqual(
+            ("test", "check"),
+            self.policy.selected_make_targets(("test", "check"), (("test", ("check",)), ("check", ("test",)))),
+        )
+
+    def test_makefile_prerequisites_parser_merges_rules_and_skips_noise_tokens(self) -> None:
+        makefile = (
+            "# comment: check\n"
+            "check: lint test # inline comment\n"
+            "check: lint build\n"
+            "\tcheck: never\n"
+            "var := value\n"
+            "pattern%: test\n"
+            "some: test $$(FOO) %.o .PHONY |\n"
+        )
+        prereqs = dict(self.parser.makefile_prerequisites(makefile))
+        self.assertEqual(("lint", "test", "build"), prereqs["check"])
+        self.assertNotIn("never", prereqs["check"])
+        self.assertEqual(("test",), prereqs["some"])
+        self.assertEqual(
+            ("check", "some"),
+            self.parser.makefile_targets(makefile),
+        )
+        self.assertEqual(
+            ("test", "check", "lint"),
+            self.policy.selected_make_targets(("test", "check", "lint")),
+        )
+        self.assertEqual(
+            ("check",),
+            self.policy.selected_make_targets(("test", "check", "lint"), (("check", ("lint", "test")),)),
+        )
+
     def test_pyproject_declared_tools_and_unittest_and_no_undeclared_tools(self) -> None:
         pyproject = (
             "[project]\nname = 'demo'\n"
@@ -1202,6 +1281,11 @@ class VerificationExecutorBudgetTest(unittest.TestCase):
         self.assertEqual(VerificationOutcomeKind.FAILED, kind)
         self.assertLess(len(process.calls), 3)
         self.assertTrue(any(r.timed_out for r in records))
+        exhausted = [r for r in records if r.budget_exhausted]
+        self.assertEqual(1, len(exhausted))
+        self.assertTrue(exhausted[0].timed_out)
+        self.assertEqual(124, exhausted[0].returncode)
+        self.assertEqual(("mypy", "."), exhausted[0].command.argv)
 
     def test_fail_fast_on_nonzero_exit_returns_failed_and_tail_summary(self) -> None:
         clock = FakeClock(100.0)
@@ -1220,6 +1304,123 @@ class VerificationExecutorBudgetTest(unittest.TestCase):
             VerificationCommand(("ruff", "check", "."), "pyproject.toml"),
             VerificationCommand(("mypy", "."), "pyproject.toml"),
         ))
+
+
+class EnvironmentVerificationPolicyLoaderTest(unittest.TestCase):
+    def test_missing_or_blank_env_uses_default_budgets(self) -> None:
+        for environ in (
+            {},
+            {
+                VerificationPolicy.PER_COMMAND_TIMEOUT_ENV: "   ",
+                VerificationPolicy.TOTAL_TIMEOUT_ENV: "",
+            },
+        ):
+            with self.subTest(environ=environ):
+                policy = EnvironmentVerificationPolicyLoader(environ).load()
+                self.assertEqual(180.0, policy.per_command_timeout_seconds)
+                self.assertEqual(600.0, policy.total_timeout_seconds)
+
+    def test_valid_env_overrides_budgets(self) -> None:
+        policy = EnvironmentVerificationPolicyLoader(
+            {
+                VerificationPolicy.PER_COMMAND_TIMEOUT_ENV: "900",
+                VerificationPolicy.TOTAL_TIMEOUT_ENV: " 2400.5 ",
+            }
+        ).load()
+        self.assertEqual(900.0, policy.per_command_timeout_seconds)
+        self.assertEqual(2400.5, policy.total_timeout_seconds)
+
+    def test_invalid_env_values_raise_usage_error_with_var_name_and_value(self) -> None:
+        for name in (
+            VerificationPolicy.PER_COMMAND_TIMEOUT_ENV,
+            VerificationPolicy.TOTAL_TIMEOUT_ENV,
+        ):
+            for raw in ("abc", "-5", "0", "nan", "inf"):
+                with self.subTest(name=name, raw=raw):
+                    with self.assertRaises(ReviewUsageError) as ctx:
+                        EnvironmentVerificationPolicyLoader({name: raw}).load()
+                    message = str(ctx.exception)
+                    self.assertIn(name, message)
+                    self.assertIn(raw, message)
+                    self.assertIn("正数秒", message)
+
+
+class VerificationTimeoutDiagnosticsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.policy = ReviewFixPolicy(
+            verification_rules=VerificationPolicy(
+                per_command_timeout_seconds=240.0,
+                total_timeout_seconds=900.0,
+            )
+        )
+
+    def test_single_command_timeout_reports_budget_env_vars_and_resume_hint(self) -> None:
+        record = CommandExecutionRecord(
+            command=VerificationCommand(("make", "test"), "Makefile"),
+            returncode=124,
+            tail_summary="[timeout after 240.0s]",
+            timed_out=True,
+        )
+        reason, failures, _notes = self.policy.evaluate_verification_outcome(
+            VerificationOutcomeKind.FAILED, (record,)
+        )
+        self.assertEqual(PauseReason.VERIFICATION_FAILED, reason)
+        text = "\n".join(failures)
+        self.assertIn("单命令超时", text)
+        self.assertIn("make test", text)
+        self.assertIn("124", text)
+        self.assertIn("240", text)
+        self.assertIn("SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS", text)
+        self.assertIn("SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS", text)
+        self.assertIn("900", text)
+        self.assertIn("review resume <PR> --root <worktree> --session-id <id>", text)
+        self.assertIn("回到 fixing", text)
+        self.assertIn("review verify", text)
+        self.assertIn("未提交现场原样保留", text)
+        self.assertNotIn("非零/超时失败", text)
+        self.assertNotIn("恢复前需显式处理干净", text)
+
+    def test_total_budget_exhausted_reports_total_budget_and_command_not_started(self) -> None:
+        record = CommandExecutionRecord(
+            command=VerificationCommand(("make", "lint"), "Makefile"),
+            returncode=124,
+            tail_summary="总验证超时预算已耗尽，该命令未启动（不提交不推送）",
+            timed_out=True,
+            budget_exhausted=True,
+        )
+        reason, failures, _notes = self.policy.evaluate_verification_outcome(
+            VerificationOutcomeKind.FAILED, (record,)
+        )
+        self.assertEqual(PauseReason.VERIFICATION_FAILED, reason)
+        text = "\n".join(failures)
+        self.assertIn("总验证超时预算", text)
+        self.assertIn("900", text)
+        self.assertIn("make lint", text)
+        self.assertIn("未启动", text)
+        self.assertIn("SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS", text)
+        self.assertIn("SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS", text)
+        self.assertIn("review resume <PR> --root <worktree> --session-id <id>", text)
+        self.assertIn("review verify", text)
+        self.assertNotIn("单命令超时", text)
+
+    def test_nonzero_command_failure_keeps_command_exit_tail_and_no_timeout_wording(self) -> None:
+        record = CommandExecutionRecord(
+            command=VerificationCommand(("make", "test"), "Makefile"),
+            returncode=7,
+            tail_summary="boom-tail-output",
+        )
+        reason, failures, _notes = self.policy.evaluate_verification_outcome(
+            VerificationOutcomeKind.FAILED, (record,)
+        )
+        self.assertEqual(PauseReason.VERIFICATION_FAILED, reason)
+        text = "\n".join(failures)
+        self.assertIn("make test", text)
+        self.assertIn("退出码=7", text)
+        self.assertIn("boom-tail-output", text)
+        self.assertIn("review resume <PR> --root <worktree> --session-id <id>", text)
+        self.assertIn("review verify", text)
+        self.assertIn("未提交现场原样保留", text)
+        self.assertNotIn("超时", text)
 
 
 class ReviewVerifyExecutionTest(unittest.TestCase):
@@ -1280,6 +1481,32 @@ class ReviewVerifyExecutionTest(unittest.TestCase):
         self.assertFalse((sb.root / "scripts").exists())
         self.assertEqual(settings_before, sb.ctl.sandbox.settings_sha256())
 
+    def test_invalid_budget_env_exits_2_without_traceback_for_prepare_verify_publish(self) -> None:
+        sb = self.sb
+        sb.setup_watching_pr(18)
+        loop_before = sb.loop_for("sess-1", 18)
+        assert loop_before is not None
+        for verb, extra, bad_env in (
+            ("prepare", ["18"], {VerificationPolicy.PER_COMMAND_TIMEOUT_ENV: "-1"}),
+            ("verify", ["18"], {VerificationPolicy.TOTAL_TIMEOUT_ENV: "nan"}),
+            (
+                "publish",
+                ["18", "--files", "src/handler.py", "--message", "fix: retry guard"],
+                {VerificationPolicy.PER_COMMAND_TIMEOUT_ENV: "abc"},
+            ),
+        ):
+            with self.subTest(verb=verb):
+                args = [*extra, "--root", str(sb.root), "--session-id", "sess-1"]
+                code, out, err = sb.run_cli(verb, args, env_extra=bad_env)
+                self.assertEqual(2, code, out + err)
+                self.assertIn(f"review {verb} 参数错误", err)
+                self.assertIn("SAGITTARIUS_VERIFY_", err)
+                self.assertNotIn("Traceback", out + err)
+                loop_after = sb.loop_for("sess-1", 18)
+                assert loop_after is not None
+                self.assertEqual(loop_before.to_dict(), loop_after.to_dict())
+        self.assertEqual([], sb.remote_mutations())
+
     def test_verify_failed_preserves_dirty_scene_reports_tail_and_resume_prompt(self) -> None:
         sb = self.sb
         makefile = (
@@ -1306,7 +1533,8 @@ class ReviewVerifyExecutionTest(unittest.TestCase):
         self.assertIn("退出码", out)
         self.assertIn("filler-149-", out)
         self.assertNotIn("filler-000-", out)
-        self.assertIn("现场有未提交改动，恢复前需显式处理干净并通过 resume 校验", out)
+        self.assertIn("未提交现场原样保留", out)
+        self.assertIn("paused(verification-failed) 可由显式 `review resume` 校验通过后回到 fixing", out)
         self.assertIn("verification-failed", out)
 
         self.assert_no_commit_or_push(sb, 18, head)

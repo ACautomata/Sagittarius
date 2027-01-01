@@ -1136,3 +1136,75 @@ class ReviewResumeEscalatedAndConvergedTest(unittest.TestCase):
             self.assertNotIn("--force", joined)
             self.assertNotIn("git push", joined)
         self.assertEqual(settings_before, sb.sandbox.settings_sha256())
+
+    def test_verification_failed_resume_returns_to_fixing_preserves_dirty_scene_zero_writes_then_verify_passes(self) -> None:
+        sb = self.ctl
+        pr = sb.create_pr(350)
+        head = pr["headRefOid"]
+        self.h.upsert_ledger(350, head, status="active", round_no=1)
+        self.h.seed_loop(pr, "sess-vf", pause_reason=PauseReason.VERIFICATION_FAILED)
+        makefile = self.h.root / "Makefile"
+        makefile.write_text(".PHONY: test\ntest:\n\t@echo verify-passed-after-resume\n", encoding="utf-8")
+        dirty = self.h.root / "dirty-fix.txt"
+        dirty.write_text("keep untouched\n", encoding="utf-8")
+        make_bytes = makefile.read_bytes()
+        dirty_bytes = dirty.read_bytes()
+        settings_before = sb.sandbox.settings_sha256()
+        sb.clear_log()
+
+        code, out, err = self.h.run_resume(350, "sess-vf")
+        self.assertEqual(0, code, out + err)
+        self.assertIn("review verify", out)
+        self.assertIn("保留未提交现场", out)
+        self.assertIn("paused(verification-failed) 显式 resume 回到 fixing", out)
+        self.assertNotIn("review wait", out)
+        loop_after = self.h.loop_for("sess-vf", 350)
+        assert loop_after is not None
+        self.assertEqual(LoopStatus.FIXING, loop_after.status)
+        self.assertIsNone(loop_after.pause_reason)
+        self.assertEqual("", loop_after.notified_pause_reason)
+        self.assertEqual([], self.h.gh_writes(), "verification-failed retry resume must perform zero remote writes")
+        self.assertEqual([], self.h.comments_sent())
+        self.assertEqual(make_bytes, makefile.read_bytes())
+        self.assertEqual(dirty_bytes, dirty.read_bytes())
+        self.assertEqual(settings_before, sb.sandbox.settings_sha256())
+        self.assertEqual("", sb.git("stash", "list"))
+
+        vcode, vout, verr = self.h.run_cli(
+            "verify", ["350", "--root", str(self.h.root), "--session-id", "sess-vf"]
+        )
+        self.assertEqual(0, vcode, vout + verr)
+        self.assertIn("verify-passed-after-resume", vout)
+        loop_final = self.h.loop_for("sess-vf", 350)
+        assert loop_final is not None
+        self.assertEqual(LoopStatus.FIXING, loop_final.status)
+        self.assertEqual("keep untouched\n", dirty.read_text(encoding="utf-8"))
+        self.assertEqual(make_bytes, makefile.read_bytes())
+
+    def test_other_paused_reasons_still_reject_dirty_workspace_on_resume(self) -> None:
+        for index, (number, pause_reason, session_id) in enumerate((
+            (351, PauseReason.NETWORK_ERROR, "sess-net-dirty"),
+            (352, PauseReason.HUMAN_REVIEW, "sess-human-dirty"),
+        )):
+            with self.subTest(pause_reason=pause_reason):
+                sb = self.ctl
+                pr = sb.create_pr(number)
+                head = pr["headRefOid"]
+                self.h.upsert_ledger(number, head, status="active", round_no=1)
+                loop = self.h.seed_loop(pr, session_id, pause_reason=pause_reason)
+                (self.h.root / f"dirty-{index}.txt").write_text("uncommitted\n", encoding="utf-8")
+                before_data = sb.data_tree()
+                before_refs = sb.git("show-ref")
+                sb.clear_log()
+
+                code, out, err = self.h.run_resume(number, session_id)
+                self.assertEqual(1, code, out + err)
+                self.assertIn("dirty-worktree", out + err)
+                self.assertIn("工作区不完全干净", out + err)
+                loop_after = self.h.loop_for(session_id, number)
+                assert loop_after is not None and loop is not None
+                self.assertEqual(loop.to_dict(), loop_after.to_dict())
+                self.assertEqual(PauseReason(pause_reason), loop_after.pause_reason)
+                self.assertEqual([], self.h.gh_writes())
+                self.assertEqual(before_data, sb.data_tree())
+                self.assertEqual(before_refs, sb.git("show-ref"))

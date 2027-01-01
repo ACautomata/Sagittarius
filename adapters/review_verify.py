@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,8 +12,44 @@ from pathlib import Path
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from review.model import VerificationInputs, VerificationProcessResult
+from review.model import ReviewUsageError, VerificationInputs, VerificationPolicy, VerificationProcessResult
 from adapters.redaction import SecretRedactor
+
+
+class EnvironmentVerificationPolicyLoader:
+    """Loads verification time budgets from environment variables with strict validation."""
+
+    def __init__(self, environ: Mapping[str, str] | None = None) -> None:
+        self.environ = os.environ if environ is None else environ
+
+    def load(self) -> VerificationPolicy:
+        return VerificationPolicy(
+            per_command_timeout_seconds=self._budget_seconds(
+                VerificationPolicy.PER_COMMAND_TIMEOUT_ENV,
+                VerificationPolicy.DEFAULT_PER_COMMAND_TIMEOUT_SECONDS,
+            ),
+            total_timeout_seconds=self._budget_seconds(
+                VerificationPolicy.TOTAL_TIMEOUT_ENV,
+                VerificationPolicy.DEFAULT_TOTAL_TIMEOUT_SECONDS,
+            ),
+        )
+
+    def _budget_seconds(self, name: str, default: float) -> float:
+        raw = self.environ.get(name)
+        if raw is None or not raw.strip():
+            return default
+        text = raw.strip()
+        try:
+            value = float(text)
+        except ValueError:
+            raise ReviewUsageError(
+                f"环境变量 {name} 的值 {raw!r} 不是数字；验证预算须为正数秒（有限且大于 0，例如 300）"
+            ) from None
+        if not math.isfinite(value) or value <= 0:
+            raise ReviewUsageError(
+                f"环境变量 {name} 的值 {raw!r} 非法；验证预算须为正数秒（有限且大于 0，例如 300）"
+            )
+        return value
 
 
 class VerificationTailSummarizer:
@@ -68,6 +105,7 @@ class LocalVerificationDeclarationParser:
             package_scripts=self.package_script_items(package_json),
             present_files=tuple(present_files),
             changed_paths=tuple(changed_paths),
+            make_prerequisites=self.makefile_prerequisites(makefile),
         )
 
     def makefile_targets(self, text: str | None) -> tuple[str, ...]:
@@ -86,6 +124,41 @@ class LocalVerificationDeclarationParser:
                 if token not in found:
                     found.append(token)
         return tuple(found)
+
+    def makefile_prerequisites(self, text: str | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """Parse rule-line prerequisites per Makefile target, merged in order without duplicates."""
+        if text is None:
+            return ()
+        merged: dict[str, list[str]] = {}
+        for raw_line in text.splitlines():
+            if raw_line.startswith("\t") or raw_line.lstrip().startswith("#"):
+                continue
+            match = self.MAKEFILE_TARGET_RE.match(raw_line)
+            if not match:
+                continue
+            rest = raw_line[match.end():]
+            comment_at = rest.find("#")
+            if comment_at >= 0:
+                rest = rest[:comment_at]
+            prerequisites = [
+                token
+                for token in rest.split()
+                if not (
+                    token.startswith(".")
+                    or "$" in token
+                    or "=" in token
+                    or "%" in token
+                    or "|" in token
+                )
+            ]
+            for token in match.group(1).split():
+                if token.startswith(".") or "%" in token or "$" in token:
+                    continue
+                bucket = merged.setdefault(token, [])
+                for prerequisite in prerequisites:
+                    if prerequisite not in bucket:
+                        bucket.append(prerequisite)
+        return tuple((target, tuple(deps)) for target, deps in merged.items())
 
     def pyproject_facts(self, text: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if not text:

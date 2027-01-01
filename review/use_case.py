@@ -958,6 +958,7 @@ class VerificationExecutor:
                         returncode=124,
                         tail_summary="总验证超时预算已耗尽，该命令未启动（不提交不推送）",
                         timed_out=True,
+                        budget_exhausted=True,
                     )
                 )
                 return tuple(records), VerificationOutcomeKind.FAILED
@@ -2614,6 +2615,43 @@ class ResumeReviewLoop:
         previous_head_sha = loop.head_sha
         previous_pause_reason = loop.pause_reason
         now = self.clock.now()
+        if (
+            loop.status == LoopStatus.PAUSED
+            and loop.pause_reason == PauseReason.VERIFICATION_FAILED
+        ):
+            if not loop.resume_to_fixing(now):
+                return ResumeReport(
+                    exit_code=1,
+                    repo=loop.repo,
+                    pr_number=loop.pr_number,
+                    pr_url=pr.url,
+                    head_sha=loop.head_sha,
+                    loop_status=loop.status.value,
+                    pause_reason=loop.pause_reason,
+                    worktree=str(root),
+                    session_id=loop.session_id,
+                    pre_write_rejected=True,
+                    failures=("模型 resume_to_fixing 守卫拒绝转换，未写入状态",),
+                )
+            self.store.save_batch((loop,))
+            return ResumeReport(
+                exit_code=0,
+                repo=loop.repo,
+                pr_number=loop.pr_number,
+                pr_url=pr.url,
+                head_sha=loop.head_sha,
+                loop_status=loop.status.value,
+                worktree=str(root),
+                session_id=loop.session_id,
+                resumed=True,
+                resumed_fixing=True,
+                previous_head_sha=previous_head_sha,
+                previous_pause_reason=previous_pause_reason,
+                notes=decision.notes
+                + (
+                    "已显式 resume 回到 fixing：保留未提交现场；调整环境变量预算或继续改码后重跑 review verify 命令",
+                ),
+            )
         label_present = pr.has_label(self.policy.subscription_label)
         always_sent = False
         label_fallback_used = False
