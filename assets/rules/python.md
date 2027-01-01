@@ -50,7 +50,7 @@ Applies to all `*.py` files.
 * Do not create generic helper, utility, support, common, miscellaneous, or convenience classes.
 * Do not create classes named `Helper`, `Utils`, `Utility`, `Common`, `Misc`, `Tools`, or equivalent variations.
 * Do not create module-private classes whose names begin with an underscore, such as `_Parser` or `_State`.
-* Do not create nested classes solely to hide implementation details.
+* A class nested directly inside another class body is allowed only as pure declarative metadata (a `Meta`/`Config`-style block, regardless of its name): its body may contain only field/assignment declarations, with no methods (`def`) and no base classes. A nested class that defines methods or inherits from a base class is forbidden; define it at module level. Classes defined inside functions or methods are always forbidden.
 * Do not extract code into a class merely to reduce method length or satisfy another structural rule.
 * Before introducing a class, its name must clearly answer: **What concept or architectural role does this object represent?**
 * If no precise modeling name exists, redesign the responsibility instead of creating a generic class.

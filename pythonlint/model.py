@@ -7,7 +7,7 @@ Rule codes:
     PY301  non-exempt class owns more than max_instance_attributes instance attributes
     PY302  unstructured dict bag stored on self.context/state/data/options
     PY401  helper/utility class names or leading-underscore private class names
-    PY402  nested classes (except direct Config/Meta) or classes inside functions
+    PY402  nested classes (except pure declarative metadata) or classes inside functions
     PY403  utility bags made only of @staticmethod/@classmethod methods
     PY501  package directory names containing underscores
     PY601  relative imports
@@ -51,7 +51,6 @@ BANNED_CLASS_SUFFIXES = (
     "Helper", "Helpers", "Util", "Utils", "Utility", "Utilities",
     "Support", "Common", "Misc", "Miscellaneous", "Tools",
 )
-ALLOWED_NESTED_NAMES = frozenset({"Config", "Meta"})
 BUILTIN_EXCEPTION_NAMES = frozenset(
     name
     for name, obj in vars(builtins).items()
@@ -381,6 +380,21 @@ class ModuleChecker:
             elif self.has_ancestor(node, SCOPE_NODES):
                 self.add(node, "PY603", "import inside a function, method or class body; move imports to module top level")
 
+    def is_declarative_metadata_class(self, cls: ast.ClassDef) -> bool:
+        if cls.bases:
+            return False
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Pass)):
+                continue
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            return False
+        return True
+
     def decorator_names(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> set[str]:
         names: set[str] = set()
         for dec in node.decorator_list:
@@ -404,8 +418,13 @@ class ModuleChecker:
             self.add(cls, "PY402", f'class "{name}" is defined inside a function/method; define it at module level')
         else:
             parent = self.parents.get(cls)
-            if isinstance(parent, ast.ClassDef) and name not in ALLOWED_NESTED_NAMES:
-                self.add(cls, "PY402", f'nested class "{name}" hides implementation details; define it at module level')
+            if isinstance(parent, ast.ClassDef) and not self.is_declarative_metadata_class(cls):
+                self.add(
+                    cls,
+                    "PY402",
+                    f'nested class "{name}" is not pure declarative metadata; only '
+                    "field/assignment declarations (no methods, no base classes) may be nested",
+                )
 
         methods = [n for n in cls.body if isinstance(n, DEF_NODES)]
         if methods and not cls.bases:

@@ -11,7 +11,8 @@
 #         (@dataclass, NamedTuple, TypedDict, Enum, exempt_attribute_bases are exempt).
 #   PY302 Rule 3: untyped `dict` assigned to self.context / self.state / self.data / self.options.
 #   PY401 Rule 4: class names starting with `_` or matching generic helper/utility names.
-#   PY402 Rule 4: nested classes (except direct Config/Meta) or classes inside functions.
+#   PY402 Rule 4: nested classes unless pure declarative metadata (field/assignment
+#         declarations only, no methods, no base classes), or classes inside functions.
 #   PY403 Rule 4: classes with only @staticmethod/@classmethod methods and no base class.
 #   PY501 Rule 5: package/directory path components containing `_`.
 #   PY601 Rule 6: relative imports (`from . import x`).
