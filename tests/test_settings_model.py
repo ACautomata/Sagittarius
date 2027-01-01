@@ -27,7 +27,7 @@ class SettingsRuleSetTest(unittest.TestCase):
 
     def test_bundled_rules_have_expected_counts_and_disjoint_whitelist(self) -> None:
         rules = self.load_rules()
-        self.assertEqual((7, 1, 13, 18), (
+        self.assertEqual((7, 1, 13, 20), (
             len(rules.soft_deny),
             len(rules.hard_deny),
             len(rules.permissions_deny),
@@ -73,7 +73,7 @@ class SettingsRuleSetTest(unittest.TestCase):
             self.assertNotIn("Python", by_title[title])
             self.assertNotIn("python-rules.toml", by_title[title])
             self.assertNotIn(".toml", by_title[title])
-        self.assertIn("configured framework", by_title["Class Shape"])
+        self.assertIn("external host interface", by_title["Class Shape"])
         self.assertIn("Makefile", by_title["Task Logic"])
         self.assertIn("make", by_title["Task Logic"])
         self.assertIn("CMake", by_title["Task Logic"])
@@ -96,7 +96,7 @@ class SettingsRuleSetTest(unittest.TestCase):
         rules = self.load_rules()
         self.assertEqual((FILE_WRITE_ROOTS_RULE,), rules.hard_deny)
         self.assertEqual(RETIRED_WORKTREE_RULE, rules.legacy_soft_deny[-1])
-        self.assertEqual(17, len(rules.legacy_soft_deny[:-1]))
+        self.assertEqual(19, len(rules.legacy_soft_deny[:-1]))
         for current in (rules.soft_deny, rules.hard_deny, rules.permissions_deny):
             self.assertNotIn(RETIRED_WORKTREE_RULE, current)
 
@@ -110,7 +110,7 @@ class SettingsRuleSetTest(unittest.TestCase):
                 legacy_soft_deny=rules.legacy_soft_deny,
             )
         for bad_legacy in (
-            rules.legacy_soft_deny[:17],
+            rules.legacy_soft_deny[:19],
             (*rules.legacy_soft_deny, "extra-legacy-rule"),
             (rules.legacy_soft_deny[1], *rules.legacy_soft_deny[1:]),
         ):
@@ -379,6 +379,54 @@ class SettingsRemoveAndCleanupModelTest(unittest.TestCase):
         self.assertIn("/sagittarius:sync", text)
         self.assertNotIn("autoMode.soft_deny: 已全部同步", text)
 
+    def test_superseded_depend_on_ports_and_class_shape_wording_is_cleaned(self) -> None:
+        rules = self.load_rules()
+        superseded = {
+            prefix: next(
+                rule
+                for rule in rules.legacy_soft_deny
+                if rule.startswith(prefix) and rule not in rules.soft_deny
+            )
+            for prefix in ("Depend on Ports:", "Class Shape:")
+        }
+        previous_soft = [
+            superseded.get(rule.split(":", 1)[0] + ":", rule) for rule in rules.soft_deny
+        ]
+        self.assertNotEqual(previous_soft, list(rules.soft_deny))
+        custom = "My custom rule: never remove me."
+        data = {
+            "autoMode": {
+                "soft_deny": [DEFAULTS_MARKER, *previous_soft, custom],
+                "hard_deny": [DEFAULTS_MARKER, *rules.hard_deny],
+            },
+            "permissions": {"deny": list(rules.permissions_deny)},
+        }
+
+        before = SettingsDocument(data, rules).diagnose()
+        self.assertEqual(2, before.soft_stale)
+        self.assertFalse(before.fully_synced)
+
+        doc = SettingsDocument(data, rules)
+        summary = doc.sync()
+        out = doc.to_mapping()
+        soft = out["autoMode"]["soft_deny"]
+        self.assertEqual(2, summary.legacy_removed)
+        self.assertEqual(
+            sorted(rules.soft_deny), sorted(rule for rule in soft if rule in rules.soft_deny)
+        )
+        self.assertEqual(7, sum(1 for rule in soft if rule in rules.soft_deny))
+        for stale in superseded.values():
+            self.assertNotIn(stale, soft)
+        self.assertIn(custom, soft)
+        self.assertTrue(SettingsDocument(out, rules).diagnose().fully_synced)
+
+        cleaned_doc = SettingsDocument(out, rules)
+        cleaned_doc.remove()
+        cleaned = cleaned_doc.to_mapping()
+        self.assertEqual([DEFAULTS_MARKER, custom], cleaned["autoMode"]["soft_deny"])
+        self.assertEqual([DEFAULTS_MARKER], cleaned["autoMode"]["hard_deny"])
+        self.assertEqual([], cleaned["permissions"]["deny"])
+
     def test_legacy_whitelist_removed_exactly_keeping_pstack_custom_and_prefix_near_match(self) -> None:
         pstack = (
             "Subagent Without Assigned Model: Spawning a subagent (Agent tool or pstack team worker) "
@@ -411,7 +459,7 @@ class SettingsRemoveAndCleanupModelTest(unittest.TestCase):
         soft = out["autoMode"]["soft_deny"]
         for legacy in rules.legacy_soft_deny:
             self.assertNotIn(legacy, soft)
-        self.assertEqual(18, summary.legacy_removed)
+        self.assertEqual(20, summary.legacy_removed)
         self.assertIn(pstack, soft)
         self.assertIn("My custom rule: never remove me.", soft)
         self.assertIn(prefix_near, soft)

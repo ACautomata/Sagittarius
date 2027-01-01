@@ -2,12 +2,13 @@
 
 Rule codes:
     PY000  syntax error
-    PY101  module-level free function (other than `main`) or module-level lambda assignment
-    PY201  implementation inheritance outside interfaces / exceptions / data bases / allowed bases
+    PY101  module-level free function (other than `main` or an external-source host entry)
+           or module-level lambda assignment
+    PY201  implementation inheritance outside interfaces / exceptions / data bases / external host bases
     PY301  non-exempt class owns more than max_instance_attributes instance attributes
     PY302  unstructured dict bag stored on self.context/state/data/options
     PY401  helper/utility class names or leading-underscore private class names
-    PY402  nested classes (except direct Config/Meta) or classes inside functions
+    PY402  nested classes (except pure declarative metadata) or classes inside functions
     PY403  utility bags made only of @staticmethod/@classmethod methods
     PY501  package directory names containing underscores
     PY601  relative imports
@@ -20,10 +21,10 @@ from __future__ import annotations
 import ast
 import builtins
 import fnmatch
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 TRY_NODES = (ast.Try, ast.TryStar)
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -51,20 +52,11 @@ BANNED_CLASS_SUFFIXES = (
     "Helper", "Helpers", "Util", "Utils", "Utility", "Utilities",
     "Support", "Common", "Misc", "Miscellaneous", "Tools",
 )
-ALLOWED_NESTED_NAMES = frozenset({"Config", "Meta"})
 BUILTIN_EXCEPTION_NAMES = frozenset(
     name
     for name, obj in vars(builtins).items()
     if isinstance(obj, type) and issubclass(obj, BaseException)
 ) | {"BaseException"}
-DEFAULT_ALLOWED_BASES = [
-    "torch.nn.Module",
-    "monai.transforms.Transform",
-    "diffusers.ModelMixin",
-    "unittest.TestCase",
-    "pydantic.BaseModel",
-]
-DEFAULT_EXEMPT_ATTRIBUTE_BASES = ["pydantic.BaseModel"]
 DEFAULT_EXCLUDED_DIRS = [
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
     "build", "dist", ".tox", ".nox", ".mypy_cache", ".pytest_cache",
@@ -94,10 +86,6 @@ class LintReport:
 @dataclass(frozen=True)
 class PythonRulesConfig:
     max_instance_attributes: int = 10
-    allowed_bases: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_BASES))
-    exempt_attribute_bases: list[str] = field(
-        default_factory=lambda: list(DEFAULT_EXEMPT_ATTRIBUTE_BASES)
-    )
     excluded_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_DIRS))
     exclude: list[str] = field(default_factory=list)
 
@@ -128,10 +116,6 @@ class PythonRulesConfig:
             raise ValueError("max_instance_attributes must be a positive integer")
         return cls(
             max_instance_attributes=raw_limit,
-            allowed_bases=cls.string_list(data, "allowed_bases", defaults.allowed_bases),
-            exempt_attribute_bases=cls.string_list(
-                data, "exempt_attribute_bases", defaults.exempt_attribute_bases
-            ),
             excluded_dirs=cls.string_list(data, "excluded_dirs", defaults.excluded_dirs),
             exclude=cls.string_list(data, "exclude", defaults.exclude),
         )
@@ -144,15 +128,13 @@ class PythonRulesConfig:
         parts = [part for part in rel_dir.replace("\\", "/").split("/") if part and part != "."]
         return any(part.startswith(".") or part in self.excluded_dirs for part in parts)
 
-    def matches_base(self, value: str, patterns: list[str]) -> bool:
-        return any(fnmatch.fnmatch(value, pattern) for pattern in patterns)
-
 
 @dataclass
 class ModuleInfo:
     path: str
     tree: ast.Module
     aliases: dict[str, str]
+    host_object_constructors: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def build(cls, path: str, source: str) -> ModuleInfo:
@@ -182,16 +164,65 @@ class ModuleInfo:
                 for alias in node.names:
                     if alias.name != "*":
                         aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-        return cls(path=path, tree=tree, aliases=aliases)
+        module = cls(path=path, tree=tree, aliases=aliases)
+        module.host_object_constructors = module.find_host_object_constructors()
+        return module
+
+    def find_host_object_constructors(self) -> dict[str, str]:
+        """Single-hop module-level `name = <call>` bindings and their constructors."""
+        constructors: dict[str, str] = {}
+        for statement in self.tree.body:
+            if isinstance(statement, ast.Assign):
+                targets = list(statement.targets)
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+            else:
+                continue
+            value = statement.value
+            if not isinstance(value, ast.Call):
+                continue
+            constructor = self.resolve_imported(value.func)
+            if constructor is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constructors[target.id] = constructor
+        return constructors
 
     def resolve(self, node: ast.AST) -> str:
+        return cast(str, self._walk_dotted(node, ast.unparse))
+
+    def resolve_imported(self, node: ast.AST) -> str | None:
+        """Canonical dotted name reached through import aliases, or None (fail closed)."""
+        return self._walk_dotted(node, lambda _node: None)
+
+    def _walk_dotted(
+        self, node: ast.AST, fallback: Callable[[ast.AST], str | None]
+    ) -> str | None:
+        """Walk Name/Attribute/Subscript alias chains, delegating other nodes to fallback."""
         if isinstance(node, ast.Name):
-            return self.aliases.get(node.id, node.id)
+            resolved = self.aliases.get(node.id)
+            return resolved if resolved is not None else fallback(node)
         if isinstance(node, ast.Attribute):
-            return f"{self.resolve(node.value)}.{node.attr}"
+            base = self._walk_dotted(node.value, fallback)
+            return None if base is None else f"{base}.{node.attr}"
         if isinstance(node, ast.Subscript):
-            return self.resolve(node.value)
-        return ast.unparse(node)
+            return self._walk_dotted(node.value, fallback)
+        return fallback(node)
+
+    def is_host_object_decorator(
+        self, target: ast.expr, is_external_source: Callable[[str], bool]
+    ) -> bool:
+        """Attribute on a host object whose constructor resolves to an external source."""
+        if not isinstance(target, ast.Attribute):
+            return False
+        root: ast.expr = target
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        constructor = self.host_object_constructors.get(root.id)
+        return constructor is not None and is_external_source(constructor)
 
     def module_dotted_name(self) -> str:
         dotted = self.path.replace("\\", "/").removesuffix(".py").replace("/", ".")
@@ -203,15 +234,36 @@ class ProjectIndex:
         self.modules: dict[str, ModuleInfo] = {}
         self.by_name: dict[str, list[tuple[str, ast.ClassDef]]] = {}
         self.by_module: dict[str, dict[str, ast.ClassDef]] = {}
+        self.module_name_suffixes: set[str] = set()
         self.interface_cache: dict[tuple[str, str], bool] = {}
         self.exception_cache: dict[tuple[str, str], bool] = {}
 
     def add_module(self, module: ModuleInfo) -> None:
         self.modules[module.path] = module
+        name_parts = module.module_dotted_name().split(".")
+        self.module_name_suffixes.update(
+            ".".join(name_parts[start:]) for start in range(len(name_parts))
+        )
         classes = {n.name: n for n in module.tree.body if isinstance(n, ast.ClassDef)}
         self.by_module[module.path] = classes
         for name, cls in classes.items():
             self.by_name.setdefault(name, []).append((module.path, cls))
+
+    def is_external_source(self, canonical: str) -> bool:
+        """True when the dotted name lives outside this project's module index.
+
+        Builtin names never count as a host interface, and names without a module
+        part cannot be attributed to an external package (fail closed).
+        """
+        if "." not in canonical:
+            return False
+        if canonical == "builtins" or canonical.startswith("builtins."):
+            return False
+        parts = canonical.split(".")
+        return not any(
+            ".".join(parts[:length]) in self.module_name_suffixes
+            for length in range(1, len(parts))
+        )
 
     def find_local_class(self, from_path: str, dotted: str) -> tuple[str, ast.ClassDef] | None:
         if "." not in dotted:
@@ -345,13 +397,24 @@ class ModuleChecker:
                 continue
             if node.name == "main":
                 continue
-            if not self.has_ancestor(node, (ast.ClassDef,)) and not self.has_ancestor(node, FUNCTION_NODES):
-                self.add(
-                    node,
-                    "PY101",
-                    f'module-level free function "{node.name}" is not allowed; '
-                    "encapsulate logic in object methods (only `main` is allowed)",
-                )
+            if self.has_ancestor(node, (ast.ClassDef,)) or self.has_ancestor(node, FUNCTION_NODES):
+                continue
+            if any(self.is_host_entry_decorator(d) for d in node.decorator_list):
+                continue
+            self.add(
+                node,
+                "PY101",
+                f'module-level free function "{node.name}" is not allowed; '
+                "encapsulate logic in object methods (only `main` and external host "
+                "entries are allowed)",
+            )
+
+    def is_host_entry_decorator(self, decorator: ast.expr) -> bool:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        canonical = self.module.resolve_imported(target)
+        if canonical is not None and self.index.is_external_source(canonical):
+            return True
+        return self.module.is_host_object_decorator(target, self.index.is_external_source)
 
     def check_imports(self) -> None:
         for node in ast.walk(self.module.tree):
@@ -363,6 +426,21 @@ class ModuleChecker:
                 self.add(node, "PY602", "import wrapped in a try/except block; install required packages explicitly")
             elif self.has_ancestor(node, SCOPE_NODES):
                 self.add(node, "PY603", "import inside a function, method or class body; move imports to module top level")
+
+    def is_declarative_metadata_class(self, cls: ast.ClassDef) -> bool:
+        if cls.bases:
+            return False
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Pass)):
+                continue
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            return False
+        return True
 
     def decorator_names(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> set[str]:
         names: set[str] = set()
@@ -387,8 +465,13 @@ class ModuleChecker:
             self.add(cls, "PY402", f'class "{name}" is defined inside a function/method; define it at module level')
         else:
             parent = self.parents.get(cls)
-            if isinstance(parent, ast.ClassDef) and name not in ALLOWED_NESTED_NAMES:
-                self.add(cls, "PY402", f'nested class "{name}" hides implementation details; define it at module level')
+            if isinstance(parent, ast.ClassDef) and not self.is_declarative_metadata_class(cls):
+                self.add(
+                    cls,
+                    "PY402",
+                    f'nested class "{name}" is not pure declarative metadata; only '
+                    "field/assignment declarations (no methods, no base classes) may be nested",
+                )
 
         methods = [n for n in cls.body if isinstance(n, DEF_NODES)]
         if methods and not cls.bases:
@@ -399,29 +482,35 @@ class ModuleChecker:
                     f'class "{name}" contains only static/class methods and models a utility bag, not an object',
                 )
 
-    def is_allowed_base(self, canonical: str, raw: str) -> bool:
+    def is_external_host_base(self, base_node: ast.AST) -> bool:
+        canonical = self.module.resolve_imported(base_node)
+        if canonical is None:
+            return False
+        return self.index.is_external_source(canonical)
+
+    def is_allowed_base(self, base_node: ast.AST, canonical: str, raw: str) -> bool:
         if self.index.is_interface_base(self.module.path, canonical, raw):
             return True
         if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
             return True
         if self.index.is_exception_type(self.module.path, canonical, raw):
             return True
-        return self.config.matches_base(canonical, self.config.allowed_bases)
+        return self.is_external_host_base(base_node)
 
     def check_inheritance(self, cls: ast.ClassDef) -> None:
         for base_node in cls.bases:
             canonical = self.module.resolve(base_node)
             raw = ast.unparse(base_node)
-            if not self.is_allowed_base(canonical, raw):
+            if not self.is_allowed_base(base_node, canonical, raw):
                 self.add(
                     cls,
                     "PY201",
                     f'class "{cls.name}" inherits implementation from "{raw}" ({canonical}); '
                     "use typing.Protocol or abc.ABC interfaces and composition, "
-                    "or configure framework-required bases in the Sagittarius python rules asset",
+                    "or inherit only from an external host interface",
                 )
 
-    def is_exempt_data_class(self, cls: ast.ClassDef) -> bool:
+    def is_attribute_limit_exempt(self, cls: ast.ClassDef) -> bool:
         for dec in self.decorator_names(cls):
             if dec in DATACLASS_DECORATOR_NAMES:
                 return True
@@ -430,7 +519,9 @@ class ModuleChecker:
             raw = ast.unparse(base_node)
             if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
                 return True
-            if self.config.matches_base(canonical, self.config.exempt_attribute_bases):
+            if self.index.is_interface_base(self.module.path, canonical, raw):
+                continue
+            if self.is_external_host_base(base_node):
                 return True
         return False
 
@@ -498,7 +589,7 @@ class ModuleChecker:
     def check_attributes(self, cls: ast.ClassDef) -> None:
         instance_attrs, bag_nodes = self.collect_instance_attrs(cls)
         limit = self.config.max_instance_attributes
-        if not self.is_exempt_data_class(cls) and len(instance_attrs) > limit:
+        if len(instance_attrs) > limit and not self.is_attribute_limit_exempt(cls):
             attrs_preview = ", ".join(sorted(instance_attrs))
             self.add(
                 cls,

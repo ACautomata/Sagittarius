@@ -32,12 +32,12 @@ disable-model-invocation: true
 
 ## 规则合并与清理语义（供解释结果）
 
-内置 `config/settings-rules.json` 四键不变（`soft_deny`、`hard_deny`、`permissions_deny`、`legacy_soft_deny`）；当前规则 7+1+13 条，legacy 白名单 18 条（原 17 条 soft 旧规则 + 退役 `Worktree Isolation` 完整原文，键名沿用 `legacy_soft_deny`）。
+内置 `config/settings-rules.json` 四键不变（`soft_deny`、`hard_deny`、`permissions_deny`、`legacy_soft_deny`）；当前规则 7+1+13 条，legacy 白名单 20 条（原 17 条 soft 旧规则 + 0.4.0 改写前的 `Depend on Ports` 与 `Class Shape` 两条旧文案 + 退役 `Worktree Isolation` 完整原文，键名沿用 `legacy_soft_deny`）。
 
-- `autoMode.soft_deny`：合并 7 条当前规则（5 条架构规则、`No Scripts Directory`、Python 专属 `Explicit Imports`），清理 18 条精确全串白名单旧规则。`"$defaults"` 语义：原无数组新建以 `"$defaults"` 开头；已有数组原位保留、原本没有不强补；自定义条目保持原顺序，缺失规则追加末尾。
-- `autoMode.hard_deny`：按同一 `"$defaults"` 语义只合并 1 条 `File Write Roots` 并清理同一 18 条白名单；`legacy_removed` 为两数组实际清除出现次数合计（重复逐次计；多词、多句点或大小写不同的近似串与自定义规则保留）。
+- `autoMode.soft_deny`：合并 7 条当前规则（5 条架构规则、`No Scripts Directory`、Python 专属 `Explicit Imports`），清理 20 条精确全串白名单旧规则。`"$defaults"` 语义：原无数组新建以 `"$defaults"` 开头；已有数组原位保留、原本没有不强补；自定义条目保持原顺序，缺失规则追加末尾。
+- `autoMode.hard_deny`：按同一 `"$defaults"` 语义只合并 1 条 `File Write Roots` 并清理同一 20 条白名单；`legacy_removed` 为两数组实际清除出现次数合计（重复逐次计；多词、多句点或大小写不同的近似串与自定义规则保留）。
 - `permissions.deny`：只追加缺失的 13 个工具名（含 `EnterWorktree`、`ExitWorktree`），不加 `"$defaults"`、不清 legacy，保留已有项。
-- `sync remove`（无需先 sync）：从 `soft_deny`（7 ∪ 18）、`hard_deny`（1 ∪ 18）与 `permissions.deny`（13 工具）剔除全部重复匹配项并打印 `removed` 总数（`legacy_removed=0`），不创建缺失段/数组。
+- `sync remove`（无需先 sync）：从 `soft_deny`（7 ∪ 20）、`hard_deny`（1 ∪ 20）与 `permissions.deny`（13 工具）剔除全部重复匹配项并打印 `removed` 总数（`legacy_removed=0`），不创建缺失段/数组。
 - 写入原子（临时文件 + 原子替换真实目标，保留 symlink 与权限），保留 `env`、`autoMode.environment`、`permissions.allow` 等所有无关键。
 
 ## 升级顺序（退役 `Worktree Isolation` 迁移）
