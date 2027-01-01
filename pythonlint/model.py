@@ -57,7 +57,6 @@ BUILTIN_EXCEPTION_NAMES = frozenset(
     for name, obj in vars(builtins).items()
     if isinstance(obj, type) and issubclass(obj, BaseException)
 ) | {"BaseException"}
-DEFAULT_EXEMPT_ATTRIBUTE_BASES = ["pydantic.BaseModel"]
 DEFAULT_EXCLUDED_DIRS = [
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
     "build", "dist", ".tox", ".nox", ".mypy_cache", ".pytest_cache",
@@ -87,9 +86,6 @@ class LintReport:
 @dataclass(frozen=True)
 class PythonRulesConfig:
     max_instance_attributes: int = 10
-    exempt_attribute_bases: list[str] = field(
-        default_factory=lambda: list(DEFAULT_EXEMPT_ATTRIBUTE_BASES)
-    )
     excluded_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_DIRS))
     exclude: list[str] = field(default_factory=list)
 
@@ -120,9 +116,6 @@ class PythonRulesConfig:
             raise ValueError("max_instance_attributes must be a positive integer")
         return cls(
             max_instance_attributes=raw_limit,
-            exempt_attribute_bases=cls.string_list(
-                data, "exempt_attribute_bases", defaults.exempt_attribute_bases
-            ),
             excluded_dirs=cls.string_list(data, "excluded_dirs", defaults.excluded_dirs),
             exclude=cls.string_list(data, "exclude", defaults.exclude),
         )
@@ -512,7 +505,7 @@ class ModuleChecker:
                     "or inherit only from an external host interface",
                 )
 
-    def is_exempt_data_class(self, cls: ast.ClassDef) -> bool:
+    def is_attribute_limit_exempt(self, cls: ast.ClassDef) -> bool:
         for dec in self.decorator_names(cls):
             if dec in DATACLASS_DECORATOR_NAMES:
                 return True
@@ -521,10 +514,7 @@ class ModuleChecker:
             raw = ast.unparse(base_node)
             if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
                 return True
-            if any(
-                fnmatch.fnmatch(canonical, pattern)
-                for pattern in self.config.exempt_attribute_bases
-            ):
+            if self.is_external_host_base(base_node):
                 return True
         return False
 
@@ -592,7 +582,7 @@ class ModuleChecker:
     def check_attributes(self, cls: ast.ClassDef) -> None:
         instance_attrs, bag_nodes = self.collect_instance_attrs(cls)
         limit = self.config.max_instance_attributes
-        if not self.is_exempt_data_class(cls) and len(instance_attrs) > limit:
+        if not self.is_attribute_limit_exempt(cls) and len(instance_attrs) > limit:
             attrs_preview = ", ".join(sorted(instance_attrs))
             self.add(
                 cls,

@@ -21,6 +21,7 @@ class PythonRulesModelTest(unittest.TestCase):
         cfg = PythonRulesConfig()
         self.assertEqual(10, cfg.max_instance_attributes)
         self.assertFalse(hasattr(cfg, "allowed_bases"))
+        self.assertFalse(hasattr(cfg, "exempt_attribute_bases"))
         self.assertIn(".git", cfg.excluded_dirs)
 
     def test_config_from_mapping_rejects_invalid_values(self) -> None:
@@ -38,6 +39,13 @@ class PythonRulesModelTest(unittest.TestCase):
         self.assertEqual(4, cfg.max_instance_attributes)
         self.assertFalse(hasattr(cfg, "allowed_bases"))
         self.assertEqual(PythonRulesConfig().excluded_dirs, cfg.excluded_dirs)
+
+    def test_config_from_mapping_ignores_retired_exempt_attribute_bases_key(self) -> None:
+        cfg = PythonRulesConfig.from_mapping(
+            {"exempt_attribute_bases": ["pydantic.BaseModel"], "max_instance_attributes": 4}
+        )
+        self.assertEqual(4, cfg.max_instance_attributes)
+        self.assertFalse(hasattr(cfg, "exempt_attribute_bases"))
 
     def test_config_from_mapping_partial_override_keeps_defaults(self) -> None:
         cfg = PythonRulesConfig.from_mapping({"max_instance_attributes": 4})
@@ -353,10 +361,62 @@ class PythonRulesModelTest(unittest.TestCase):
         ten_attrs = "\n".join(f"        self.a{i} = {i}" for i in range(10))
         ten = f"class Ten:\n    def __init__(self):\n{ten_attrs}\n"
         self.assertNotIn("PY301", self.codes(ten))
-        dc = "@dataclass\n" + big
-        self.assertNotIn("PY301", self.codes("from dataclasses import dataclass\n" + dc))
-        pydantic_model = "from pydantic import BaseModel\n" + big.replace("class Big:", "class Big(BaseModel):")
-        self.assertNotIn("PY301", self.codes(pydantic_model))
+
+    def test_rule3_host_interface_base_exempts_attribute_limit(self) -> None:
+        attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
+        body = f"    def __init__(self):\n{attrs}\n"
+        cases = {
+            "pydantic": "from pydantic import BaseModel\nclass Big(BaseModel):\n" + body,
+            "django": "from django.db.models import Model\nclass Big(Model):\n" + body,
+            "drf": "from rest_framework.serializers import Serializer\nclass Big(Serializer):\n" + body,
+            "aliased_module": "import torch.nn as nn\nclass Big(nn.Module):\n" + body,
+            "stdlib": "import unittest\nclass Big(unittest.TestCase):\n" + body,
+        }
+        for label, src in cases.items():
+            with self.subTest(label):
+                self.assertNotIn("PY301", self.codes(src))
+
+    def test_rule3_non_host_class_over_limit_still_rejected(self) -> None:
+        attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
+        body = f"    def __init__(self):\n{attrs}\n"
+        self.assertIn("PY301", self.codes("class Big:\n" + body))
+        self.assertIn("PY301", self.codes("class Big(BaseModel):\n" + body))
+        self.assertIn("PY301", self.codes("class Big(dict):\n" + body))
+        shell = (
+            "from django.db.models import Model\n"
+            "class Book(Model):\n"
+            "    pass\n"
+            "class SpecialBook(Book):\n" + body
+        )
+        self.assertIn("PY301", self.codes(shell))
+        local = "class Base:\n    pass\nclass Big(Base):\n" + body
+        self.assertIn("PY301", self.codes(local))
+
+    def test_rule3_reexported_external_base_fails_closed(self) -> None:
+        attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
+        body = f"    def __init__(self):\n{attrs}\n"
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "models.py": "from django.db.models import Model\n",
+            "entities.py": "from models import Model\nclass Big(Model):\n" + body,
+        }
+        violations = rules.check_sources(
+            {"entities.py": sources["entities.py"]}, sources, ["entities.py"]
+        )
+        self.assertIn("PY301", {v.code for v in violations})
+
+    def test_rule3_language_data_declarations_still_exempt(self) -> None:
+        attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
+        method = f"    def __init__(self):\n{attrs}\n"
+        cases = {
+            "dataclass": "from dataclasses import dataclass\n@dataclass\nclass Big:\n" + method,
+            "namedtuple": "from typing import NamedTuple\nclass Big(NamedTuple):\n" + method,
+            "typeddict": "from typing import TypedDict\nclass Big(TypedDict):\n" + method,
+            "enum": "from enum import Enum\nclass Big(Enum):\n" + method,
+        }
+        for label, src in cases.items():
+            with self.subTest(label):
+                self.assertNotIn("PY301", self.codes(src))
 
     def test_rule3_custom_limit_and_slots(self) -> None:
         src = "class Slots:\n    __slots__ = (" + ", ".join(f'"a{i}"' for i in range(4)) + ")\n"

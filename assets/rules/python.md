@@ -47,7 +47,7 @@ Decorators from project-local code, unresolved names, and multi-hop or cross-fil
 * Do not bypass this rule by moving unrelated attributes into a generic `dict`, `context`, `state`, `data`, `options`, or similarly unstructured container.
 * Do not create wrapper classes that merely hide excessive state without moving the corresponding behavior.
 * Even below the limit, split a class if its attributes or methods belong to multiple independent responsibilities.
-* Exemptions: pure data structures such as dataclasses, DTOs, configuration schemas, serialization models, ORM entities, and framework-mandated containers, provided they contain no substantial business or orchestration logic.
+* Exemptions: language-level data declarations (`@dataclass`, `NamedTuple`, `TypedDict`, `Enum`) and classes that inherit a host interface (宿主接口: a direct base resolved to an external source, as defined in Rule 2) are exempt from the instance-attribute limit. Exempt classes still contain no substantial business or orchestration logic; a host shell stays thin.
 
 **Why:** Excessive owned state usually indicates multiple responsibilities, low cohesion, and a God Object.
 
