@@ -401,7 +401,7 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertEqual(0, again.returncode, again.stderr + again.stdout)
             self.assert_no_github_writes(sandbox)
 
-    def test_deployed_v1_ai_review_workflow_upgrades_to_v3_and_reports_stale_default_branch_commands(self) -> None:
+    def test_deployed_v1_ai_review_workflow_upgrades_to_latest_and_reports_stale_default_branch_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
             expected_ai = CiAssetCatalog().render_ai_review_workflow()
@@ -411,13 +411,13 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
                 .replace(version_marker_line, "# sagittarius-ai-review-asset-version: 1")
                 .replace("glm-5.4[1m]", "claude-fable-5-2")
                 .replace(
-                    "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
+                    "fb9c25445318639cc4eb251e68a7f5ce141b6766",
                     "5aa19aabb3e03f3ab659ee933eb053ebf9514e33",
                 )
             )
             self.assertNotEqual(expected_ai, v1_ai)
             self.assertIn("# sagittarius-ai-review-asset-version: 1", v1_ai)
-            self.assertNotIn("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", v1_ai)
+            self.assertNotIn("fb9c25445318639cc4eb251e68a7f5ce141b6766", v1_ai)
 
             self.seed_stock_git_flow(sandbox, ai_content=v1_ai, default_too=True)
             state = sandbox.read_state()
@@ -432,12 +432,14 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertIsNotNone(develop_blob)
             assert develop_blob is not None
             develop_text = develop_blob.decode("utf-8")
-            self.assertIn("# sagittarius-ai-review-asset-version: 3\n", develop_text)
-            self.assertEqual("3", AI_REVIEW_ASSET_VERSION)
+            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
+            self.assertEqual("4", AI_REVIEW_ASSET_VERSION)
             self.assertIn(
-                "uses: ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
+                "uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766",
                 develop_text,
             )
+            self.assertIn("review_rate_limit_max_wait_seconds: \"300\"", develop_text)
+            self.assertIn("rate_limited", develop_text)
             self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
             self.assertEqual(v1_ai.encode("utf-8"), self.bare_show(sandbox, "main", AI_REVIEW_WORKFLOW_REL))
             self.assertEqual(main_before, sandbox.bare_rev("refs/heads/main"))
@@ -467,24 +469,24 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertNotIn("待回流默认分支", proc3.stdout)
             self.assert_no_github_writes(sandbox)
 
-    def test_deployed_v2_ai_review_workflow_with_old_pin_upgrades_to_v3_v202_pin(self) -> None:
+    def test_deployed_v2_ai_review_workflow_with_old_pin_upgrades_to_latest_pin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
             expected_ai = CiAssetCatalog().render_ai_review_workflow()
             v2_ai = (
                 expected_ai
                 .replace(
-                    "# sagittarius-ai-review-asset-version: 3",
+                    "# sagittarius-ai-review-asset-version: 4",
                     "# sagittarius-ai-review-asset-version: 2",
                 )
                 .replace(
-                    "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
+                    "fb9c25445318639cc4eb251e68a7f5ce141b6766",
                     "5aa19aabb3e03f3ab659ee933eb053ebf9514e33",
                 )
             )
             self.assertNotEqual(expected_ai, v2_ai)
             self.assertIn("5aa19aabb3e03f3ab659ee933eb053ebf9514e33", v2_ai)
-            self.assertNotIn("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", v2_ai)
+            self.assertNotIn("fb9c25445318639cc4eb251e68a7f5ce141b6766", v2_ai)
 
             self.seed_stock_git_flow(sandbox, ai_content=v2_ai, default_too=True)
             state = sandbox.read_state()
@@ -497,17 +499,66 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
             assert develop_blob is not None
             develop_text = develop_blob.decode("utf-8")
-            self.assertIn("# sagittarius-ai-review-asset-version: 3\n", develop_text)
+            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
             self.assertIn(
-                "uses: ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937",
+                "uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766",
                 develop_text,
             )
             self.assertIn(
-                "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md",
+                "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/fb9c25445318639cc4eb251e68a7f5ce141b6766/docs/code-review.md",
                 develop_text,
             )
             self.assertNotIn("5aa19aabb3e03f3ab659ee933eb053ebf9514e33", develop_text)
             self.assertEqual(v2_ai.encode("utf-8"), self.bare_show(sandbox, "main", AI_REVIEW_WORKFLOW_REL))
+            self.assertIn("待回流默认分支", proc.stdout)
+
+            sandbox.clear_gh_log()
+            proc2 = self.run_cli(sandbox)
+            self.assertEqual(0, proc2.returncode, proc2.stderr + proc2.stdout)
+            self.assertIn("资产已部署且最新", proc2.stdout)
+            self.assert_no_github_writes(sandbox)
+
+    def test_deployed_v3_ai_review_workflow_with_v202_pin_upgrades_to_v4_v210_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            expected_ai = CiAssetCatalog().render_ai_review_workflow()
+            v3_ai = (
+                expected_ai
+                .replace(
+                    "# sagittarius-ai-review-asset-version: 4",
+                    "# sagittarius-ai-review-asset-version: 3",
+                )
+                .replace("fb9c25445318639cc4eb251e68a7f5ce141b6766", "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937")
+                .replace('          review_rate_limit_max_wait_seconds: "300"\n', "")
+                .replace("      review_verdict: ${{ steps.review.outputs.review_verdict }}\n", "")
+                .replace("      review_rate_limit: ${{ steps.review.outputs.review_rate_limit }}\n", "")
+                .replace("          REVIEW_RATE_LIMIT: ${{ steps.review.outputs.review_rate_limit }}\n", "")
+            )
+            self.assertNotEqual(expected_ai, v3_ai)
+            self.assertIn("# sagittarius-ai-review-asset-version: 3", v3_ai)
+            self.assertIn("uses: ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", v3_ai)
+            self.assertNotIn("fb9c25445318639cc4eb251e68a7f5ce141b6766", v3_ai)
+            self.assertNotIn("review_rate_limit_max_wait_seconds", v3_ai)
+
+            self.seed_stock_git_flow(sandbox, ai_content=v3_ai, default_too=True)
+            state = sandbox.read_state()
+            state["secrets"] = ["ANTHROPIC_API_KEY"]
+            sandbox.write_state(state)
+            main_before = sandbox.bare_rev("refs/heads/main")
+
+            proc = self.run_cli(sandbox)
+            self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+            develop_blob = self.bare_show(sandbox, "develop", AI_REVIEW_WORKFLOW_REL)
+            self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
+            assert develop_blob is not None
+            develop_text = develop_blob.decode("utf-8")
+            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
+            self.assertIn("uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766", develop_text)
+            self.assertIn("review_rate_limit_max_wait_seconds: \"300\"", develop_text)
+            self.assertIn("rate_limited", develop_text)
+            self.assertNotIn("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", develop_text)
+            self.assertEqual(v3_ai.encode("utf-8"), self.bare_show(sandbox, "main", AI_REVIEW_WORKFLOW_REL))
+            self.assertEqual(main_before, sandbox.bare_rev("refs/heads/main"))
             self.assertIn("待回流默认分支", proc.stdout)
 
             sandbox.clear_gh_log()

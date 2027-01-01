@@ -10,15 +10,16 @@ from typing import Any
 ASSETS_ROOT = Path(__file__).resolve().parents[1] / "assets"
 WORKFLOW_NAMES = ("git-flow-lint.yml", "issue-branch-lifecycle.yml")
 AI_REVIEW_WORKFLOW_NAME = "claude-review.yml"
-AI_REVIEW_ASSET_VERSION = "3"
+AI_REVIEW_ASSET_VERSION = "4"
 AI_REVIEW_ACTION_REPO = "ACautomata/claude-code-action"
-AI_REVIEW_ACTION_SHA = "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
+AI_REVIEW_ACTION_SHA = "fb9c25445318639cc4eb251e68a7f5ce141b6766"
 CHECKOUT_ACTION_REPO = "actions/checkout"
 CHECKOUT_ACTION_SHA = "de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 DEFAULT_REVIEW_MODEL = "glm-5.4[1m]"
 FAST_REVIEW_MODEL = "glm-5.3-flash[1m]"
 DEFAULT_ANTHROPIC_BASE_URL = "https://open.bigmodel.cn/api/anthropic"
 DEFAULT_REVIEW_MAX_TURNS = "100"
+DEFAULT_REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS = "300"
 REVIEW_MODEL_VARIABLE = "SAGITTARIUS_REVIEW_MODEL"
 RULESET_NAMES = ("protect-main-develop", "restrict-branch-creation")
 TARGET_RUNNER_DIR = ".github/sagittarius"
@@ -64,6 +65,7 @@ class CiAssetCatalog:
             "__FAST_REVIEW_MODEL__": FAST_REVIEW_MODEL,
             "__ANTHROPIC_BASE_URL__": DEFAULT_ANTHROPIC_BASE_URL,
             "__REVIEW_MAX_TURNS__": DEFAULT_REVIEW_MAX_TURNS,
+            "__REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS__": DEFAULT_REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS,
         }
         rendered = template
         for token, value in replacements.items():

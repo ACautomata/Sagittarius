@@ -75,7 +75,7 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 
 - 非 `escalated`：先恢复 `claude-review:auto` label（优先一次 `@claude review always` + 有界 label 观察，再 label API 兜底）。随后仅当 Ledger `status == unsubscribed`、当前 head 尚未被 Ledger 评审过、或 Ledger 处于 `converged` 等会让 `synchronize`/`same-head` 跳过的状态时，发**一次**精确单行 `@claude review` 触发全量评审并延续原 `round`（`same-head` 下只发 label-only `always` 不会把 `unsubscribed` 翻回 `active`）。若 Ledger 已 `active`、label 已在且当前 head 已有待审新 Ledger 或正在等待，则零评论直接恢复本地 `watching`。
 - 显式 `resume` 命中 `escalated`（远端 Ledger `escalated` 或本地 `pause_reason == escalated`）：先恢复 label（需要时一次 `@claude review always` 加核实/兜底），再发一次精确单行 `@claude review`；固定版本 Action 的命令处理会把 `escalated` Ledger 重置为 `active` 且 `round` 从 1 开始并跑全量评审。本地同步清 pause reason、写新评审标准快照、回 `watching`。
-- 永不自动逆转：外部移除 `claude-review:auto`、远端 `@claude review stop`、或非本地 `stop` 导致的 `unsubscribed` 会转 `external-unsubscribe`/`remote-stop`，绝不补回 label 或重发 `@claude review always`。远端评审 `error` 转 `paused(remote-review-error)` 并保留诊断 URL，不重发 `@claude review`（避免重复计费）。
+- 永不自动逆转：外部移除 `claude-review:auto`、远端 `@claude review stop`、或非本地 `stop` 导致的 `unsubscribed` 会转 `external-unsubscribe`/`remote-stop`，绝不补回 label 或重发 `@claude review always`。远端评审 `error` 转 `paused(remote-review-error)` 并保留诊断 URL，不重发 `@claude review`（避免重复计费）。远端评审 `review_verdict: rate_limited`（模型服务商 HTTP 429/额度耗尽，v2.1.0 新 verdict）单独归类为 `paused(remote-rate-limited)` 而非 `remote-review-error`：从 Ledger `verdict`、sticky 文本（`review_verdict: rate_limited`、`**Verdict:** \`rate_limited\`` 等）或 `review_rate_limit` JSON/摘要字段提取 provider/status/reset 详情，不消耗评审轮次、不视为通过或收敛、绝不自动重发；等待重置窗口后显式 `resume` 会发一次精确 `@claude review` 重试同一轮（即使当前 head 的 Ledger 仍为 `active`）。
 
 ## `reconcile` 与评审标准快照
 
@@ -84,7 +84,7 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 
 ## `review wait` 单飞、租约 fencing 与唤醒协议
 
-- **预算与退避**：单段内部预算至多 **540s**（低于 hook 600s `timeout`，留出游标持久化与租约交接余量）；轮询 `10 → 20 → 30` 秒退避（×2，上限 30s）。对当前追踪的 `head_sha` **累计 30 分钟**（1800s）无该 head 的新有效 Ledger 转 `paused(review-timeout)`（撤销租约、只通知一次；仅显式 `resume` 重启计时）。
+- **预算与退避**：单段内部预算至多 **540s**（低于 hook 600s `timeout`，留出游标持久化与租约交接余量）；轮询 `10 → 20 → 30` 秒退避（×2，上限 30s）。对当前追踪的 `head_sha` **累计 30 分钟**（1800s）无该 head 的新有效 Ledger 转 `paused(review-timeout)`（撤销租约、只通知一次；仅显式 `resume` 重启计时）。轮询同时识别模型服务商限流信号（Ledger `verdict` 或 sticky 文本中的 `review_verdict: rate_limited` 及 `review_rate_limit` 详情）并转 `paused(remote-rate-limited)`（可重试的服务商限流，不落入通用 `remote-review-error`）。
 - **单飞与 fencing**：按 `(session_id, PR)` 锁 + 租约 ID/generation 栅栏保证并发等待只有一个活跃 waiter（其余立即静默 `exit 0`）；`stop`、`attach` 接管、`SessionEnd` 或更新租约会撤销旧 generation，旧 sleeper 下次醒来即 `exit 0`。续等传 `--wait-generation <N>`；session 关闭、循环已暂停/被取代或 generation 过期时 `review wait` 立即 `exit 0` 空跑。
 - **严格 `exit 2` 唤醒四类**（stderr 自包含下一步指令）：
   1. 当前 head 新有效 Ledger 含 open Important（附 PR、head SHA、round、Important 摘要与精确 `review prepare` 命令）；

@@ -368,6 +368,13 @@ class ReviewCli:
         return 2
 
     @staticmethod
+    def _print_port_error_hint(exc: ReviewPortError) -> None:
+        if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+            print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+        elif exc.kind == ReviewPortErrorKind.RATE_LIMIT:
+            print("GitHub API 限流（HTTP 429，可重试）：请等待限流窗口/配额重置后重试。", file=sys.stderr)
+
+    @staticmethod
     def _session_id(args: argparse.Namespace) -> str:
         return (
             getattr(args, "session_id", None)
@@ -398,8 +405,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review status 查询失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review status 失败: {exc}"), file=sys.stderr)
@@ -442,8 +448,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review attach 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review attach 失败: {exc}"), file=sys.stderr)
@@ -528,8 +533,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review prepare 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review prepare 失败: {exc}"), file=sys.stderr)
@@ -579,8 +583,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review verify 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review verify 失败: {exc}"), file=sys.stderr)
@@ -683,8 +686,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review publish 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review publish 失败: {exc}"), file=sys.stderr)
@@ -726,8 +728,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review resume 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review resume 失败: {exc}"), file=sys.stderr)

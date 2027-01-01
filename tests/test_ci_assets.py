@@ -16,6 +16,7 @@ from adapters.ci_assets import (
     CHECKOUT_ACTION_SHA,
     DEFAULT_REVIEW_MAX_TURNS,
     DEFAULT_REVIEW_MODEL,
+    DEFAULT_REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS,
     CiAssetCatalog,
 )
 from adapters.config import GitFlowConfigLoader, PythonRulesLoader
@@ -31,7 +32,7 @@ EXPECTED_WORKFLOWS = {
     ".github/workflows/issue-branch-lifecycle.yml",
     AI_REVIEW_WORKFLOW_REL,
 }
-PINNED_ACTION_REF = "ACautomata/claude-code-action@1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
+PINNED_ACTION_REF = "ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766"
 PINNED_CHECKOUT_REF = "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd"
 EXPECTED_RUNNER_NAMES = {
     "flowrules.py",
@@ -243,7 +244,10 @@ class CiAssetTemplateTest(unittest.TestCase):
             text,
         )
         self.assertIn(f"sagittarius-ai-review-asset-version: {AI_REVIEW_ASSET_VERSION}", text)
-        self.assertTrue(text.startswith("# sagittarius-ai-review-asset-version: 3\n"), text.splitlines()[0])
+        self.assertTrue(
+            text.startswith(f"# sagittarius-ai-review-asset-version: {AI_REVIEW_ASSET_VERSION}\n"),
+            text.splitlines()[0],
+        )
 
     def test_ai_review_workflow_permissions_auth_inputs_and_readonly(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -286,6 +290,10 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertEqual("true", with_block.get("review_post_inline"))
         self.assertEqual('"3"', with_block.get("review_max_rounds"))
         self.assertEqual('"5"', with_block.get("review_max_nits"))
+        self.assertEqual(
+            f'"{DEFAULT_REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS}"',
+            with_block.get("review_rate_limit_max_wait_seconds"),
+        )
         self.assertEqual('"claude-review:auto"', with_block.get("review_subscription_label"))
         self.assertEqual('"false"', with_block.get("allow_fork_prs"))
         self.assertEqual('"true"', with_block.get("restrict_untrusted_prs"))
@@ -359,6 +367,8 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertNotIn("if: ${{ always()", preflight_text)
         job_outputs = self.mapping_under(self.job_block(text), "    ", "outputs")
         self.assertEqual("${{ steps.preflight.outputs.review_status }}", job_outputs.get("review_status"))
+        self.assertEqual("${{ steps.review.outputs.review_verdict }}", job_outputs.get("review_verdict"))
+        self.assertEqual("${{ steps.review.outputs.review_rate_limit }}", job_outputs.get("review_rate_limit"))
 
         proc, gh_output, summary = self.run_preflight_script(text, "")
         self.assertNotEqual(0, proc.returncode, "missing secret must not end in silent success exit 0")
@@ -665,12 +675,71 @@ class CiAssetTemplateTest(unittest.TestCase):
         })
         self.assertEqual(0, pass_proc.returncode, pass_proc.stderr)
 
+    def test_ai_review_workflow_rate_limited_verdict_has_dedicated_failure_branch(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        job_outputs = self.mapping_under(self.job_block(text), "    ", "outputs")
+        self.assertEqual("${{ steps.review.outputs.review_verdict }}", job_outputs.get("review_verdict"))
+        self.assertEqual("${{ steps.review.outputs.review_rate_limit }}", job_outputs.get("review_rate_limit"))
+
+        step_text = "\n".join(self.review_step_lines(text))
+        with_block = self.mapping_under(step_text, "        ", "with")
+        self.assertEqual(
+            f'"{DEFAULT_REVIEW_RATE_LIMIT_MAX_WAIT_SECONDS}"',
+            with_block.get("review_rate_limit_max_wait_seconds"),
+        )
+
+        verdict_env = self.mapping_under("\n".join(self.step_by_id(text, "verdict")), "        ", "env")
+        self.assertEqual("${{ steps.review.outputs.review_rate_limit }}", verdict_env.get("REVIEW_RATE_LIMIT"))
+
+        rate_limit_json = (
+            '{"provider":"anthropic","status":429,"reset_at":"2027-01-02T03:00:00.000Z",'
+            '"retry_after_seconds":120,"message":"rate limited"}'
+        )
+        proc, summary = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "rate_limited",
+            "REVIEW_CONCLUSION": "failure",
+            "REVIEW_STEP_OUTCOME": "failure",
+            "REVIEW_RATE_LIMIT": rate_limit_json,
+        })
+        self.assertNotEqual(0, proc.returncode, "rate_limited must fail the job, never a green check")
+        combined = proc.stdout + proc.stderr
+        self.assertIn("::error title=AI review rate limited (not a pass)", combined)
+        self.assertIn(rate_limit_json, combined)
+        self.assertNotIn("::error title=AI review error", combined)
+        self.assertIn("rate_limited", summary)
+        self.assertIn("AI Review Rate Limited (not a pass)", summary)
+        self.assertNotIn("AI Review Error (not a pass)", summary)
+        self.assertIn(rate_limit_json, summary)
+        self.assertNotIn("review_rate_limit: \n", summary)
+
+        # Even a success conclusion/outcome must not mask a rate_limited verdict.
+        proc2, summary2 = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "rate_limited",
+            "REVIEW_CONCLUSION": "success",
+            "REVIEW_STEP_OUTCOME": "success",
+            "REVIEW_RATE_LIMIT": "",
+        })
+        self.assertNotEqual(0, proc2.returncode)
+        self.assertIn("AI Review Rate Limited (not a pass)", summary2)
+        self.assertIn("unknown", summary2)
+
+        # The generic error path must stay a separate branch.
+        error_proc, error_summary = self.run_verdict_script(text, {
+            "REVIEW_VERDICT": "error",
+            "REVIEW_CONCLUSION": "failure",
+            "REVIEW_STEP_OUTCOME": "failure",
+            "REVIEW_RATE_LIMIT": "",
+        })
+        self.assertNotEqual(0, error_proc.returncode)
+        self.assertIn("AI Review Error (not a pass)", error_summary)
+        self.assertNotIn("AI Review Rate Limited", error_summary)
+
     def test_centralized_supply_chain_constants_and_mirror_seam(self) -> None:
         self.assertEqual("ACautomata/claude-code-action", AI_REVIEW_ACTION_REPO)
-        self.assertEqual("1e09be844f3c33eb58c2c7262f10d8d6cc4b4937", AI_REVIEW_ACTION_SHA)
-        self.assertEqual("3", AI_REVIEW_ASSET_VERSION)
+        self.assertEqual("fb9c25445318639cc4eb251e68a7f5ce141b6766", AI_REVIEW_ACTION_SHA)
+        self.assertEqual("4", AI_REVIEW_ASSET_VERSION)
         self.assertIn(
-            "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/1e09be844f3c33eb58c2c7262f10d8d6cc4b4937/docs/code-review.md",
+            "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/fb9c25445318639cc4eb251e68a7f5ce141b6766/docs/code-review.md",
             self.files[AI_REVIEW_WORKFLOW_REL],
         )
         self.assertEqual("de0fac2e4500dabe0009e67214ff5f5447ce83dd", CHECKOUT_ACTION_SHA)
