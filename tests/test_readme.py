@@ -250,7 +250,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             '"$defaults"',
             "7 `soft_deny` + 1 `hard_deny`",
             "13 `permissions.deny`",
-            "18-entry legacy whitelist",
+            "20-entry legacy whitelist",
             "17",
             "cmake",
             "CTest",
@@ -282,25 +282,25 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "\n## ", 1
         )[0]
         self.assertIn("both `autoMode.soft_deny` and `autoMode.hard_deny`", guarantee)
-        self.assertIn("18-entry legacy whitelist", guarantee)
+        self.assertIn("20-entry legacy whitelist", guarantee)
         self.assertIn("legacy occurrences", guarantee)
         self.assertIn("legacy_soft_deny", guarantee)
         sync_skill = (PLUGIN_ROOT / "skills" / "sync" / "SKILL.md").read_text(encoding="utf-8")
         hard_bullet = next(
             line for line in sync_skill.splitlines() if line.startswith("- `autoMode.hard_deny`")
         )
-        self.assertIn("18", hard_bullet)
+        self.assertIn("20", hard_bullet)
         self.assertIn("白名单", hard_bullet)
         self.assertIn("File Write Roots", hard_bullet)
         self.assertIn("7+1+13", sync_skill)
         self.assertIn("legacy_soft_deny", sync_skill)
         setup_skill = (PLUGIN_ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("1 条 `autoMode.hard_deny`", setup_skill)
-        self.assertIn("18 条", setup_skill)
+        self.assertIn("20 条", setup_skill)
         doctor_skill = (PLUGIN_ROOT / "skills" / "doctor" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("hard_deny", doctor_skill)
         self.assertIn("待清理旧条目", doctor_skill)
-        self.assertIn("18 条 legacy 白名单", doctor_skill)
+        self.assertIn("20 条 legacy 白名单", doctor_skill)
 
     def test_worktree_isolation_retirement_and_upgrade_order_documented(self) -> None:
         hard_section = self.text.split("### `autoMode.hard_deny`", 1)[1].split("\n### ", 1)[0]
@@ -311,7 +311,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "7 `soft_deny`",
             "1 `hard_deny`",
             "13 `permissions.deny`",
-            "18",
+            "20",
             "legacy_soft_deny",
             "`Worktree Isolation`",
             "Update the plugin first",
@@ -330,7 +330,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
         sync_section = self.text.split("### 5. `/sagittarius:sync`", 1)[1].split("### 6.", 1)[0]
         for phrase in (
             "7+1+13",
-            "18-entry legacy whitelist",
+            "20-entry legacy whitelist",
             "`/sagittarius:sync`",
             "`/sagittarius:doctor`",
             "before Step 2",
