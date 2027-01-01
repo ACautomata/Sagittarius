@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -150,6 +151,34 @@ class GitFlowSkillTest(unittest.TestCase):
     def test_bundled_gitflow_config_only(self) -> None:
         self.assertTrue((PLUGIN_ROOT / "config" / "gitflow.toml").is_file())
         self.assertFalse((PLUGIN_ROOT / "gitflow.toml").exists())
+
+    def test_disclosed_reference_files_exist_and_stay_clean(self) -> None:
+        banned = (
+            "mattpocock",
+            "pstack",
+            "pr-agent",
+            "review autofix",
+            "review-autofix",
+            "/review restart",
+            "/review dismiss",
+            "review:rethink",
+        )
+        for name in ("gitflow", "init"):
+            skill_dir = PLUGIN_ROOT / "skills" / name
+            text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+            _, raw_frontmatter, body = text.split("---\n", 2)
+            for line in raw_frontmatter.splitlines():
+                self.assertEqual(line, line.lstrip(), f"{name} frontmatter must be single-line")
+                self.assertIn(":", line)
+            links = re.findall(r"\]\((references/[A-Za-z0-9_-]+\.md)\)", body)
+            self.assertTrue(links, f"{name} should point to disclosed reference files")
+            for rel in links:
+                ref_path = skill_dir / rel
+                self.assertTrue(ref_path.is_file(), str(ref_path))
+                content = ref_path.read_text(encoding="utf-8")
+                self.assertGreater(len(content), 500, rel)
+                for word in banned:
+                    self.assertNotIn(word, content.lower(), f"{rel}: {word}")
 
 
 if __name__ == "__main__":

@@ -6,40 +6,37 @@ disable-model-invocation: true
 
 # /sagittarius:doctor
 
-对 Sagittarius 的用户 settings 规则同步状态与目标仓库本地 git-flow 初始化状态做**全程只读**诊断（`disable-model-invocation: true`，由用户显式调用）。doctor 自身绝不写任何 `settings.json`、绝不修改仓库文件或分支、绝不联网调用写接口。
+对 Sagittarius 用户 settings 同步状态与仓库本地 Git Flow / AI review 状态做全程只读诊断（`disable-model-invocation: true`，用户显式调用）。doctor 只读文件、`CLAUDE_PLUGIN_DATA` 标记与本地 `git` 只读查询：不写 `settings.json` 或状态、不改仓库、零 `gh` 调用与零网络请求；模型也不代跑 `/sagittarius:sync`。
 
-## 运行诊断命令
+## 运行命令
 
-默认检查当前工作目录对应的仓库与用户 settings：
+默认检查当前目录对应仓库与用户 settings；`$ARGUMENTS` 明确给出本地目录路径时确认其为路径后作为 `--root` 的独立参数传入（不把 `$ARGUMENTS` 不加引号拼进 shell）：
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor
-```
-
-若用户通过 `$ARGUMENTS` 明确提供了目标仓库目录路径，确认它是一个本地目录路径后作为 `--root` 的单独参数传入（不要把 `$ARGUMENTS` 不加引号直接拼进 shell）：
-
-```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor --root <目标仓库路径>
 ```
 
 ## 解读输出
 
-1. **用户 settings 规则同步状态**：
-   - 「未找到用户 settings」：用户尚未同步规则，且 doctor 没有创建任何文件或目录。
-   - 三类规则中，`autoMode.soft_deny` 与 `autoMode.hard_deny` 两行都会按当前数组里的残留情况显示：仅当缺失数与待清理旧条目数都为 0 时显示「已全部同步」，否则把非零的「缺少 N 条」与「存在 M 条待清理旧条目」用 ` / ` 组合输出（18 条 legacy 白名单——原 17 条 soft 旧规则 + 退役的 `Worktree Isolation`，资产键名 `legacy_soft_deny` 沿用但服务双数组——同时检查 `soft_deny` 与 `hard_deny` 两数组，按不同白名单字符串计数，重复出现只计一次；当前 `hard_deny` 只检查 1 条 `File Write Roots` 是否缺失，7 条 soft 与 13 个 `permissions.deny` 工具同理统计缺失）；`permissions.deny` 只统计缺失工具名，不涉及 `"$defaults"` 或 legacy 白名单。用户若只手动把退役 `Worktree Isolation` 在 `hard_deny` 与 `soft_deny` 之间搬动而不运行 `sync`，同样会报告 `存在 M 条待清理旧条目` 与未全部同步。
-   - 当存在缺失或待清理旧条目时，输出会建议用户显式运行 **`/sagittarius:sync`**。**不要**自行替用户执行 `/sagittarius:sync`，只向用户说明并给出建议。
-   - 若提示用户 settings JSON 解析失败或结构不符：告诉用户 doctor 未改动文件，需先手动修复 settings 文件格式后再考虑同步。
+1. **用户 settings 规则同步状态**
+   - `未找到用户 settings`：尚未同步，输出建议运行 `/sagittarius:sync`。
+   - `autoMode.soft_deny` 与 `autoMode.hard_deny`：各查缺失数（当前 7 条 soft、1 条 hard `File Write Roots`）与旧条目数，均为 0 才显示 `已全部同步`，否则用 ` / ` 拼接非零的 `缺少 N 条` / `存在 M 条待清理旧条目`。旧条目来自 **18 条 legacy 白名单**（含退役 `Worktree Isolation`），在两个数组分别按白名单字符串是否出现计数（同串重复只计一次）——手动在两数组间搬动退役规则不跑 `sync` 仍会报待清理。
+   - `permissions.deny`：只报 13 个禁用工具缺失条数（`已全部同步` 或 `缺少 N 条`），不查 `"$defaults"` 或 legacy。
+   - 有缺失或旧条目时：把 doctor 的建议转告用户（请用户显式运行 `/sagittarius:sync`），自己只给建议不代执行。
+   - 输出 `用户 settings 读取/校验未通过（doctor 未修改文件）：`（JSON 语法或字段结构非法）后仍继续仓库分节：告知用户文件未被改动，需先手动修复 settings 格式再考虑同步。
 
-2. **本地 Git Flow readiness 分节**（纯本地只读，不联网）：
-   - 是否为 git 仓库、当前分支名（或 `detached`）、本地是否存在 `develop` 分支。
-   - `.github/workflows/git-flow-lint.yml` 与 `.github/workflows/issue-branch-lifecycle.yml` 两个标准 workflow 是否存在（**工作树或本地 `develop` 分支树内**存在其一即可，与 SessionStart 共用同一本地只读 probe；因此 init 后留在 `main` 不切分支也会判为已就绪）。
-   - 「已就绪」表示本地 `develop` 分支存在且两个标准 workflow 均存在（工作树或本地 `develop` 树）；否则把输出中的**合规提示**解释给用户：应通过 `feature/issue-<N>-<slug>` 分支与目标为 `develop` 的 PR（不直推受保护分支）按 Git Flow 流程补齐缺失项。
+2. **本地 Git Flow readiness（与 SessionStart 同一本地 probe）**
+   - 报告是否 git 仓库、当前分支（或 `detached`）、本地 `develop` 是否存在，以及 `git-flow-lint.yml`、`issue-branch-lifecycle.yml` 是否在工作树或本地 `develop` 树内存在（仅用本地 `rev-parse`/`show-ref`/`cat-file -e`，留在 `main` 也能判就绪）。
+   - `已就绪` = 本地 `develop` 与两个 workflow 均在；未就绪时把「合规提示」解释给用户：通过 `feature/issue-<N>-<slug>` 分支和目标 `develop` 的 PR（不直推保护分支）补齐，或运行 `/sagittarius:init`（非 git 目录提示用 `--root` 指定仓库）。
 
-3. **本地 AI review 资产与启用状态分节**（同样纯本地只读，零 `gh` 调用、零网络请求）：
-   - 本地 AI review workflow（路径来自共享常量与探测快照）在工作树或本地 `develop` 树的存在情况，以及从工作区文件读到的资产版本标记线索（`sagittarius-ai-review-asset-version`；仅在本地 `develop` 树内存在时说明只读白名单只确认存在性）。
-   - 按仓库本地「缺 secret 禁用标记」状态：若存在则展示禁用原因 `secret-missing`，并给出「配好 secret 后重跑 init」指引（请用户自行在 GitHub Settings → Secrets and variables → Actions 配置 `ANTHROPIC_API_KEY`，切勿在对话粘贴 key；配好后重跑 `init` 清除禁用标记启用，此前因 `secret-missing` 暂停的循环仍需显式 `resume`）。若未设置则如实说明本地无禁用标记（`doctor` 不联网查询远端 secret，也不清除标记）。
+3. **本地 AI review 资产与启用状态（纯本地只读）**
+   - 报告 AI review workflow 在工作树/`develop` 树存在性及 `sagittarius-ai-review-asset-version` 版本标记线索（仅工作区文件可读时给出值；仅在 `develop` 树内时白名单 `cat-file -e` 只确认存在性，输出会说明）。
+   - 本地 `secret-missing` 禁用标记（由本地 remote URL 解析仓库 slug 查本地标记文件）：
+     - 已设置：展示原因 `secret-missing` 并给出「配好 secret 后重跑 init」指引——用户在 GitHub **Settings → Secrets and variables → Actions** 自配 `ANTHROPIC_API_KEY`（勿在对话贴 key），重跑 `init` 清标记启用，此前暂停的循环再显式 `resume`。
+     - 未设置：说明本地无 `secret-missing` 标记（doctor 不联网查远端 secret，也不改标记）。
 
 ## 退出码约定
 
-- 正常完成诊断恒为退出码 `0`（包括规则未同步、未找到 settings 或未就绪的情况）。
-- 退出码 `2` 表示命令行参数用法错误（例如传入了未知选项）。
+- `0`：完成诊断（含未同步、未找到 settings、JSON 校验失败、未就绪等所有业务状态）。
+- `2`：命令行参数用法错误（如未知选项），按 stderr 修正后重跑。汇报按三节如实分述状态与建议。
