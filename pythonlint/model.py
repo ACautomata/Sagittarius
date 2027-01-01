@@ -21,10 +21,10 @@ from __future__ import annotations
 import ast
 import builtins
 import fnmatch
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 TRY_NODES = (ast.Try, ast.TryStar)
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -190,24 +190,39 @@ class ModuleInfo:
         return constructors
 
     def resolve(self, node: ast.AST) -> str:
-        if isinstance(node, ast.Name):
-            return self.aliases.get(node.id, node.id)
-        if isinstance(node, ast.Attribute):
-            return f"{self.resolve(node.value)}.{node.attr}"
-        if isinstance(node, ast.Subscript):
-            return self.resolve(node.value)
-        return ast.unparse(node)
+        return cast(str, self._walk_dotted(node, ast.unparse))
 
     def resolve_imported(self, node: ast.AST) -> str | None:
         """Canonical dotted name reached through import aliases, or None (fail closed)."""
+        return self._walk_dotted(node, lambda _node: None)
+
+    def _walk_dotted(
+        self, node: ast.AST, fallback: Callable[[ast.AST], str | None]
+    ) -> str | None:
+        """Walk Name/Attribute/Subscript alias chains, delegating other nodes to fallback."""
         if isinstance(node, ast.Name):
-            return self.aliases.get(node.id)
+            resolved = self.aliases.get(node.id)
+            return resolved if resolved is not None else fallback(node)
         if isinstance(node, ast.Attribute):
-            base = self.resolve_imported(node.value)
+            base = self._walk_dotted(node.value, fallback)
             return None if base is None else f"{base}.{node.attr}"
         if isinstance(node, ast.Subscript):
-            return self.resolve_imported(node.value)
-        return None
+            return self._walk_dotted(node.value, fallback)
+        return fallback(node)
+
+    def is_host_object_decorator(
+        self, target: ast.expr, is_external_source: Callable[[str], bool]
+    ) -> bool:
+        """Attribute on a host object whose constructor resolves to an external source."""
+        if not isinstance(target, ast.Attribute):
+            return False
+        root: ast.expr = target
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        constructor = self.host_object_constructors.get(root.id)
+        return constructor is not None and is_external_source(constructor)
 
     def module_dotted_name(self) -> str:
         dotted = self.path.replace("\\", "/").removesuffix(".py").replace("/", ".")
@@ -383,7 +398,7 @@ class ModuleChecker:
                 continue
             if self.has_ancestor(node, (ast.ClassDef,)) or self.has_ancestor(node, FUNCTION_NODES):
                 continue
-            if any(self.is_external_decorator(d) for d in node.decorator_list):
+            if any(self.is_host_entry_decorator(d) for d in node.decorator_list):
                 continue
             self.add(
                 node,
@@ -393,23 +408,12 @@ class ModuleChecker:
                 "entries are allowed)",
             )
 
-    def is_external_decorator(self, decorator: ast.expr) -> bool:
+    def is_host_entry_decorator(self, decorator: ast.expr) -> bool:
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
         canonical = self.module.resolve_imported(target)
         if canonical is not None and self.index.is_external_source(canonical):
             return True
-        return self.is_host_object_decorator(target)
-
-    def is_host_object_decorator(self, target: ast.expr) -> bool:
-        if not isinstance(target, ast.Attribute):
-            return False
-        root = target
-        while isinstance(root, ast.Attribute):
-            root = root.value
-        if not isinstance(root, ast.Name):
-            return False
-        constructor = self.module.host_object_constructors.get(root.id)
-        return constructor is not None and self.index.is_external_source(constructor)
+        return self.module.is_host_object_decorator(target, self.index.is_external_source)
 
     def check_imports(self) -> None:
         for node in ast.walk(self.module.tree):
