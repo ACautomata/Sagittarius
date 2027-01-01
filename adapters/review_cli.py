@@ -18,6 +18,7 @@ from adapters.review_publish import ReviewCommitPushGate
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.review_verify import (
+    EnvironmentVerificationPolicyLoader,
     LocalVerificationDeclarationParser,
     LocalVerificationFiles,
     LocalVerificationProcess,
@@ -29,6 +30,8 @@ from review.model import (
     AttachStopPolicy,
     ReconcileQuery,
     ReviewError,
+    ReviewFixPolicy,
+    ReviewPublishPolicy,
     ReviewLifecyclePolicy,
     ReviewPortError,
     ReviewPortErrorKind,
@@ -492,6 +495,11 @@ class ReviewCli:
     def run_prepare(self, args: argparse.Namespace) -> int:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review prepare 参数错误: {exc}"), file=sys.stderr)
+            return 2
         runner = SubprocessRunner()
         clock = self.clock
         executor = VerificationExecutor(
@@ -499,7 +507,7 @@ class ReviewCli:
             process=LocalVerificationProcess(),
             clock=clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         use_case = PrepareReviewFix(
             store=FileLoopStateStore.from_environment(),
@@ -509,6 +517,7 @@ class ReviewCli:
             clock=clock,
             executor=executor,
             codec=LedgerMarkerCodec(),
+            rules=ReviewFixPolicy(verification_rules=verification_policy),
         )
         try:
             report = use_case.execute(
@@ -536,13 +545,18 @@ class ReviewCli:
     def run_verify(self, args: argparse.Namespace) -> int:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review verify 参数错误: {exc}"), file=sys.stderr)
+            return 2
         runner = SubprocessRunner()
         executor = VerificationExecutor(
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         use_case = VerifyReviewFix(
             store=FileLoopStateStore.from_environment(),
@@ -550,6 +564,7 @@ class ReviewCli:
             git=LocalReviewGit(runner),
             clock=self.clock,
             executor=executor,
+            rules=ReviewFixPolicy(verification_rules=verification_policy),
         )
         try:
             report = use_case.execute(
@@ -617,12 +632,17 @@ class ReviewCli:
         store = self.store if self.store is not None else FileLoopStateStore.from_environment()
         github = GhReviewGateway(runner, cwd=start)
         git = LocalReviewGit(runner)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review publish 参数错误: {exc}"), file=sys.stderr)
+            return 2
         executor = VerificationExecutor(
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         waiter = WaitReviewLoop(
             store=store,
@@ -645,6 +665,7 @@ class ReviewCli:
             gate=ReviewCommitPushGate(runner),
             codec=LedgerMarkerCodec(),
             waiter=waiter,
+            rules=ReviewPublishPolicy(fix_rules=ReviewFixPolicy(verification_rules=verification_policy)),
         )
         try:
             report = use_case.execute(

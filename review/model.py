@@ -891,6 +891,18 @@ class ReviewLoop:
             self.wait_deadline_at = None
         return True
 
+    def resume_to_fixing(self, now: float) -> bool:
+        """Explicit resume of paused(verification-failed) back to fixing, preserving dirty scene."""
+
+        if self.status != LoopStatus.PAUSED or self.pause_reason != PauseReason.VERIFICATION_FAILED:
+            return False
+        self.status = LoopStatus.FIXING
+        self.pause_reason = None
+        self.notified_pause_reason = ""
+        self.updated_at = now
+        self.revoke_lease()
+        return True
+
     def mark_converged(self, now: float) -> bool:
         if self.is_terminal:
             return False
@@ -2022,10 +2034,15 @@ class VerificationInputs:
     package_scripts: tuple[tuple[str, str], ...] = ()
     present_files: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
+    make_prerequisites: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 class VerificationPolicy:
     """Pure native verification discovery, relevance ordering, and summary rules."""
 
+    PER_COMMAND_TIMEOUT_ENV = "SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS"
+    TOTAL_TIMEOUT_ENV = "SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS"
+    DEFAULT_PER_COMMAND_TIMEOUT_SECONDS = 180.0
+    DEFAULT_TOTAL_TIMEOUT_SECONDS = 600.0
     MAKE_TARGET_ORDER = ("test", "check", "lint", "typecheck")
     PACKAGE_SCRIPT_ORDER = ("test", "lint", "typecheck", "check")
     VISUAL_SUFFIXES = (
@@ -2052,8 +2069,8 @@ class VerificationPolicy:
 
     def __init__(
         self,
-        per_command_timeout_seconds: float = 180.0,
-        total_timeout_seconds: float = 600.0,
+        per_command_timeout_seconds: float = DEFAULT_PER_COMMAND_TIMEOUT_SECONDS,
+        total_timeout_seconds: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     ) -> None:
         self.per_command_timeout_seconds = per_command_timeout_seconds
         self.total_timeout_seconds = total_timeout_seconds
@@ -2087,7 +2104,7 @@ class VerificationPolicy:
                 VerificationCommand(("ctest", "--output-on-failure"), "CMakeLists.txt", "CMake/CTest 已声明构建测试入口")
             )
 
-        for target in self.selected_make_targets(inputs.make_targets):
+        for target in self.selected_make_targets(inputs.make_targets, inputs.make_prerequisites):
             make_group.append(
                 VerificationCommand(
                     argv=("make", target),
@@ -2120,9 +2137,42 @@ class VerificationPolicy:
             ordered.extend(group)
         return VerificationPlan(commands=tuple(ordered), changed_paths=tuple(inputs.changed_paths))
 
-    def selected_make_targets(self, make_targets: Sequence[str]) -> tuple[str, ...]:
+    def selected_make_targets(
+        self,
+        make_targets: Sequence[str],
+        prerequisites: Mapping[str, Sequence[str]] | Sequence[tuple[str, Sequence[str]]] = (),
+    ) -> tuple[str, ...]:
         declared = set(make_targets)
-        return tuple(t for t in self.MAKE_TARGET_ORDER if t in declared)
+        ordered = [t for t in self.MAKE_TARGET_ORDER if t in declared]
+        if isinstance(prerequisites, Mapping):
+            graph: dict[str, tuple[str, ...]] = {
+                str(target): tuple(deps) for target, deps in prerequisites.items()
+            }
+        else:
+            graph = {target: tuple(deps) for target, deps in prerequisites}
+        closures = {target: self._make_dependency_closure(target, graph) for target in ordered}
+        return tuple(
+            target
+            for target in ordered
+            if not any(
+                target in closures[other] and other not in closures[target]
+                for other in ordered
+                if other != target
+            )
+        )
+
+    def _make_dependency_closure(
+        self, target: str, graph: Mapping[str, tuple[str, ...]]
+    ) -> frozenset[str]:
+        seen: set[str] = set()
+        pending = list(graph.get(target, ()))
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(graph.get(current, ()))
+        return frozenset(seen)
 
     def declared_python_tools(self, inputs: VerificationInputs) -> tuple[str, ...]:
         tool_set = set(inputs.pyproject_tool_names)
@@ -2676,17 +2726,62 @@ class ReviewFixPolicy:
         if kind == VerificationOutcomeKind.FAILED:
             failed_records = [r for r in records if r.returncode != 0 or r.timed_out]
             first = failed_records[0] if failed_records else None
-            detail = ""
-            if first is not None:
-                detail = f"失败命令 {" ".join(first.command.argv)}，退出码={first.returncode}" + (
-                    "（超时）" if first.timed_out else ""
-                ) + f"；尾部摘要: {first.tail_summary[:400]}"
+            per_command = self.verification_rules.per_command_timeout_seconds
+            total = self.verification_rules.total_timeout_seconds
+            budget_caption = (
+                f"{VerificationPolicy.PER_COMMAND_TIMEOUT_ENV}（当前生效 {per_command:g} 秒）、"
+                f"{VerificationPolicy.TOTAL_TIMEOUT_ENV}（当前生效 {total:g} 秒）"
+            )
+            resume_hint = (
+                f"可操作提示：设置环境变量 {budget_caption} 调大验证预算后，显式执行 "
+                "`review resume <PR> --root <worktree> --session-id <id>` 回到 fixing，再重跑 `review verify`"
+            )
+            retained = (
+                "未提交现场原样保留（绝不自动丢弃、checkout 还原或 git stash；本步骤零提交零推送）；"
+                "paused(verification-failed) 可由显式 `review resume` 校验通过后回到 fixing 重试或继续改码"
+            )
+            if first is None:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        "原生验证失败（paused(verification-failed)）：未记录到具体失败命令记录",
+                        retained,
+                    ),
+                    (),
+                )
+            command_text = " ".join(first.command.argv)
+            if first.budget_exhausted:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        f"原生验证总超时预算耗尽（paused(verification-failed)）：总验证超时预算 {total:g} 秒已耗尽，"
+                        f"命令 {command_text} 未启动（退出码={first.returncode}）",
+                        f"{resume_hint}；或继续改码后按同样步骤重试",
+                        retained,
+                    ),
+                    (),
+                )
+            if first.timed_out:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        f"原生验证命令单命令超时（paused(verification-failed)）：命令 {command_text}，"
+                        f"退出码={first.returncode}（单命令超时预算 {per_command:g} 秒已用完，超时终止）；"
+                        f"尾部摘要: {first.tail_summary[:400]}",
+                        f"{resume_hint}；或继续改码后按同样步骤重试",
+                        retained,
+                    ),
+                    (),
+                )
             return (
                 PauseReason.VERIFICATION_FAILED,
                 (
-                    f"原生验证非零/超时失败（paused(verification-failed)）：{detail}",
-                    "现场有未提交改动，恢复前需显式处理干净并通过 resume 校验（绝不自动丢弃、checkout 还原或 git stash；本步骤零提交零推送）",
-                    "再次明确：恢复前需显式处理干净并通过 `resume` 校验（paused 只能由显式 resume 离开）。",
+                    f"原生验证命令真实非零失败（paused(verification-failed)）：命令 {command_text}，"
+                    f"退出码={first.returncode}；尾部摘要: {first.tail_summary[:400]}",
+                    "可继续改码后重跑 `review verify`，或显式执行 "
+                    "`review resume <PR> --root <worktree> --session-id <id>` 回到 fixing 后重试"
+                    "（未提交现场原样保留，绝不自动丢弃或 git stash）",
+                    retained,
                 ),
                 (),
             )
@@ -2777,6 +2872,7 @@ class CommandExecutionRecord:
     returncode: int
     tail_summary: str
     timed_out: bool = False
+    budget_exhausted: bool = False
 
 @dataclass(frozen=True)
 class VerifyQuery:
@@ -3741,6 +3837,7 @@ class ResumeReport:
     ledger_status: str = ""
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    resumed_fixing: bool = False
 
 class ResumePolicy:
     """Domain rules for explicit `review resume` pre-write validation and Ledger alignment."""
@@ -3863,12 +3960,21 @@ class ResumePolicy:
                 f"repo_root={loop.repo_root}，实际 git top_level={root_resolved}"
             )
 
+        verification_retry = (
+            loop.status == LoopStatus.PAUSED and loop.pause_reason == PauseReason.VERIFICATION_FAILED
+        )
         if facts.dirty_entries:
             preview = "; ".join(facts.dirty_entries[:5])
-            failures.append(
-                f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
-                "绝不运行 git stash / checkout -- . / reset --hard，请先人工处理干净"
-            )
+            if verification_retry:
+                notes.append(
+                    f"paused(verification-failed) 显式 resume 回到 fixing 保留未提交现场（共 {len(facts.dirty_entries)} 项：{preview}）；"
+                    "不 stash、不丢弃、不自动提交"
+                )
+            else:
+                failures.append(
+                    f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
+                    "绝不运行 git stash / checkout -- . / reset --hard，请先人工处理干净"
+                )
 
         if pr is None:
             failures.append(f"目标 PR 远端详情读取失败，无法完成恢复前校验: {facts.pr_error or '未知错误'}")

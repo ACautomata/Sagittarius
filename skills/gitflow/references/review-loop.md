@@ -59,11 +59,17 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 - 存在本会话可恢复循环记录且 `session_id` 匹配、状态允许 `can_resume`、当前 session 槽位未被其他活跃循环占用（被占时先 `attach` 切换或停止另一循环）。
 - `gh` 认证可用且当前用户具 `write`/`maintain`/`admin` 评论/label 权限。
 - 无 `secret-missing` 本地禁用标记：`secret-missing` 暂停必须先在 GitHub 配好 secret 并重跑 `init` 清除标记，`resume` 不绕过。
-- `--root` 解析路径与循环记录的 `worktree`（及 `repo_root`）一致；工作区完全干净（含 staged/unstaged/untracked；绝不自动 `git stash`/`checkout -- .`/`reset --hard`，提示用户先处理干净）。
+- `--root` 解析路径与循环记录的 `worktree`（及 `repo_root`）一致；工作区完全干净（含 staged/unstaged/untracked；绝不自动 `git stash`/`checkout -- .`/`reset --hard`，提示用户先处理干净）。**例外**：循环为 `paused(verification-failed)` 时允许保留未提交现场（dirty 不再构成失败项，只记为说明），因为该暂停的显式 `resume` 是验证重试路径。
 - PR 远端详情读取成功，本地 origin 与 PR 仓库均等于循环绑定仓库；PR head 分支未变且当前本地分支非 detached、属于循环记录分支并通过映射检查（`worktree-*` 同样需同源上游证据）。
 - **本地 `HEAD == 远端 headRefOid`**（不一致即拒绝）。
 - 无未解决人工 `CHANGES_REQUESTED`/代码修改要求/异议/歧义评论；无合并冲突（`merge-conflict`）或落后 base 需 rebase（`needs-rebase`，绝不自动 merge base 或 rebase）；Ledger `round`/`status` 允许继续（关闭后重开的 PR 过检后可允许）。
 - 通过后若当前 head 与暂停前不同则重置该 head 的累计 30 分钟计时、Ledger 游标与已通知暂停去重标记；`review-standard-changed` 通过时写入新评审标准快照。成功进入 `watching` 并打印/进入共享 `review wait`。
+
+### `paused(verification-failed)` 显式 resume 重试（零远端写）
+
+- 仅当循环 `status == paused` 且 `pause_reason == verification-failed` 时，门禁通过后不修补 label、不发任何远端评论/label、不触发评审（零远端写），直接 `resume_to_fixing` 回到 `fixing` 并清除 `pause_reason`/`notified_pause_reason`、撤销租约、更新 `updated_at`，`save_batch` 保存。
+- 恢复报告 `resumed_fixing=true`，输出改为 `review verify` 重跑入口与重试说明（不打印误导性的 `review wait` 入口）；提示保留未提交现场，可先调大 `SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS` / `SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS` 预算或继续改码后重跑 `review verify`。
+- 其他所有门禁（认证/权限、secret 禁用、slot、worktree、分支映射、`HEAD == 远端 headRefOid`、PR open/非 draft、merge/rebase、人工阻塞、Ledger 轮次、快照）保持原样；其他 pause reason 的 dirty 仍按 `dirty-worktree` 拒绝。
 
 ### 恢复时的 label 与远端评论规则
 
@@ -86,6 +92,12 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
   3. 某 `paused` reason 的**首次**通知（游标/暂停标记去重，同一原因不重复唤醒）；
   4. 540s 段自然到期且 30 分钟预算未耗尽（stderr 给出精确 `review wait ... --wait-generation <next_gen>` 续等命令，原样执行；续等消耗 **0** 评审轮次）。
 - **静默 `exit 0` 的典型情形**：无关 Bash 命令、重放的 `tool_use_id`（有界去重持久化）、重复 PR/head/游标观察、过期 head 的评审（`过期评审` 绝不驱动修复）、未变化的 Ledger 轮次、已通知过的暂停、已暂停/终态循环、过期 generation。直接 CLI 调 `review wait` 时本地/用法/port 读取错误返回退出码 `1` 及脱敏诊断（PostToolUse hook 包装层把内部错误映射为非阻塞 `0`）。
+
+## `review verify` 预算、Makefile 去重与失败诊断
+
+- 验证预算默认单命令 **180s**、总计 **600s**；`SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS` 与 `SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS` 可调（常量定义在 `VerificationPolicy`，缺失/空白用默认值；非数字、NaN/inf、`<= 0` 报 `review <cmd> 参数错误` 并以退出码 `2` 结束，无 traceback）。`prepare`/`verify`/`publish` 共用同一加载后的策略。
+- Makefile 规则行解析目标前置依赖（跳过 recipe、`#` 注释与含 `$`/`=`/`%`/`|` 或以 `.` 开头的 token；同目标多规则合并去重保序）；若已选目标 `t` 落在另一已选目标 `s` 的传递依赖闭包内且 `s` 不在 `t` 的闭包内（防环），则 `t` 冗余不再运行（如 `check: lint gitflow-selfcheck test` 只跑 `make check`），独立目标保留。
+- 验证失败诊断区分三类：真实非零失败（命令、退出码、尾部摘要，可继续改码或 `review resume` 回 fixing 重试）；单命令超时（命令 argv、生效单命令预算值、退出码 124）；总预算耗尽（`budget_exhausted`：生效总预算值与该命令未启动）。超时类提示两个环境变量名与当前生效值，并提示调大预算后显式 `review resume <PR> --root <worktree> --session-id <id>` 回到 fixing 再重跑 `review verify`。未提交现场原样保留，绝不自动丢弃/checkout/git stash，零提交零推送。
 
 ## 评审循环不可协商边界（model/use case 与 hook 强制执行）
 
