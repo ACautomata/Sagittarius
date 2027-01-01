@@ -7,8 +7,10 @@
 #   PY201 Rule 2: bases must be typing.Protocol/abc.ABC (or classes inheriting only those),
 #         builtin/user-defined Exception, NamedTuple/TypedDict/Enum, or an external host
 #         interface (import-resolved dotted name whose module is not a project module).
-#   PY301 Rule 3: > max_instance_attributes `self.<attr>` (or __slots__) on non-data classes
-#         (@dataclass, NamedTuple, TypedDict, Enum, exempt_attribute_bases are exempt).
+#   PY301 Rule 3: > max_instance_attributes `self.<attr>` (or __slots__) on non-exempt classes;
+#         @dataclass / NamedTuple / TypedDict / Enum declarations and classes inheriting an
+#         external host interface (import-resolved base whose module is not a project module)
+#         are exempt.
 #   PY302 Rule 3: untyped `dict` assigned to self.context / self.state / self.data / self.options.
 #   PY401 Rule 4: class names starting with `_` or matching generic helper/utility names.
 #   PY402 Rule 4: nested classes unless pure declarative metadata (field/assignment
@@ -27,11 +29,6 @@
 [checks]
 # Rule 3: maximum number of distinct self.<attr> instance attributes on a non-exempt class.
 max_instance_attributes = 10
-
-# Rule 3: extra pure-data / schema / ORM base classes exempt from the instance-attribute limit.
-exempt_attribute_bases = [
-  "pydantic.BaseModel",
-]
 
 # Rule 5: directories that are never treated as Python packages during package-name checks.
 excluded_dirs = [
