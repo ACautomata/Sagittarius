@@ -234,13 +234,16 @@ class ProjectIndex:
         self.modules: dict[str, ModuleInfo] = {}
         self.by_name: dict[str, list[tuple[str, ast.ClassDef]]] = {}
         self.by_module: dict[str, dict[str, ast.ClassDef]] = {}
-        self.module_dotted_names: set[str] = set()
+        self.module_name_suffixes: set[str] = set()
         self.interface_cache: dict[tuple[str, str], bool] = {}
         self.exception_cache: dict[tuple[str, str], bool] = {}
 
     def add_module(self, module: ModuleInfo) -> None:
         self.modules[module.path] = module
-        self.module_dotted_names.add(module.module_dotted_name())
+        name_parts = module.module_dotted_name().split(".")
+        self.module_name_suffixes.update(
+            ".".join(name_parts[start:]) for start in range(len(name_parts))
+        )
         classes = {n.name: n for n in module.tree.body if isinstance(n, ast.ClassDef)}
         self.by_module[module.path] = classes
         for name, cls in classes.items():
@@ -257,11 +260,9 @@ class ProjectIndex:
         if canonical == "builtins" or canonical.startswith("builtins."):
             return False
         parts = canonical.split(".")
-        prefixes = {".".join(parts[:length]) for length in range(1, len(parts))}
         return not any(
-            name == prefix or name.endswith(f".{prefix}")
-            for prefix in prefixes
-            for name in self.module_dotted_names
+            ".".join(parts[:length]) in self.module_name_suffixes
+            for length in range(1, len(parts))
         )
 
     def find_local_class(self, from_path: str, dotted: str) -> tuple[str, ast.ClassDef] | None:
@@ -588,7 +589,7 @@ class ModuleChecker:
     def check_attributes(self, cls: ast.ClassDef) -> None:
         instance_attrs, bag_nodes = self.collect_instance_attrs(cls)
         limit = self.config.max_instance_attributes
-        if not self.is_attribute_limit_exempt(cls) and len(instance_attrs) > limit:
+        if len(instance_attrs) > limit and not self.is_attribute_limit_exempt(cls):
             attrs_preview = ", ".join(sorted(instance_attrs))
             self.add(
                 cls,
