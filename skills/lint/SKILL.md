@@ -58,5 +58,5 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" gitflow push [<refspec>...] [--delete] [-
 
 规则码速查（含义与修改方向）：
 
-- **Python**：`PY000` 语法错误；`PY101` 模块级自由函数（除 `main`）/lambda；`PY201` 非允许继承；`PY301` 实例属性超 10（非豁免类）；`PY302` `self.context` 等无结构 dict 属性袋；`PY401` helper/下划线类名；`PY402` 嵌套或函数内类（`Config`/`Meta` 除外）；`PY403` 纯静态工具袋类；`PY501` 包目录含下划线；`PY601`–`PY603` 相对/`try` 内/函数或类体内 import。
+- **Python**：`PY000` 语法错误；`PY101` 模块级自由函数（除 `main`）/lambda；`PY201` 非允许继承；`PY301` 实例属性超 10（非豁免类）；`PY302` `self.context` 等无结构 dict 属性袋；`PY401` helper/下划线类名；`PY402` 嵌套或函数内类（纯声明式元数据嵌套类除外）；`PY403` 纯静态工具袋类；`PY501` 包目录含下划线；`PY601`–`PY603` 相对/`try` 内/函数或类体内 import。
 - **Git Flow**：`GF101` 保护分支直提/`--protected-only` 不符，`GF102` 命名正则，`GF103` 超 72，`GF104` 流向（`feature`→`develop`、`release`/`hotfix`→`main`、白名单 `main`→`develop`），`GF105` 直推保护分支，`GF106` 起点/无共同祖先/无领先提交；`GF201` 格式/类型，`GF202` scope（`[a-z0-9][a-z0-9._/-]*`），`GF203` header 超 100，`GF204` 尾句号，`GF205` 空消息/首尾空格/第二行非空（merge 与 `Revert "..."` 豁免格式类检查）；`GF301` 手动删保护/短期分支（`support/*` 不受此限，本地 `git branch -D` 限非保护分支）；`GF401` 缺 issue 引用/URL（同步 PR 也须 URL 引用）；`GF402` 合并方式（须 `--squash` 或同步 `--merge`）；`GF501` `worktree-*` 推同名远端或作 PR head（改用 `HEAD:refs/heads/feature/issue-<N>-<slug>` 映射）。

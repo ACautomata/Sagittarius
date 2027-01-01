@@ -14,7 +14,8 @@ class PythonRulesModelTest(unittest.TestCase):
     ) -> set[str]:
         cfg = config or PythonRulesConfig()
         rules = PythonRules(cfg)
-        return {v.code for v in rules.lint_sources({path: source}, [path])}
+        violations = rules.check_sources({path: source}, {path: source}, [path])
+        return {v.code for v in violations}
 
     def test_config_defaults_match_bundled_framework_bases(self) -> None:
         cfg = PythonRulesConfig()
@@ -156,10 +157,34 @@ class PythonRulesModelTest(unittest.TestCase):
         self.assertIn("PY401", self.codes("class StringHelper:\n    def foo(self):\n        pass\n"))
         self.assertIn("PY401", self.codes("class GitSupport:\n    def run(self):\n        pass\n"))
         self.assertIn("PY401", self.codes("class _Parser:\n    pass\n"))
-        self.assertIn("PY402", self.codes("class Outer:\n    class Inner:\n        pass\n"))
-        self.assertNotIn("PY402", self.codes("class Outer:\n    class Config:\n        pass\n"))
         self.assertIn("PY402", self.codes("def f():\n    class Local:\n        pass\n    return Local\n"))
         self.assertIn("PY403", self.codes("class Math:\n    @staticmethod\n    def add(a, b):\n        return a + b\n"))
+
+    def test_rule4_declarative_nested_class_exempt_any_name(self) -> None:
+        src = (
+            "class Outer:\n"
+            "    class Metadata:\n"
+            "        ordering = ['id']\n"
+            "        verbose = True\n"
+            "    class Settings:\n"
+            "        timeout: int = 30\n"
+        )
+        self.assertNotIn("PY402", self.codes(src))
+        self.assertNotIn("PY402", self.codes("class Outer:\n    class Meta:\n        ordering = ['id']\n"))
+        self.assertNotIn("PY402", self.codes("class Outer:\n    class Config:\n        pass\n"))
+
+    def test_rule4_nested_class_with_methods_or_bases_rejected(self) -> None:
+        with_method = "class Outer:\n    class Inner:\n        def run(self):\n            pass\n"
+        self.assertIn("PY402", self.codes(with_method))
+        with_base = "class Outer:\n    class Inner(Base):\n        x = 1\n"
+        self.assertIn("PY402", self.codes(with_base))
+        with_non_declaration = "class Outer:\n    class Inner:\n        x = 1\n        if x:\n            pass\n"
+        self.assertIn("PY402", self.codes(with_non_declaration))
+
+    def test_rule4_function_local_class_still_rejected(self) -> None:
+        self.assertIn("PY402", self.codes("def f():\n    class Local:\n        pass\n    return Local\n"))
+        method_local = "class Outer:\n    def f(self):\n        class Local:\n            x = 1\n        return Local\n"
+        self.assertIn("PY402", self.codes(method_local))
 
     def test_rule4_protocol_only_static_methods_exempt_from_py403(self) -> None:
         src = (
