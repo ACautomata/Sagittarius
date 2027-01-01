@@ -325,6 +325,32 @@ class PythonRulesModelTest(unittest.TestCase):
             self.codes("import torch.nn\nclass Net(torch.nn.Module):\n    pass\n", config=legacy_cfg),
         )
 
+    def test_rule2_stdlib_host_interfaces_are_not_shadowed_by_nested_module_names(self) -> None:
+        sources = {
+            "foo/http.py": "class LocalBase:\n    pass\n",
+            "bar/html.py": "class LocalBase:\n    pass\n",
+            "service.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "from html.parser import HTMLParser\n"
+                "class Handler(BaseHTTPRequestHandler):\n    pass\n"
+                "class Extractor(HTMLParser):\n    pass\n"
+            ),
+        }
+        violations = PythonRules(PythonRulesConfig()).check_sources(
+            {"service.py": sources["service.py"]}, sources, ["service.py"]
+        )
+        self.assertEqual([], violations)
+
+    def test_rule2_nested_local_modules_still_fail_closed(self) -> None:
+        sources = {
+            "foo/http.py": "class LocalBase:\n    pass\n",
+            "service.py": "from foo.http import LocalBase\nclass Child(LocalBase):\n    pass\n",
+        }
+        violations = PythonRules(PythonRulesConfig()).check_sources(
+            {"service.py": sources["service.py"]}, sources, ["service.py"]
+        )
+        self.assertEqual(["PY201"], [v.code for v in violations])
+
     def test_rule2_unresolved_bare_base_fails_closed(self) -> None:
         self.assertIn("PY201", self.codes("class Book(Model):\n    pass\n"))
         self.assertIn("PY201", self.codes("import torch.nn\nclass Net(Module):\n    pass\n"))

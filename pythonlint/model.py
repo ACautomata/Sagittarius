@@ -235,14 +235,19 @@ class ProjectIndex:
         self.by_name: dict[str, list[tuple[str, ast.ClassDef]]] = {}
         self.by_module: dict[str, dict[str, ast.ClassDef]] = {}
         self.module_name_suffixes: set[str] = set()
+        self.root_module_names: set[str] = set()
         self.interface_cache: dict[tuple[str, str], bool] = {}
         self.exception_cache: dict[tuple[str, str], bool] = {}
 
     def add_module(self, module: ModuleInfo) -> None:
         self.modules[module.path] = module
         name_parts = module.module_dotted_name().split(".")
+        if len(name_parts) == 1:
+            self.root_module_names.add(name_parts[0])
         self.module_name_suffixes.update(
-            ".".join(name_parts[start:]) for start in range(len(name_parts))
+            ".".join(name_parts[start:])
+            for start in range(len(name_parts))
+            if len(name_parts) - start > 1
         )
         classes = {n.name: n for n in module.tree.body if isinstance(n, ast.ClassDef)}
         self.by_module[module.path] = classes
@@ -260,9 +265,11 @@ class ProjectIndex:
         if canonical == "builtins" or canonical.startswith("builtins."):
             return False
         parts = canonical.split(".")
+        if parts[0] in self.root_module_names:
+            return False
         return not any(
             ".".join(parts[:length]) in self.module_name_suffixes
-            for length in range(1, len(parts))
+            for length in range(2, len(parts))
         )
 
     def find_local_class(self, from_path: str, dotted: str) -> tuple[str, ast.ClassDef] | None:
