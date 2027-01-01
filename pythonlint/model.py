@@ -21,7 +21,7 @@ from __future__ import annotations
 import ast
 import builtins
 import fnmatch
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -57,6 +57,7 @@ BUILTIN_EXCEPTION_NAMES = frozenset(
     for name, obj in vars(builtins).items()
     if isinstance(obj, type) and issubclass(obj, BaseException)
 ) | {"BaseException"}
+SOURCE_ROOT_NAMES = frozenset({"src"})
 DEFAULT_EXCLUDED_DIRS = [
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
     "build", "dist", ".tox", ".nox", ".mypy_cache", ".pytest_cache",
@@ -224,26 +225,56 @@ class ModuleInfo:
         constructor = self.host_object_constructors.get(root.id)
         return constructor is not None and is_external_source(constructor)
 
-    def module_dotted_name(self) -> str:
-        dotted = self.path.replace("\\", "/").removesuffix(".py").replace("/", ".")
-        return dotted.removesuffix(".__init__")
-
 
 class ProjectIndex:
-    def __init__(self) -> None:
+    def __init__(self, paths: Iterable[str] = ()) -> None:
         self.modules: dict[str, ModuleInfo] = {}
         self.by_name: dict[str, list[tuple[str, ast.ClassDef]]] = {}
         self.by_module: dict[str, dict[str, ast.ClassDef]] = {}
-        self.module_name_suffixes: set[str] = set()
+        self.module_names_by_path: dict[str, set[str]] = {}
+        self.project_module_names: set[str] = set()
+        self.known_paths: set[str] = {
+            path.replace("\\", "/").removeprefix("./") for path in paths
+        }
         self.interface_cache: dict[tuple[str, str], bool] = {}
         self.exception_cache: dict[tuple[str, str], bool] = {}
 
+    def module_names_for(self, path: str) -> set[str]:
+        """Importable dotted names for one project module.
+
+        Names come from the repository-root path and, when the module lives
+        under a non-package ``src`` directory, from that source root. Arbitrary
+        path suffixes are never registered as top-level module names, so a
+        module such as ``foo/http.py`` is ``foo.http`` and never shadows the
+        stdlib top-level ``http`` package.
+        """
+        normalized = path.replace("\\", "/").removeprefix("./")
+        if normalized.endswith(".py"):
+            parts = normalized.removesuffix(".py").split("/")
+        else:
+            parts = normalized.split("/")
+        if not parts or not all(parts):
+            return set()
+        module_parts = parts[:-1] if parts[-1] == "__init__" else parts
+        if not module_parts:
+            return set()
+        names = {".".join(module_parts)}
+        for index in range(len(parts) - 2, -1, -1):
+            if parts[index] not in SOURCE_ROOT_NAMES:
+                continue
+            if "/".join(parts[: index + 1]) + "/__init__.py" in self.known_paths:
+                continue
+            relative = module_parts[index + 1 :]
+            if relative:
+                names.add(".".join(relative))
+            break
+        return names
+
     def add_module(self, module: ModuleInfo) -> None:
         self.modules[module.path] = module
-        name_parts = module.module_dotted_name().split(".")
-        self.module_name_suffixes.update(
-            ".".join(name_parts[start:]) for start in range(len(name_parts))
-        )
+        names = self.module_names_for(module.path)
+        self.module_names_by_path[module.path] = names
+        self.project_module_names.update(names)
         classes = {n.name: n for n in module.tree.body if isinstance(n, ast.ClassDef)}
         self.by_module[module.path] = classes
         for name, cls in classes.items():
@@ -252,8 +283,10 @@ class ProjectIndex:
     def is_external_source(self, canonical: str) -> bool:
         """True when the dotted name lives outside this project's module index.
 
-        Builtin names never count as a host interface, and names without a module
-        part cannot be attributed to an external package (fail closed).
+        A name belongs to the project only when one of its module prefixes is a
+        full importable name of a project module. Builtin names never count as
+        a host interface, and names without a module part cannot be attributed
+        to an external package (fail closed).
         """
         if "." not in canonical:
             return False
@@ -261,7 +294,7 @@ class ProjectIndex:
             return False
         parts = canonical.split(".")
         return not any(
-            ".".join(parts[:length]) in self.module_name_suffixes
+            ".".join(parts[:length]) in self.project_module_names
             for length in range(1, len(parts))
         )
 
@@ -274,11 +307,8 @@ class ProjectIndex:
             return candidates[0] if len(candidates) == 1 else None
         module_part, class_name = dotted.rsplit(".", 1)
         for mod_path, cls in self.by_name.get(class_name, []):
-            info = self.modules.get(mod_path)
-            if info is not None:
-                own_dotted = info.module_dotted_name()
-                if own_dotted == module_part or own_dotted.endswith(f".{module_part}"):
-                    return mod_path, cls
+            if module_part in self.module_names_by_path.get(mod_path, set()):
+                return mod_path, cls
         return None
 
     def is_interface_class(self, mod_path: str, cls: ast.ClassDef, visiting: frozenset[str]) -> bool:
@@ -638,7 +668,7 @@ class PythonRules:
         context: dict[str, str],
         package_paths: list[str],
     ) -> list[Violation]:
-        index = ProjectIndex()
+        index = ProjectIndex([*context, *sources])
         for path, source in sorted(context.items()):
             try:
                 index.add_module(ModuleInfo.build(path, source))

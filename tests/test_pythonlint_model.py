@@ -345,6 +345,97 @@ class PythonRulesModelTest(unittest.TestCase):
             "PY201", self.codes("import builtins\nclass Bag(builtins.dict):\n    pass\n")
         )
 
+    def test_rule2_project_modules_ending_in_http_or_html_do_not_shadow_stdlib(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "foo/http.py": "class LocalBase:\n    pass\n",
+            "bar/html.py": "class LocalHtmlBase:\n    pass\n",
+            "handler.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    pass\n"
+            ),
+            "parser.py": (
+                "from html.parser import HTMLParser\n"
+                "class Parser(HTMLParser):\n"
+                "    pass\n"
+            ),
+        }
+        violations = rules.check_sources(
+            {"handler.py": sources["handler.py"], "parser.py": sources["parser.py"]},
+            sources,
+            ["handler.py", "parser.py"],
+        )
+        self.assertNotIn("PY201", {v.code for v in violations})
+
+    def test_rule2_project_packages_ending_in_http_or_html_do_not_shadow_stdlib(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "foo/http/__init__.py": "class LocalBase:\n    pass\n",
+            "bar/html/__init__.py": "class LocalHtmlBase:\n    pass\n",
+            "handler.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    pass\n"
+            ),
+            "parser.py": (
+                "from html.parser import HTMLParser\n"
+                "class Parser(HTMLParser):\n"
+                "    pass\n"
+            ),
+        }
+        violations = rules.check_sources(
+            {"handler.py": sources["handler.py"], "parser.py": sources["parser.py"]},
+            sources,
+            ["handler.py", "parser.py"],
+        )
+        self.assertNotIn("PY201", {v.code for v in violations})
+
+    def test_rule2_project_modules_ending_in_http_or_html_still_reject_local_bases(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "foo/http.py": "class LocalBase:\n    pass\n",
+            "bar/html/__init__.py": "class LocalHtmlBase:\n    pass\n",
+            "service.py": (
+                "from foo.http import LocalBase\n"
+                "from bar.html import LocalHtmlBase\n"
+                "class Service(LocalBase):\n"
+                "    pass\n"
+                "class Page(LocalHtmlBase):\n"
+                "    pass\n"
+            ),
+        }
+        violations = rules.check_sources(
+            {"service.py": sources["service.py"]}, sources, ["service.py"]
+        )
+        py201 = [v for v in violations if v.code == "PY201"]
+        self.assertEqual(2, len(py201))
+
+    def test_rule2_src_layout_module_identities(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "packages/common/src/sextans/__init__.py": "",
+            "packages/common/src/sextans/common/__init__.py": "",
+            "packages/common/src/sextans/common/http.py": "class LocalBase:\n    pass\n",
+            "packages/common/src/sextans/adapters/handler.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    pass\n"
+            ),
+            "packages/common/src/sextans/adapters/consumer.py": (
+                "from sextans.common.http import LocalBase\n"
+                "class Consumer(LocalBase):\n"
+                "    pass\n"
+            ),
+        }
+        linted = [
+            "packages/common/src/sextans/adapters/handler.py",
+            "packages/common/src/sextans/adapters/consumer.py",
+        ]
+        violations = rules.check_sources({p: sources[p] for p in linted}, sources, linted)
+        py201_paths = [v.path for v in violations if v.code == "PY201"]
+        self.assertEqual(["packages/common/src/sextans/adapters/consumer.py"], py201_paths)
+
     def test_rule2_exception_hierarchy_still_allowed(self) -> None:
         src = (
             "from fastapi import HTTPException\n"
