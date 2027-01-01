@@ -1,7 +1,7 @@
 {
   "name": "sagittarius",
   "description": "Unified Git Flow, Conventional Commits, Python OOP AST lint, explicit auto-mode rule sync, and default read-only AI review workflow bootstrap.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": {
     "name": "ACautomata"
   },
