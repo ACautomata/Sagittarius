@@ -3,7 +3,8 @@
 # Sagittarius never reads or writes a target repository's python-rules.toml.
 #
 # Deterministic AST coverage:
-#   PY101 Rule 1: module-level `def` other than `main`, or module-level `lambda` assignment.
+#   PY101 Rule 1: module-level `def` other than `main` or one directly decorated by an
+#         external-source host-entry decorator, or module-level `lambda` assignment.
 #   PY201 Rule 2: bases must be typing.Protocol/abc.ABC (or classes inheriting only those),
 #         builtin/user-defined Exception, NamedTuple/TypedDict/Enum, or an external host
 #         interface (import-resolved dotted name whose module is not a project module).

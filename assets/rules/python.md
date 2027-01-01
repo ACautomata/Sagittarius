@@ -17,7 +17,7 @@ Applies to all `*.py` files.
 **Host entry (宿主入口).** A module-level `def` other than `main` is also allowed when it is directly decorated by a decorator from an external source, judged by the same source rule as Rule 2:
 
 * an import alias that resolves to a full dotted name whose module is outside this project's module index (for example `from langchain_core.tools import tool` followed by `@tool`), including the call form `@tool()` and the module-qualified form `@fastmcp.tool()`;
-* an attribute on a host object created by a single-hop module-level assignment `name = <call expression>` whose constructor resolves to an external source (for example `mcp = FastMCP(...)` followed by `@mcp.tool()`). Only a single hop within the same module counts.
+* an attribute on a host object created by a single-hop module-level assignment, either `name = <call expression>` or annotated `name: T = <call expression>`, whose constructor resolves to an external source (for example `mcp = FastMCP(...)` followed by `@mcp.tool()`). Only a single hop within the same module counts.
 
 Decorators from project-local code, unresolved names, and multi-hop or cross-file assignments are not host entries: they fail closed and still violate Rule 1.
 
@@ -57,7 +57,7 @@ Decorators from project-local code, unresolved names, and multi-hop or cross-fil
 * Do not create generic helper, utility, support, common, miscellaneous, or convenience classes.
 * Do not create classes named `Helper`, `Utils`, `Utility`, `Common`, `Misc`, `Tools`, or equivalent variations.
 * Do not create module-private classes whose names begin with an underscore, such as `_Parser` or `_State`.
-* A class nested directly inside another class body is allowed only as pure declarative metadata (a `Meta`/`Config`-style block, regardless of its name): its body may contain only field/assignment declarations, with no methods (`def`) and no base classes. A nested class that defines methods or inherits from a base class is forbidden; define it at module level. Classes defined inside functions or methods are always forbidden.
+* A class nested directly inside another class body is allowed only as pure declarative metadata (a `Meta`/`Config`-style block, regardless of its name): its body may contain only field/assignment declarations, a docstring, or `pass`, with no methods (`def`) and no base classes. A nested class that defines methods or inherits from a base class is forbidden; define it at module level. Classes defined inside functions or methods are always forbidden.
 * Do not extract code into a class merely to reduce method length or satisfy another structural rule.
 * Before introducing a class, its name must clearly answer: **What concept or architectural role does this object represent?**
 * If no precise modeling name exists, redesign the responsibility instead of creating a generic class.
