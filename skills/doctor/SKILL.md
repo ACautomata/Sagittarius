@@ -21,7 +21,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/cli.py" doctor --root <目标仓库路径>
 
 1. **用户 settings 规则同步状态**
    - `未找到用户 settings`：尚未同步，输出建议运行 `/sagittarius:sync`。
-   - `autoMode.soft_deny` 与 `autoMode.hard_deny`：各查缺失数（当前 7 条 soft、1 条 hard `File Write Roots`）与旧条目数，均为 0 才显示 `已全部同步`，否则用 ` / ` 拼接非零的 `缺少 N 条` / `存在 M 条待清理旧条目`。旧条目来自 **18 条 legacy 白名单**（含退役 `Worktree Isolation`），在两个数组分别按白名单字符串是否出现计数（同串重复只计一次）——手动在两数组间搬动退役规则不跑 `sync` 仍会报待清理。
+   - `autoMode.soft_deny` 与 `autoMode.hard_deny`：各查缺失数（当前 7 条 soft、1 条 hard `File Write Roots`）与旧条目数，均为 0 才显示 `已全部同步`，否则用 ` / ` 拼接非零的 `缺少 N 条` / `存在 M 条待清理旧条目`。旧条目来自 **20 条 legacy 白名单**（含退役 `Worktree Isolation` 与 0.4.0 改写前的 `Depend on Ports` / `Class Shape` 两条旧文案），在两个数组分别按白名单字符串是否出现计数（同串重复只计一次）——手动在两数组间搬动退役规则不跑 `sync` 仍会报待清理。
    - `permissions.deny`：只报 13 个禁用工具缺失条数（`已全部同步` 或 `缺少 N 条`），不查 `"$defaults"` 或 legacy。
    - 有缺失或旧条目时：把 doctor 的建议转告用户（请用户显式运行 `/sagittarius:sync`），自己只给建议不代执行。
    - 输出 `用户 settings 读取/校验未通过（doctor 未修改文件）：`（JSON 语法或字段结构非法）后仍继续仓库分节：告知用户文件未被改动，需先手动修复 settings 格式再考虑同步。

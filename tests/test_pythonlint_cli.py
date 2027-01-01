@@ -214,6 +214,12 @@ class PythonLintCliTest(unittest.TestCase):
         loader = PythonRulesLoader()
         cfg = loader.load()
         self.assertEqual(10, cfg.max_instance_attributes)
+        self.assertFalse(hasattr(cfg, "allowed_bases"))
+        bundled_text = BUNDLED_CONFIG_PATH.read_text(encoding="utf-8")
+        bundled_checks = tomllib.loads(bundled_text)["checks"]
+        self.assertNotIn("allowed_bases", bundled_checks)
+        self.assertNotIn("exempt_attribute_bases", bundled_checks)
+        self.assertNotIn("pydantic", bundled_text)
         self.assertTrue(BUNDLED_CONFIG_PATH.is_file())
         self.assertEqual(PLUGIN_ROOT / "config" / "python-rules.toml", BUNDLED_CONFIG_PATH)
 
@@ -229,6 +235,16 @@ class PythonLintCliTest(unittest.TestCase):
             wrong_type.write_text('[checks]\nmax_instance_attributes = "many"\n', encoding="utf-8")
             with self.assertRaises(ValueError):
                 loader.load(wrong_type)
+            legacy = base / "legacy.toml"
+            legacy.write_text(
+                '[checks]\nallowed_bases = ["legacy.Base"]\n'
+                'exempt_attribute_bases = ["pydantic.BaseModel"]\n',
+                encoding="utf-8",
+            )
+            legacy_cfg = loader.load(legacy)
+            self.assertEqual(10, legacy_cfg.max_instance_attributes)
+            self.assertFalse(hasattr(legacy_cfg, "allowed_bases"))
+            self.assertFalse(hasattr(legacy_cfg, "exempt_attribute_bases"))
 
 
 if __name__ == "__main__":

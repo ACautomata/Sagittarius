@@ -182,7 +182,7 @@ class PluginEndToEndSmokeTest(unittest.TestCase):
             self.assertEqual(settings_initial_hash, self.sha256(sandbox.settings_path))
 
             # 4) Only explicit sync CLI writes user settings; remove restores plugin entries exactly.
-            self.assertEqual((7, 1, 13, 18), (
+            self.assertEqual((7, 1, 13, 20), (
                 len(rules.soft_deny),
                 len(rules.hard_deny),
                 len(rules.permissions_deny),

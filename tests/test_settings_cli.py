@@ -155,7 +155,7 @@ class SettingsSyncCliTest(unittest.TestCase):
             d3 = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual([DEFAULTS_MARKER, *rules.soft_deny], d3["autoMode"]["soft_deny"])
 
-    def test_cleanup_18_preserves_pstack_custom_and_second_run(self) -> None:
+    def test_cleanup_legacy_whitelist_preserves_pstack_custom_and_second_run(self) -> None:
         rules = SettingsRulesLoader().load()
         with tempfile.TemporaryDirectory() as tmp:
             env, path, work = HARNESS.make_env(tmp)
@@ -181,7 +181,7 @@ class SettingsSyncCliTest(unittest.TestCase):
             os.chmod(path, 0o600)
             proc1 = HARNESS.run_cli(["sync"], env, work)
             self.assertEqual(0, proc1.returncode, proc1.stderr)
-            self.assertIn("精确清理旧规则 19 条", proc1.stdout)
+            self.assertIn("精确清理旧规则 21 条", proc1.stdout)
             self.assertNotIn("super-private-value-xyz", proc1.stdout + proc1.stderr)
             b1 = path.read_bytes()
             proc2 = HARNESS.run_cli(["sync"], env, work)
