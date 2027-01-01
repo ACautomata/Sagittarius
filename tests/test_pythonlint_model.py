@@ -392,6 +392,19 @@ class PythonRulesModelTest(unittest.TestCase):
         local = "class Base:\n    pass\nclass Big(Base):\n" + body
         self.assertIn("PY301", self.codes(local))
 
+    def test_rule3_interface_bases_do_not_exempt_attribute_limit(self) -> None:
+        attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
+        body = f"    def __init__(self):\n{attrs}\n"
+        interface_cases = {
+            "abc": "from abc import ABC\nclass Big(ABC):\n" + body,
+            "protocol": "from typing import Protocol\nclass Big(Protocol):\n" + body,
+        }
+        for label, src in interface_cases.items():
+            with self.subTest(label):
+                self.assertIn("PY301", self.codes(src))
+        mixed = "from abc import ABC\nfrom pydantic import BaseModel\nclass Big(ABC, BaseModel):\n" + body
+        self.assertNotIn("PY301", self.codes(mixed))
+
     def test_rule3_reexported_external_base_fails_closed(self) -> None:
         attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))
         body = f"    def __init__(self):\n{attrs}\n"

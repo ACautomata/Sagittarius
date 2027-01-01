@@ -518,6 +518,8 @@ class ModuleChecker:
             raw = ast.unparse(base_node)
             if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
                 return True
+            if self.index.is_interface_base(self.module.path, canonical, raw):
+                continue
             if self.is_external_host_base(base_node):
                 return True
         return False
