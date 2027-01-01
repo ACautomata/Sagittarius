@@ -10,6 +10,7 @@ No subprocess, filesystem, network, sibling inner package, or adapter imports.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,6 +24,24 @@ REVIEW_ERROR_SIGNAL_RE = re.compile(
     r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：]\s*error\b|claude-review-error)",
     re.IGNORECASE | re.MULTILINE,
 )
+REVIEW_RATE_LIMITED_SIGNAL_RE = re.compile(
+    r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：=]\s*rate_limited\b"
+    r"|\*\*Verdict:\*\*\s*`?rate_limited`?"
+    r'|"review_verdict"\s*:\s*"rate_limited"'
+    r'|"verdict"\s*:\s*"rate_limited"'
+    r"|claude-review-rate-limited)",
+    re.IGNORECASE | re.MULTILINE,
+)
+RATE_LIMIT_JSON_RE = re.compile(r"review_rate_limit\s*[:=]\s*(\{[^\n]*\})")
+RATE_LIMIT_FIELD_PATTERNS = (
+    ("provider", r"^\s*-?\s*Provider\s*[:：]\s*`?([A-Za-z0-9._:/\[\]-]{1,80})`?"),
+    ("status", r"^\s*-?\s*Status\s*[:：]\s*`?(\d{3})`?"),
+    ("reset_at", r"^\s*-?\s*Reset time\s*[:：]\s*`?(\d{4}-\d{2}-\d{2}T[0-9:.+\-]+Z?)`?"),
+    ("retry_after_seconds", r"^\s*-?\s*Retry after\s*[:：]\s*`?(\d+)`?"),
+    ("attempts", r"^\s*-?\s*Attempts\s*[:：]\s*`?(\d+)`?"),
+    ("max_wait_seconds", r"^\s*-?\s*Max in-job wait\s*[:：]\s*`?(\d+)`?"),
+)
+RATE_LIMIT_JSON_KEYS = ("provider", "status", "retry_after_seconds", "reset_at", "attempts", "max_wait_seconds")
 ACTION_RUN_URL_RE = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+"
 )
@@ -106,6 +125,7 @@ class PauseReason(StrEnum):
     ESCALATED = "escalated"
     REVIEW_TIMEOUT = "review-timeout"
     REMOTE_REVIEW_ERROR = "remote-review-error"
+    REMOTE_RATE_LIMITED = "remote-rate-limited"
     NETWORK_ERROR = "network-error"
     BRANCH_MISMATCH = "branch-mismatch"
     WORKSPACE_MISMATCH = "workspace-mismatch"
@@ -133,6 +153,7 @@ class PauseReason(StrEnum):
             PauseReason.ESCALATED: "Ledger 进入 escalated（轮次上限或 A→B→A 震荡，绝不自动重置）",
             PauseReason.REVIEW_TIMEOUT: "当前 head 累计 30 分钟无新 Review Ledger（评审等待超时）",
             PauseReason.REMOTE_REVIEW_ERROR: "远端评审以 error 结束（不自动重发评审命令或重复计费）",
+            PauseReason.REMOTE_RATE_LIMITED: "远端评审被模型服务商限流（可重试：等待重置窗口后显式 resume 重试一次，不消耗评审轮次）",
             PauseReason.NETWORK_ERROR: "只读网络请求持续超时、连接中断或 HTTP 5xx，有界退避重试后仍失败（等待显式恢复）",
             PauseReason.BRANCH_MISMATCH: "当前分支与记录的 PR head / 映射分支不一致（或 detached HEAD）",
             PauseReason.WORKSPACE_MISMATCH: "当前 worktree / 仓库路径与记录不一致",
@@ -889,6 +910,18 @@ class ReviewLoop:
         else:
             self.wait_started_at = None
             self.wait_deadline_at = None
+        return True
+
+    def resume_to_fixing(self, now: float) -> bool:
+        """Explicit resume of paused(verification-failed) back to fixing, preserving dirty scene."""
+
+        if self.status != LoopStatus.PAUSED or self.pause_reason != PauseReason.VERIFICATION_FAILED:
+            return False
+        self.status = LoopStatus.FIXING
+        self.pause_reason = None
+        self.notified_pause_reason = ""
+        self.updated_at = now
+        self.revoke_lease()
         return True
 
     def mark_converged(self, now: float) -> bool:
@@ -2022,10 +2055,15 @@ class VerificationInputs:
     package_scripts: tuple[tuple[str, str], ...] = ()
     present_files: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
+    make_prerequisites: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 class VerificationPolicy:
     """Pure native verification discovery, relevance ordering, and summary rules."""
 
+    PER_COMMAND_TIMEOUT_ENV = "SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS"
+    TOTAL_TIMEOUT_ENV = "SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS"
+    DEFAULT_PER_COMMAND_TIMEOUT_SECONDS = 180.0
+    DEFAULT_TOTAL_TIMEOUT_SECONDS = 600.0
     MAKE_TARGET_ORDER = ("test", "check", "lint", "typecheck")
     PACKAGE_SCRIPT_ORDER = ("test", "lint", "typecheck", "check")
     VISUAL_SUFFIXES = (
@@ -2052,8 +2090,8 @@ class VerificationPolicy:
 
     def __init__(
         self,
-        per_command_timeout_seconds: float = 180.0,
-        total_timeout_seconds: float = 600.0,
+        per_command_timeout_seconds: float = DEFAULT_PER_COMMAND_TIMEOUT_SECONDS,
+        total_timeout_seconds: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     ) -> None:
         self.per_command_timeout_seconds = per_command_timeout_seconds
         self.total_timeout_seconds = total_timeout_seconds
@@ -2087,7 +2125,7 @@ class VerificationPolicy:
                 VerificationCommand(("ctest", "--output-on-failure"), "CMakeLists.txt", "CMake/CTest 已声明构建测试入口")
             )
 
-        for target in self.selected_make_targets(inputs.make_targets):
+        for target in self.selected_make_targets(inputs.make_targets, inputs.make_prerequisites):
             make_group.append(
                 VerificationCommand(
                     argv=("make", target),
@@ -2120,9 +2158,42 @@ class VerificationPolicy:
             ordered.extend(group)
         return VerificationPlan(commands=tuple(ordered), changed_paths=tuple(inputs.changed_paths))
 
-    def selected_make_targets(self, make_targets: Sequence[str]) -> tuple[str, ...]:
+    def selected_make_targets(
+        self,
+        make_targets: Sequence[str],
+        prerequisites: Mapping[str, Sequence[str]] | Sequence[tuple[str, Sequence[str]]] = (),
+    ) -> tuple[str, ...]:
         declared = set(make_targets)
-        return tuple(t for t in self.MAKE_TARGET_ORDER if t in declared)
+        ordered = [t for t in self.MAKE_TARGET_ORDER if t in declared]
+        if isinstance(prerequisites, Mapping):
+            graph: dict[str, tuple[str, ...]] = {
+                str(target): tuple(deps) for target, deps in prerequisites.items()
+            }
+        else:
+            graph = {target: tuple(deps) for target, deps in prerequisites}
+        closures = {target: self._make_dependency_closure(target, graph) for target in ordered}
+        return tuple(
+            target
+            for target in ordered
+            if not any(
+                target in closures[other] and other not in closures[target]
+                for other in ordered
+                if other != target
+            )
+        )
+
+    def _make_dependency_closure(
+        self, target: str, graph: Mapping[str, tuple[str, ...]]
+    ) -> frozenset[str]:
+        seen: set[str] = set()
+        pending = list(graph.get(target, ()))
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(graph.get(current, ()))
+        return frozenset(seen)
 
     def declared_python_tools(self, inputs: VerificationInputs) -> tuple[str, ...]:
         tool_set = set(inputs.pyproject_tool_names)
@@ -2676,17 +2747,62 @@ class ReviewFixPolicy:
         if kind == VerificationOutcomeKind.FAILED:
             failed_records = [r for r in records if r.returncode != 0 or r.timed_out]
             first = failed_records[0] if failed_records else None
-            detail = ""
-            if first is not None:
-                detail = f"失败命令 {" ".join(first.command.argv)}，退出码={first.returncode}" + (
-                    "（超时）" if first.timed_out else ""
-                ) + f"；尾部摘要: {first.tail_summary[:400]}"
+            per_command = self.verification_rules.per_command_timeout_seconds
+            total = self.verification_rules.total_timeout_seconds
+            budget_caption = (
+                f"{VerificationPolicy.PER_COMMAND_TIMEOUT_ENV}（当前生效 {per_command:g} 秒）、"
+                f"{VerificationPolicy.TOTAL_TIMEOUT_ENV}（当前生效 {total:g} 秒）"
+            )
+            resume_hint = (
+                f"可操作提示：设置环境变量 {budget_caption} 调大验证预算后，显式执行 "
+                "`review resume <PR> --root <worktree> --session-id <id>` 回到 fixing，再重跑 `review verify`"
+            )
+            retained = (
+                "未提交现场原样保留（绝不自动丢弃、checkout 还原或 git stash；本步骤零提交零推送）；"
+                "paused(verification-failed) 可由显式 `review resume` 校验通过后回到 fixing 重试或继续改码"
+            )
+            if first is None:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        "原生验证失败（paused(verification-failed)）：未记录到具体失败命令记录",
+                        retained,
+                    ),
+                    (),
+                )
+            command_text = " ".join(first.command.argv)
+            if first.budget_exhausted:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        f"原生验证总超时预算耗尽（paused(verification-failed)）：总验证超时预算 {total:g} 秒已耗尽，"
+                        f"命令 {command_text} 未启动（退出码={first.returncode}）",
+                        f"{resume_hint}；或继续改码后按同样步骤重试",
+                        retained,
+                    ),
+                    (),
+                )
+            if first.timed_out:
+                return (
+                    PauseReason.VERIFICATION_FAILED,
+                    (
+                        f"原生验证命令单命令超时（paused(verification-failed)）：命令 {command_text}，"
+                        f"退出码={first.returncode}（单命令超时预算 {per_command:g} 秒已用完，超时终止）；"
+                        f"尾部摘要: {first.tail_summary[:400]}",
+                        f"{resume_hint}；或继续改码后按同样步骤重试",
+                        retained,
+                    ),
+                    (),
+                )
             return (
                 PauseReason.VERIFICATION_FAILED,
                 (
-                    f"原生验证非零/超时失败（paused(verification-failed)）：{detail}",
-                    "现场有未提交改动，恢复前需显式处理干净并通过 resume 校验（绝不自动丢弃、checkout 还原或 git stash；本步骤零提交零推送）",
-                    "再次明确：恢复前需显式处理干净并通过 `resume` 校验（paused 只能由显式 resume 离开）。",
+                    f"原生验证命令真实非零失败（paused(verification-failed)）：命令 {command_text}，"
+                    f"退出码={first.returncode}；尾部摘要: {first.tail_summary[:400]}",
+                    "可继续改码后重跑 `review verify`，或显式执行 "
+                    "`review resume <PR> --root <worktree> --session-id <id>` 回到 fixing 后重试"
+                    "（未提交现场原样保留，绝不自动丢弃或 git stash）",
+                    retained,
                 ),
                 (),
             )
@@ -2777,6 +2893,7 @@ class CommandExecutionRecord:
     returncode: int
     tail_summary: str
     timed_out: bool = False
+    budget_exhausted: bool = False
 
 @dataclass(frozen=True)
 class VerifyQuery:
@@ -2996,24 +3113,70 @@ class ReviewWaitPolicy:
         match = ACTION_RUN_URL_RE.search(text or "")
         return match.group(0) if match else fallback
 
-    def remote_review_error_signal(
+    def rate_limit_facts(self, text: str) -> str:
+        """Extracts compact provider rate-limit facts from summary text or review_rate_limit JSON."""
+        if not text:
+            return ""
+        parts: list[str] = []
+        json_match = RATE_LIMIT_JSON_RE.search(text)
+        if json_match:
+            try:
+                parsed = json.loads(json_match.group(1))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                for key in RATE_LIMIT_JSON_KEYS:
+                    value = parsed.get(key)
+                    if isinstance(value, (str, int)) and not isinstance(value, bool):
+                        token = str(value).strip()
+                        if token:
+                            parts.append(f"{key}={token[:80]}")
+        if not parts:
+            for key, pattern in RATE_LIMIT_FIELD_PATTERNS:
+                match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+                if match:
+                    parts.append(f"{key}={match.group(1)}")
+        return f"；限流详情: {', '.join(parts)}" if parts else ""
+
+    def remote_review_outcome_signal(
         self,
         pr: ReviewPr,
         loop: ReviewLoop,
         ledger: ReviewLedger | None,
         sticky: IssueComment | None,
         fresh_current: bool,
-    ) -> tuple[str, str] | None:
-        if ledger is not None and ledger.verdict.strip().lower() == "error" and fresh_current:
-            body_text = sticky.body if sticky is not None else ""
+    ) -> tuple[PauseReason, str, str] | None:
+        sticky_text = sticky.body if sticky is not None else ""
+        if fresh_current and ledger is not None:
+            verdict = ledger.verdict.strip().lower()
             fallback_url = ledger.comment_url or (sticky.url if sticky is not None else "") or pr.url
-            return (
-                f"当前 head Ledger 携带评审错误结论 verdict={ledger.verdict}（round={ledger.round}，绝不重发评审命令）",
-                self.action_run_url(body_text, fallback_url),
-            )
+            if verdict == "rate_limited":
+                facts = self.rate_limit_facts(sticky_text)
+                return (
+                    PauseReason.REMOTE_RATE_LIMITED,
+                    f"当前 head Ledger 携带评审限流结论 verdict=rate_limited（round={ledger.round}；模型服务商 HTTP 429/额度限流，"
+                    f"可重试而非普通 error：等待服务商重置窗口后显式 review resume，会发一次精确 @claude review 重试且不消耗评审轮次，"
+                    f"绝不自动重发）{facts}",
+                    self.action_run_url(sticky_text, fallback_url),
+                )
+            if verdict == "error":
+                return (
+                    PauseReason.REMOTE_REVIEW_ERROR,
+                    f"当前 head Ledger 携带评审错误结论 verdict={ledger.verdict}（round={ledger.round}，绝不重发评审命令）",
+                    self.action_run_url(sticky_text, fallback_url),
+                )
         if sticky is not None and (ledger is None or ledger.last_reviewed_head_sha == loop.head_sha):
+            if REVIEW_RATE_LIMITED_SIGNAL_RE.search(sticky.body):
+                facts = self.rate_limit_facts(sticky.body)
+                return (
+                    PauseReason.REMOTE_RATE_LIMITED,
+                    f"远端 sticky 汇总报告当前跟踪 head {loop.head_sha} 评审 rate_limited 信号（模型服务商 HTTP 429/额度限流，"
+                    f"可重试而非普通 error：等待服务商重置窗口后显式 review resume 重试一次，不自动重发评审命令、不消耗评审轮次）{facts}",
+                    self.action_run_url(sticky.body, sticky.url or pr.url),
+                )
             if REVIEW_ERROR_SIGNAL_RE.search(sticky.body):
                 return (
+                    PauseReason.REMOTE_REVIEW_ERROR,
                     f"远端 sticky 汇总报告当前跟踪 head {loop.head_sha} 评审 error 信号（保留诊断链接，绝不自动重试）",
                     self.action_run_url(sticky.body, sticky.url or pr.url),
                 )
@@ -3115,11 +3278,11 @@ class ReviewWaitPolicy:
         if superseded:
             return WaitDecision(WaitActionKind.CONTINUE)
 
-        error_signal = self.remote_review_error_signal(pr, loop, ledger, sticky, fresh_current)
-        if error_signal is not None:
-            detail, diagnostic_url = error_signal
+        outcome_signal = self.remote_review_outcome_signal(pr, loop, ledger, sticky, fresh_current)
+        if outcome_signal is not None:
+            pause_reason, detail, diagnostic_url = outcome_signal
             return self.pause_decision(
-                loop, PauseReason.REMOTE_REVIEW_ERROR, detail, diagnostic_url=diagnostic_url
+                loop, pause_reason, detail, diagnostic_url=diagnostic_url
             )
 
         if pr.head_sha and pr.head_sha != loop.head_sha:
@@ -3741,6 +3904,7 @@ class ResumeReport:
     ledger_status: str = ""
     failures: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    resumed_fixing: bool = False
 
 class ResumePolicy:
     """Domain rules for explicit `review resume` pre-write validation and Ledger alignment."""
@@ -3784,6 +3948,11 @@ class ResumePolicy:
         )
         if escalated:
             return True, True
+        if initial_pause_reason == PauseReason.REMOTE_RATE_LIMITED:
+            # A provider rate limit is a self-healing window, not a review
+            # result: the Ledger is unchanged, so an explicit resume must send
+            # one exact @claude review to retry the same round once.
+            return False, True
         return False, self.non_escalated_needs_review(ledger, head_sha)
 
     def non_escalated_needs_review(self, ledger: ReviewLedger | None, head_sha: str) -> bool:
@@ -3863,12 +4032,21 @@ class ResumePolicy:
                 f"repo_root={loop.repo_root}，实际 git top_level={root_resolved}"
             )
 
+        verification_retry = (
+            loop.status == LoopStatus.PAUSED and loop.pause_reason == PauseReason.VERIFICATION_FAILED
+        )
         if facts.dirty_entries:
             preview = "; ".join(facts.dirty_entries[:5])
-            failures.append(
-                f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
-                "绝不运行 git stash / checkout -- . / reset --hard，请先人工处理干净"
-            )
+            if verification_retry:
+                notes.append(
+                    f"paused(verification-failed) 显式 resume 回到 fixing 保留未提交现场（共 {len(facts.dirty_entries)} 项：{preview}）；"
+                    "不 stash、不丢弃、不自动提交"
+                )
+            else:
+                failures.append(
+                    f"工作区不完全干净（dirty-worktree，共 {len(facts.dirty_entries)} 项，含 staged/unstaged/未跟踪文件）：{preview}；"
+                    "绝不运行 git stash / checkout -- . / reset --hard，请先人工处理干净"
+                )
 
         if pr is None:
             failures.append(f"目标 PR 远端详情读取失败，无法完成恢复前校验: {facts.pr_error or '未知错误'}")

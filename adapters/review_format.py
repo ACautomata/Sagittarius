@@ -46,6 +46,7 @@ from review.model import (
     SessionEndReport,
     StatusReport,
     StopReport,
+    VerificationPolicy,
     VerifyReport,
     WaitActionKind,
     WaitDecision,
@@ -231,6 +232,13 @@ class ReviewReportFormatter:
                 f"  Ledger 字段: round={l.round} status={l.status.value} "
                 f"last_reviewed_head_sha={l.last_reviewed_head_sha}"
             )
+            if l.verdict:
+                verdict_note = (
+                    "（模型服务商限流 rate_limited：可重试，不消耗评审轮次、不改 Ledger；等待重置窗口后显式 resume 重试一次）"
+                    if l.verdict.strip().lower() == "rate_limited"
+                    else ""
+                )
+                lines.append(f"  Ledger 评审结论 verdict: {l.verdict}{verdict_note}")
         else:
             lines.append("  Ledger 字段: 无有效 Review Ledger（标记缺失、非 Action 作者、base64/JSON 损坏或 version!=1/status 非法）")
         lines.append(f"  评审新鲜度: {a.freshness.label_zh()}")
@@ -588,7 +596,7 @@ class ReviewReportFormatter:
             lines.append(f"  pause_reason: {report.pause_reason.value}（{report.pause_reason.label_zh()}）")
         lines.append(f"  原生验证结论: {'全部通过' if report.verification_passed else '未通过/未执行'}")
 
-        lines.append("[原生验证计划与执行记录（参数数组执行、非交互环境、带单项与总超时）]")
+        lines.append("[原生验证计划与执行记录（参数数组执行、非交互环境、带单命令与总预算限制）]")
         if report.plan.is_empty:
             lines.append("  计划: 缺少可识别验证方式")
         else:
@@ -679,7 +687,11 @@ class ReviewReportFormatter:
             lines.append(f"  跟踪 head_sha: {report.head_sha}")
         if report.previous_head_sha and report.previous_head_sha != report.head_sha:
             lines.append(f"  head 对齐: {report.previous_head_sha} -> {report.head_sha}（已重置该 head 累计 30 分钟等待计时与 Ledger 游标）")
-        if report.resumed:
+        if report.resumed and report.resumed_fixing:
+            lines.append(
+                "  恢复模式: paused(verification-failed) 显式 resume 回到 fixing（零远端评论/label/评审触发，保留未提交现场）"
+            )
+        elif report.resumed:
             if report.escalated_reset:
                 lines.append(
                     "  恢复模式: escalated 显式知情预算重置（先恢复 label，再发一次精确单行 @claude review；远端 round 由 Action 重置从 1 重计）"
@@ -695,7 +707,19 @@ class ReviewReportFormatter:
                 lines.append(
                     f"  当前只读观察远端 Ledger: status={report.ledger_status or '无'} round={report.ledger_round if report.ledger_round is not None else '无'}"
                 )
-        if report.resumed:
+        if report.resumed and report.resumed_fixing:
+            lines.append(
+                f"  重跑原生验证入口: {self.verify_command(report.pr_number or 0, report.worktree, report.session_id)}"
+            )
+            lines.append(
+                "  重试说明: 保留未提交现场；可先调大环境变量 "
+                f"{VerificationPolicy.PER_COMMAND_TIMEOUT_ENV} / {VerificationPolicy.TOTAL_TIMEOUT_ENV} 的预算或继续改码，"
+                "再重跑 review verify"
+            )
+            lines.append(
+                f"  只读状态查看: {self.status_command(report.pr_number or 0, report.worktree, report.session_id)}"
+            )
+        elif report.resumed:
             lines.append(
                 f"  公共有界等待入口（衔接共享 review wait 子命令）: "
                 f"{self.wait_command(report.pr_number or 0, report.worktree, report.session_id)}"
@@ -827,6 +851,12 @@ class ReviewReportFormatter:
             lines.append(f"边界与建议: 绝不补加 `{subscription_label}` label、绝不重发 `@claude review always` 或 `@claude review` 逆转人工停止；如需继续必须由用户显式决定并 resume。")
         if reason == PauseReason.REMOTE_REVIEW_ERROR:
             lines.append("边界与建议: 保留上方诊断 URL 供人工排查；绝不自动重发 `@claude review` 或切换 label 重试远端评审（避免重复计费）。")
+        if reason == PauseReason.REMOTE_RATE_LIMITED:
+            lines.append(
+                "边界与建议: 这是模型服务商限流（HTTP 429 / 额度耗尽）的可自愈窗口而非评审失败或通过；"
+                "等待服务商重置窗口后显式 `review resume` 会重试一次（发一次精确 `@claude review`，不消耗评审轮次）；"
+                "绝不把本次运行当作 converged/通过，也不自动重发评审命令。"
+            )
         if reason == PauseReason.CONVERTED_TO_DRAFT:
             lines.append("边界与建议: ready→draft 仅停止本地等待与后续修复推送，未向远端发送 stop；恢复需显式 `resume` 或就绪确认。")
         if reason == PauseReason.NETWORK_ERROR:

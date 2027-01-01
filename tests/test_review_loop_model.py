@@ -210,6 +210,32 @@ class ReviewLoopStateMachineTest(unittest.TestCase):
         self.assertEqual("sub-agent-99", loop.agent_id)
         self.assertEqual("root-session-1", loop.session_id)
 
+    def test_resume_to_fixing_only_from_paused_verification_failed(self) -> None:
+        for initial in (LoopStatus.PENDING, LoopStatus.WATCHING, LoopStatus.FIXING):
+            with self.subTest(initial=initial):
+                loop = self.make_loop(initial)
+                self.assertFalse(loop.resume_to_fixing(self.now + 1))
+
+        for reason in (PauseReason.DIRTY_WORKTREE, PauseReason.HUMAN_REVIEW, PauseReason.VERIFICATION_MISSING):
+            with self.subTest(pause_reason=reason):
+                loop = self.make_loop(LoopStatus.PAUSED)
+                loop.pause_reason = reason
+                self.assertFalse(loop.resume_to_fixing(self.now + 2))
+
+        loop = self.make_loop(LoopStatus.PAUSED)
+        loop.pause_reason = PauseReason.VERIFICATION_FAILED
+        loop.notified_pause_reason = "verification-failed"
+        loop.lease_id = "lease-old"
+        loop.lease_generation = 4
+        self.assertTrue(loop.resume_to_fixing(self.now + 10))
+        self.assertEqual(LoopStatus.FIXING, loop.status)
+        self.assertIsNone(loop.pause_reason)
+        self.assertEqual("", loop.notified_pause_reason)
+        self.assertEqual(self.now + 10, loop.updated_at)
+        self.assertEqual("", loop.lease_id)
+        self.assertGreater(loop.lease_generation, 4)
+        self.assertFalse(loop.resume_to_fixing(self.now + 11), "not paused after retry transition")
+
     def test_serialization_round_trip_has_cursor_fields_only_and_no_findings_ledger(self) -> None:
         loop = self.make_loop(LoopStatus.PAUSED)
         loop.pause_reason = PauseReason.VERIFICATION_FAILED

@@ -59,17 +59,23 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 - 存在本会话可恢复循环记录且 `session_id` 匹配、状态允许 `can_resume`、当前 session 槽位未被其他活跃循环占用（被占时先 `attach` 切换或停止另一循环）。
 - `gh` 认证可用且当前用户具 `write`/`maintain`/`admin` 评论/label 权限。
 - 无 `secret-missing` 本地禁用标记：`secret-missing` 暂停必须先在 GitHub 配好 secret 并重跑 `init` 清除标记，`resume` 不绕过。
-- `--root` 解析路径与循环记录的 `worktree`（及 `repo_root`）一致；工作区完全干净（含 staged/unstaged/untracked；绝不自动 `git stash`/`checkout -- .`/`reset --hard`，提示用户先处理干净）。
+- `--root` 解析路径与循环记录的 `worktree`（及 `repo_root`）一致；工作区完全干净（含 staged/unstaged/untracked；绝不自动 `git stash`/`checkout -- .`/`reset --hard`，提示用户先处理干净）。**例外**：循环为 `paused(verification-failed)` 时允许保留未提交现场（dirty 不再构成失败项，只记为说明），因为该暂停的显式 `resume` 是验证重试路径。
 - PR 远端详情读取成功，本地 origin 与 PR 仓库均等于循环绑定仓库；PR head 分支未变且当前本地分支非 detached、属于循环记录分支并通过映射检查（`worktree-*` 同样需同源上游证据）。
 - **本地 `HEAD == 远端 headRefOid`**（不一致即拒绝）。
 - 无未解决人工 `CHANGES_REQUESTED`/代码修改要求/异议/歧义评论；无合并冲突（`merge-conflict`）或落后 base 需 rebase（`needs-rebase`，绝不自动 merge base 或 rebase）；Ledger `round`/`status` 允许继续（关闭后重开的 PR 过检后可允许）。
 - 通过后若当前 head 与暂停前不同则重置该 head 的累计 30 分钟计时、Ledger 游标与已通知暂停去重标记；`review-standard-changed` 通过时写入新评审标准快照。成功进入 `watching` 并打印/进入共享 `review wait`。
 
+### `paused(verification-failed)` 显式 resume 重试（零远端写）
+
+- 仅当循环 `status == paused` 且 `pause_reason == verification-failed` 时，门禁通过后不修补 label、不发任何远端评论/label、不触发评审（零远端写），直接 `resume_to_fixing` 回到 `fixing` 并清除 `pause_reason`/`notified_pause_reason`、撤销租约、更新 `updated_at`，`save_batch` 保存。
+- 恢复报告 `resumed_fixing=true`，输出改为 `review verify` 重跑入口与重试说明（不打印误导性的 `review wait` 入口）；提示保留未提交现场，可先调大 `SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS` / `SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS` 预算或继续改码后重跑 `review verify`。
+- 其他所有门禁（认证/权限、secret 禁用、slot、worktree、分支映射、`HEAD == 远端 headRefOid`、PR open/非 draft、merge/rebase、人工阻塞、Ledger 轮次、快照）保持原样；其他 pause reason 的 dirty 仍按 `dirty-worktree` 拒绝。
+
 ### 恢复时的 label 与远端评论规则
 
 - 非 `escalated`：先恢复 `claude-review:auto` label（优先一次 `@claude review always` + 有界 label 观察，再 label API 兜底）。随后仅当 Ledger `status == unsubscribed`、当前 head 尚未被 Ledger 评审过、或 Ledger 处于 `converged` 等会让 `synchronize`/`same-head` 跳过的状态时，发**一次**精确单行 `@claude review` 触发全量评审并延续原 `round`（`same-head` 下只发 label-only `always` 不会把 `unsubscribed` 翻回 `active`）。若 Ledger 已 `active`、label 已在且当前 head 已有待审新 Ledger 或正在等待，则零评论直接恢复本地 `watching`。
 - 显式 `resume` 命中 `escalated`（远端 Ledger `escalated` 或本地 `pause_reason == escalated`）：先恢复 label（需要时一次 `@claude review always` 加核实/兜底），再发一次精确单行 `@claude review`；固定版本 Action 的命令处理会把 `escalated` Ledger 重置为 `active` 且 `round` 从 1 开始并跑全量评审。本地同步清 pause reason、写新评审标准快照、回 `watching`。
-- 永不自动逆转：外部移除 `claude-review:auto`、远端 `@claude review stop`、或非本地 `stop` 导致的 `unsubscribed` 会转 `external-unsubscribe`/`remote-stop`，绝不补回 label 或重发 `@claude review always`。远端评审 `error` 转 `paused(remote-review-error)` 并保留诊断 URL，不重发 `@claude review`（避免重复计费）。
+- 永不自动逆转：外部移除 `claude-review:auto`、远端 `@claude review stop`、或非本地 `stop` 导致的 `unsubscribed` 会转 `external-unsubscribe`/`remote-stop`，绝不补回 label 或重发 `@claude review always`。远端评审 `error` 转 `paused(remote-review-error)` 并保留诊断 URL，不重发 `@claude review`（避免重复计费）。远端评审 `review_verdict: rate_limited`（模型服务商 HTTP 429/额度耗尽，v2.1.0 新 verdict）单独归类为 `paused(remote-rate-limited)` 而非 `remote-review-error`：从 Ledger `verdict`、sticky 文本（`review_verdict: rate_limited`、`**Verdict:** \`rate_limited\`` 等）或 `review_rate_limit` JSON/摘要字段提取 provider/status/reset 详情，不消耗评审轮次、不视为通过或收敛、绝不自动重发；等待重置窗口后显式 `resume` 会发一次精确 `@claude review` 重试同一轮（即使当前 head 的 Ledger 仍为 `active`）。
 
 ## `reconcile` 与评审标准快照
 
@@ -78,7 +84,7 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 
 ## `review wait` 单飞、租约 fencing 与唤醒协议
 
-- **预算与退避**：单段内部预算至多 **540s**（低于 hook 600s `timeout`，留出游标持久化与租约交接余量）；轮询 `10 → 20 → 30` 秒退避（×2，上限 30s）。对当前追踪的 `head_sha` **累计 30 分钟**（1800s）无该 head 的新有效 Ledger 转 `paused(review-timeout)`（撤销租约、只通知一次；仅显式 `resume` 重启计时）。
+- **预算与退避**：单段内部预算至多 **540s**（低于 hook 600s `timeout`，留出游标持久化与租约交接余量）；轮询 `10 → 20 → 30` 秒退避（×2，上限 30s）。对当前追踪的 `head_sha` **累计 30 分钟**（1800s）无该 head 的新有效 Ledger 转 `paused(review-timeout)`（撤销租约、只通知一次；仅显式 `resume` 重启计时）。轮询同时识别模型服务商限流信号（Ledger `verdict` 或 sticky 文本中的 `review_verdict: rate_limited` 及 `review_rate_limit` 详情）并转 `paused(remote-rate-limited)`（可重试的服务商限流，不落入通用 `remote-review-error`）。
 - **单飞与 fencing**：按 `(session_id, PR)` 锁 + 租约 ID/generation 栅栏保证并发等待只有一个活跃 waiter（其余立即静默 `exit 0`）；`stop`、`attach` 接管、`SessionEnd` 或更新租约会撤销旧 generation，旧 sleeper 下次醒来即 `exit 0`。续等传 `--wait-generation <N>`；session 关闭、循环已暂停/被取代或 generation 过期时 `review wait` 立即 `exit 0` 空跑。
 - **严格 `exit 2` 唤醒四类**（stderr 自包含下一步指令）：
   1. 当前 head 新有效 Ledger 含 open Important（附 PR、head SHA、round、Important 摘要与精确 `review prepare` 命令）；
@@ -86,6 +92,12 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
   3. 某 `paused` reason 的**首次**通知（游标/暂停标记去重，同一原因不重复唤醒）；
   4. 540s 段自然到期且 30 分钟预算未耗尽（stderr 给出精确 `review wait ... --wait-generation <next_gen>` 续等命令，原样执行；续等消耗 **0** 评审轮次）。
 - **静默 `exit 0` 的典型情形**：无关 Bash 命令、重放的 `tool_use_id`（有界去重持久化）、重复 PR/head/游标观察、过期 head 的评审（`过期评审` 绝不驱动修复）、未变化的 Ledger 轮次、已通知过的暂停、已暂停/终态循环、过期 generation。直接 CLI 调 `review wait` 时本地/用法/port 读取错误返回退出码 `1` 及脱敏诊断（PostToolUse hook 包装层把内部错误映射为非阻塞 `0`）。
+
+## `review verify` 预算、Makefile 去重与失败诊断
+
+- 验证预算默认单命令 **180s**、总计 **600s**；`SAGITTARIUS_VERIFY_PER_COMMAND_TIMEOUT_SECONDS` 与 `SAGITTARIUS_VERIFY_TOTAL_TIMEOUT_SECONDS` 可调（常量定义在 `VerificationPolicy`，缺失/空白用默认值；非数字、NaN/inf、`<= 0` 报 `review <cmd> 参数错误` 并以退出码 `2` 结束，无 traceback）。`prepare`/`verify`/`publish` 共用同一加载后的策略。
+- Makefile 规则行解析目标前置依赖（跳过 recipe、`#` 注释与含 `$`/`=`/`%`/`|` 或以 `.` 开头的 token；同目标多规则合并去重保序）；若已选目标 `t` 落在另一已选目标 `s` 的传递依赖闭包内且 `s` 不在 `t` 的闭包内（防环），则 `t` 冗余不再运行（如 `check: lint gitflow-selfcheck test` 只跑 `make check`），独立目标保留。
+- 验证失败诊断区分三类：真实非零失败（命令、退出码、尾部摘要，可继续改码或 `review resume` 回 fixing 重试）；单命令超时（命令 argv、生效单命令预算值、退出码 124）；总预算耗尽（`budget_exhausted`：生效总预算值与该命令未启动）。超时类提示两个环境变量名与当前生效值，并提示调大预算后显式 `review resume <PR> --root <worktree> --session-id <id>` 回到 fixing 再重跑 `review verify`。未提交现场原样保留，绝不自动丢弃/checkout/git stash，零提交零推送。
 
 ## 评审循环不可协商边界（model/use case 与 hook 强制执行）
 

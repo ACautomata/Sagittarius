@@ -18,6 +18,7 @@ from adapters.review_publish import ReviewCommitPushGate
 from adapters.review_readiness import CiReviewAssets, LocalReviewReadiness
 from adapters.review_store import FileLoopStateStore, FileWaitLockStore
 from adapters.review_verify import (
+    EnvironmentVerificationPolicyLoader,
     LocalVerificationDeclarationParser,
     LocalVerificationFiles,
     LocalVerificationProcess,
@@ -29,6 +30,8 @@ from review.model import (
     AttachStopPolicy,
     ReconcileQuery,
     ReviewError,
+    ReviewFixPolicy,
+    ReviewPublishPolicy,
     ReviewLifecyclePolicy,
     ReviewPortError,
     ReviewPortErrorKind,
@@ -365,6 +368,13 @@ class ReviewCli:
         return 2
 
     @staticmethod
+    def _print_port_error_hint(exc: ReviewPortError) -> None:
+        if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
+            print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+        elif exc.kind == ReviewPortErrorKind.RATE_LIMIT:
+            print("GitHub API 限流（HTTP 429，可重试）：请等待限流窗口/配额重置后重试。", file=sys.stderr)
+
+    @staticmethod
     def _session_id(args: argparse.Namespace) -> str:
         return (
             getattr(args, "session_id", None)
@@ -395,8 +405,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review status 查询失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review status 失败: {exc}"), file=sys.stderr)
@@ -439,8 +448,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review attach 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review attach 失败: {exc}"), file=sys.stderr)
@@ -492,6 +500,11 @@ class ReviewCli:
     def run_prepare(self, args: argparse.Namespace) -> int:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review prepare 参数错误: {exc}"), file=sys.stderr)
+            return 2
         runner = SubprocessRunner()
         clock = self.clock
         executor = VerificationExecutor(
@@ -499,7 +512,7 @@ class ReviewCli:
             process=LocalVerificationProcess(),
             clock=clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         use_case = PrepareReviewFix(
             store=FileLoopStateStore.from_environment(),
@@ -509,6 +522,7 @@ class ReviewCli:
             clock=clock,
             executor=executor,
             codec=LedgerMarkerCodec(),
+            rules=ReviewFixPolicy(verification_rules=verification_policy),
         )
         try:
             report = use_case.execute(
@@ -519,8 +533,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review prepare 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review prepare 失败: {exc}"), file=sys.stderr)
@@ -536,13 +549,18 @@ class ReviewCli:
     def run_verify(self, args: argparse.Namespace) -> int:
         start = Path(args.root).expanduser() if args.root else Path.cwd()
         session_id = self._session_id(args)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review verify 参数错误: {exc}"), file=sys.stderr)
+            return 2
         runner = SubprocessRunner()
         executor = VerificationExecutor(
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         use_case = VerifyReviewFix(
             store=FileLoopStateStore.from_environment(),
@@ -550,6 +568,7 @@ class ReviewCli:
             git=LocalReviewGit(runner),
             clock=self.clock,
             executor=executor,
+            rules=ReviewFixPolicy(verification_rules=verification_policy),
         )
         try:
             report = use_case.execute(
@@ -564,8 +583,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review verify 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review verify 失败: {exc}"), file=sys.stderr)
@@ -617,12 +635,17 @@ class ReviewCli:
         store = self.store if self.store is not None else FileLoopStateStore.from_environment()
         github = GhReviewGateway(runner, cwd=start)
         git = LocalReviewGit(runner)
+        try:
+            verification_policy = EnvironmentVerificationPolicyLoader().load()
+        except ReviewUsageError as exc:
+            print(self.formatter.redact_text(f"review publish 参数错误: {exc}"), file=sys.stderr)
+            return 2
         executor = VerificationExecutor(
             files=LocalVerificationFiles(),
             process=LocalVerificationProcess(),
             clock=self.clock,
             parser=LocalVerificationDeclarationParser(),
-            policy=None,
+            policy=verification_policy,
         )
         waiter = WaitReviewLoop(
             store=store,
@@ -645,6 +668,7 @@ class ReviewCli:
             gate=ReviewCommitPushGate(runner),
             codec=LedgerMarkerCodec(),
             waiter=waiter,
+            rules=ReviewPublishPolicy(fix_rules=ReviewFixPolicy(verification_rules=verification_policy)),
         )
         try:
             report = use_case.execute(
@@ -662,8 +686,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review publish 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review publish 失败: {exc}"), file=sys.stderr)
@@ -705,8 +728,7 @@ class ReviewCli:
             return 2
         except ReviewPortError as exc:
             print(self.formatter.redact_text(f"review resume 远端/权限失败: {exc}"), file=sys.stderr)
-            if exc.kind == ReviewPortErrorKind.AUTH_REQUIRED:
-                print("请先运行 `gh auth login` 完成 gh 认证后重试。", file=sys.stderr)
+            self._print_port_error_hint(exc)
             return 1
         except ReviewError as exc:
             print(self.formatter.redact_text(f"review resume 失败: {exc}"), file=sys.stderr)

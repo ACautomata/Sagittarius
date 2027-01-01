@@ -33,7 +33,7 @@ from review.model import LoopStatus, PauseReason, ReviewLoop, ReviewStandardSnap
 from tests.test_init_end_to_end import E2ERepoSandbox, PLUGIN_ROOT
 
 BOT = "github-actions[bot]"
-ACTION_SHA = "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937"
+ACTION_SHA = "fb9c25445318639cc4eb251e68a7f5ce141b6766"
 
 
 class ReviewStatusSandbox:
@@ -455,6 +455,35 @@ class ReviewStatusCliTest(unittest.TestCase):
         self.assertEqual("https://github.com/acme/demo/pull/78#discussion_r1002", parsed[1].url)
         self.assertFalse(any(t.is_resolved for t in parsed))
 
+    def test_rate_limited_ledger_verdict_is_annotated_as_retryable_provider_limit(self) -> None:
+        sb = self.sb
+        pr = sb.create_pr(76)
+        head = pr["headRefOid"]
+        payload = sb.ledger_payload(head, round=1, status="active", verdict="rate_limited")
+        summary_text = (
+            f"**Verdict:** `rate_limited`\n"
+            '- Provider: `anthropic`\n'
+            '- Status: `429`\n'
+            '- Reset time: `2027-01-02T03:00:00.000Z`\n'
+            '- Retry after: `120` seconds\n'
+            'review_rate_limit: {"provider":"anthropic","status":429,"reset_at":"2027-01-02T03:00:00.000Z","retry_after_seconds":120}'
+        )
+        doc = sb.read_doc()
+        doc["pulls"]["76"]["comments"] = [
+            sb.sticky_comment(f"{summary_text}\n{sb.marker(payload)}", cid=701)
+        ]
+        sb.write_doc(doc)
+        sb.seed_loop(sb.make_loop(pr, status=LoopStatus.PAUSED, pause_reason=PauseReason.REMOTE_RATE_LIMITED))
+
+        proc = sb.run_cli(["76", "--root", str(sb.root), "--session-id", "sess-1"])
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        self.assertIn("Ledger 评审结论 verdict: rate_limited", proc.stdout)
+        self.assertIn("可重试", proc.stdout)
+        self.assertIn("不消耗评审轮次", proc.stdout)
+        self.assertIn("remote-rate-limited", proc.stdout)
+        self.assertNotIn("AI 评审收敛判定: 已收敛", proc.stdout)
+        self.assert_readonly_gh(sb.sandbox.read_gh_log())
+
     def test_converged_only_on_matching_current_head_and_separate_from_checks(self) -> None:
         sb = self.sb
         pr = sb.create_pr(88, labels=["claude-review:auto"])
@@ -752,6 +781,26 @@ class ReviewStatusCliTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 cli_main(["review", "status", "--bogus-option"])
             self.assertEqual(2, ctx.exception.code)
+
+    def test_github_api_rate_limit_error_prints_retryable_hint_without_secret_leak(self) -> None:
+        sb = self.sb
+        sb.create_pr(96)
+        doc = sb.read_doc()
+        doc["pr_view_rate_limit_429"] = True
+        sb.write_doc(doc)
+        proc = sb.run_cli(["96", "--root", str(sb.root)])
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("GitHub API 限流", proc.stderr)
+        self.assertIn("可重试", proc.stderr)
+        self.assertNotIn("super-secret-gh-token", proc.stdout + proc.stderr)
+        log = sb.sandbox.read_gh_log()
+        self.assertTrue(log, "status must have attempted a read-only gh call")
+        for entry in log:
+            args = entry["args"]
+            if args[:2] == ["api"]:
+                self.assertNotIn("-X", args)
+        doc.pop("pr_view_rate_limit_429")
+        sb.write_doc(doc)
 
     def test_paused_resume_never_triggered_by_status_and_loop_states_rendered(self) -> None:
         sb = self.sb

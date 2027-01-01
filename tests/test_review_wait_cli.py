@@ -1144,6 +1144,53 @@ class ReviewWaitExternalSignalsTest(unittest.TestCase):
         self.assertEqual(0, code2)
         self.assertEqual("", err2)
 
+    def test_remote_rate_limited_pauses_as_retryable_provider_limit_not_generic_error(self) -> None:
+        sb = self.h.control
+        pr = sb.create_pr(216)
+        head = pr["headRefOid"]
+        self.h.seed_loop(pr, "sess-rl")
+        run_url = "https://github.com/acme/demo/actions/runs/246813579"
+
+        def post_rate_limited(count: int, seconds: float) -> None:
+            if count == 1:
+                self.h.upsert_ledger(
+                    216,
+                    head,
+                    status="active",
+                    round_no=1,
+                    extra_fields={"verdict": "rate_limited"},
+                    summary_lines=[
+                        "review_verdict: rate_limited",
+                        'review_rate_limit: {"provider":"anthropic","status":429,'
+                        '"reset_at":"2027-01-02T03:00:00Z","retry_after_seconds":120}',
+                        f"诊断运行: {run_url}",
+                    ],
+                )
+
+        sb.clear_log()
+        code, _, err, _ = self.run_with_revoke_after("sess-rl", 216, post_rate_limited)
+        self.assertEqual(2, code, err)
+        self.assertIn("remote-rate-limited", err)
+        self.assertIn("rate_limited", err)
+        self.assertIn("可重试", err)
+        self.assertIn("provider=anthropic", err)
+        self.assertIn("status=429", err)
+        self.assertIn(run_url, err)
+        self.assertNotIn("remote-review-error", err)
+        loop = self.h.loop_for("sess-rl", 216)
+        assert loop is not None
+        self.assertEqual(LoopStatus.PAUSED, loop.status)
+        self.assertEqual(PauseReason.REMOTE_RATE_LIMITED, loop.pause_reason)
+        self.assertEqual("remote-rate-limited", loop.notified_pause_reason)
+        self.assertEqual([], sb.gh_write_calls(), "rate_limited outcome must never resend trigger or toggle label")
+
+        code2, _, err2 = self.h.run_wait(
+            ["wait", "216", "--root", str(sb.root), "--session-id", "sess-rl"],
+            HookedSleeper(sb.clock, max_sleeps=1),
+        )
+        self.assertEqual(0, code2)
+        self.assertEqual("", err2)
+
     def test_stale_review_error_signal_ignored_and_ordinary_ci_failure_not_review_error(self) -> None:
         sb = self.h.control
         pr = sb.create_pr(215)
