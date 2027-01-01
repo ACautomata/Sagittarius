@@ -232,6 +232,13 @@ class ReviewReportFormatter:
                 f"  Ledger 字段: round={l.round} status={l.status.value} "
                 f"last_reviewed_head_sha={l.last_reviewed_head_sha}"
             )
+            if l.verdict:
+                verdict_note = (
+                    "（模型服务商限流 rate_limited：可重试，不消耗评审轮次、不改 Ledger；等待重置窗口后显式 resume 重试一次）"
+                    if l.verdict.strip().lower() == "rate_limited"
+                    else ""
+                )
+                lines.append(f"  Ledger 评审结论 verdict: {l.verdict}{verdict_note}")
         else:
             lines.append("  Ledger 字段: 无有效 Review Ledger（标记缺失、非 Action 作者、base64/JSON 损坏或 version!=1/status 非法）")
         lines.append(f"  评审新鲜度: {a.freshness.label_zh()}")
@@ -844,6 +851,12 @@ class ReviewReportFormatter:
             lines.append(f"边界与建议: 绝不补加 `{subscription_label}` label、绝不重发 `@claude review always` 或 `@claude review` 逆转人工停止；如需继续必须由用户显式决定并 resume。")
         if reason == PauseReason.REMOTE_REVIEW_ERROR:
             lines.append("边界与建议: 保留上方诊断 URL 供人工排查；绝不自动重发 `@claude review` 或切换 label 重试远端评审（避免重复计费）。")
+        if reason == PauseReason.REMOTE_RATE_LIMITED:
+            lines.append(
+                "边界与建议: 这是模型服务商限流（HTTP 429 / 额度耗尽）的可自愈窗口而非评审失败或通过；"
+                "等待服务商重置窗口后显式 `review resume` 会重试一次（发一次精确 `@claude review`，不消耗评审轮次）；"
+                "绝不把本次运行当作 converged/通过，也不自动重发评审命令。"
+            )
         if reason == PauseReason.CONVERTED_TO_DRAFT:
             lines.append("边界与建议: ready→draft 仅停止本地等待与后续修复推送，未向远端发送 stop；恢复需显式 `resume` 或就绪确认。")
         if reason == PauseReason.NETWORK_ERROR:

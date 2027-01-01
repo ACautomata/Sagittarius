@@ -924,6 +924,8 @@ class FakeGhCli:
                 return 1, "", "gh: Bad credentials token=super-secret-gh-token (HTTP 401)"
             if self.doc.get("pr_view_perm_403"):
                 return 1, "", "gh: Resource not accessible by integration token=super-secret-gh-token (HTTP 403)"
+            if self.doc.get("pr_view_rate_limit_429"):
+                return 1, "", "gh: API rate limit exceeded token=super-secret-gh-token (HTTP 429)"
             target = positionals[0] if positionals else ""
             pr = self.find_pr_for_target(target)
             if pr is None:

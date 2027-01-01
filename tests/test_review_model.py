@@ -18,7 +18,11 @@ from review.model import (
     PauseReason,
     ReviewIdentity,
     ReviewLedger,
+    ReviewLoop,
     ReviewPolicy,
+    ReviewPr,
+    ReviewWaitPolicy,
+    ResumePolicy,
     IssueComment,
 )
 
@@ -283,6 +287,106 @@ class ConvergenceAndClassificationTest(unittest.TestCase):
         self.assertFalse(u.can_drive_fix)
 
 
+class RemoteRateLimitedSignalTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = ReviewModelFixture()
+        self.policy = ReviewWaitPolicy()
+        self.loop = ReviewLoop(
+            session_id="sess-1",
+            repo="acme/demo",
+            repo_root="/tmp/repo",
+            worktree="/tmp/repo",
+            pr_number=5,
+            head_branch="feature/issue-5-x",
+            base_branch="develop",
+            head_sha=HEAD_A,
+            created_at=1.0,
+            updated_at=1.0,
+            status=LoopStatus.WATCHING,
+        )
+        self.pr = ReviewPr(
+            number=5,
+            url="https://github.com/acme/demo/pull/5",
+            repo="acme/demo",
+            state="OPEN",
+            is_draft=False,
+            head_branch="feature/issue-5-x",
+            base_branch="develop",
+            head_sha=HEAD_A,
+        )
+
+    def ledger(self, **overrides: object) -> ReviewLedger:
+        comment = self.fx.sticky(self.fx.marker(self.fx.payload(**overrides)))
+        decoded = self.fx.codec.decode_from_comments([comment], self.fx.identity)
+        assert decoded is not None
+        return decoded
+
+    def test_ledger_verdict_rate_limited_is_distinct_retryable_outcome_not_generic_error(self) -> None:
+        ledger = self.ledger(verdict="rate_limited")
+        sticky = self.fx.sticky(
+            self.fx.marker(self.fx.payload(verdict="rate_limited"))
+            + '\nreview_rate_limit: {"provider":"anthropic","status":429,"reset_at":"2027-01-02T03:00:00Z",'
+            '"retry_after_seconds":120}'
+        )
+        signal = self.policy.remote_review_outcome_signal(self.pr, self.loop, ledger, sticky, True)
+        assert signal is not None
+        reason, detail, url = signal
+        self.assertEqual(PauseReason.REMOTE_RATE_LIMITED, reason)
+        self.assertIn("rate_limited", detail)
+        self.assertIn("可重试", detail)
+        self.assertIn("provider=anthropic", detail)
+        self.assertIn("status=429", detail)
+        self.assertIn("retry_after_seconds=120", detail)
+        self.assertIn("reset_at=2027-01-02T03:00:00Z", detail)
+        self.assertEqual("https://github.com/acme/demo/issues/5#issuecomment-10", url)
+
+        err_signal = self.policy.remote_review_outcome_signal(
+            self.pr, self.loop, self.ledger(verdict="error"), None, True
+        )
+        assert err_signal is not None
+        self.assertEqual(PauseReason.REMOTE_REVIEW_ERROR, err_signal[0])
+
+    def test_upstream_rate_limited_summary_classified_and_never_matches_generic_error(self) -> None:
+        sticky = self.fx.sticky(
+            "**Verdict:** `rate_limited`\n\n"
+            "- Provider: `glm.example`\n"
+            "- Status: `429`\n"
+            "- Reset time: `2027-01-02T03:00:00.000Z`\n"
+            "- Retry after: `120` seconds\n"
+            "https://github.com/acme/demo/actions/runs/77"
+        )
+        signal = self.policy.remote_review_outcome_signal(self.pr, self.loop, None, sticky, False)
+        assert signal is not None
+        reason, detail, url = signal
+        self.assertEqual(PauseReason.REMOTE_RATE_LIMITED, reason)
+        self.assertIn("provider=glm.example", detail)
+        self.assertIn("status=429", detail)
+        self.assertIn("reset_at=2027-01-02T03:00:00.000Z", detail)
+        self.assertEqual("https://github.com/acme/demo/actions/runs/77", url)
+
+        error_sticky = self.fx.sticky("review_verdict: error")
+        err_signal = self.policy.remote_review_outcome_signal(self.pr, self.loop, None, error_sticky, False)
+        assert err_signal is not None
+        self.assertEqual(PauseReason.REMOTE_REVIEW_ERROR, err_signal[0])
+
+    def test_stale_head_rate_limited_ledger_verdict_is_ignored_until_current(self) -> None:
+        ledger = self.ledger(verdict="rate_limited", last_reviewed_head_sha=HEAD_B)
+        self.assertIsNone(
+            self.policy.remote_review_outcome_signal(self.pr, self.loop, ledger, None, False)
+        )
+
+    def test_resume_from_rate_limited_pause_retries_same_round_once(self) -> None:
+        resume = ResumePolicy()
+        active_current = self.ledger(status="active", last_reviewed_head_sha=HEAD_A)
+        self.assertEqual((False, True), resume.plan_review_trigger(PauseReason.REMOTE_RATE_LIMITED, active_current, HEAD_A))
+        self.assertEqual((False, False), resume.plan_review_trigger(PauseReason.SESSION_CLOSED, active_current, HEAD_A))
+        escalated_ledger = self.ledger(status="escalated", last_reviewed_head_sha=HEAD_A)
+        self.assertEqual((True, True), resume.plan_review_trigger(PauseReason.REMOTE_RATE_LIMITED, escalated_ledger, HEAD_A))
+        self.assertEqual(
+            (False, True), resume.plan_review_trigger(PauseReason.REMOTE_RATE_LIMITED, None, HEAD_A)
+        )
+
+
 class PauseReasonAndSnapshotTest(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = ReviewModelFixture()
@@ -302,6 +406,7 @@ class PauseReasonAndSnapshotTest(unittest.TestCase):
             "escalated",
             "review-timeout",
             "remote-review-error",
+            "remote-rate-limited",
             "branch-mismatch",
             "workspace-mismatch",
             "session-closed",

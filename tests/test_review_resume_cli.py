@@ -721,6 +721,35 @@ class ReviewResumeNonEscalatedTest(unittest.TestCase):
         self.assertIn("review wait", out)
         self.assertIn("320", out)
 
+    def test_resume_from_remote_rate_limited_retries_same_round_once_even_with_active_current_ledger(self) -> None:
+        sb = self.ctl
+        pr = sb.create_pr(322)
+        head = pr["headRefOid"]
+        self.h.upsert_ledger(322, head, status="active", round_no=2)
+        self.h.seed_loop(
+            pr, "sess-rate-limited",
+            pause_reason=PauseReason.REMOTE_RATE_LIMITED,
+            cursor_round=1, cursor_head_sha=head,
+        )
+        self.h.update_pr(322, labels=[{"name": LABEL}])
+        sb.clear_log()
+
+        code, out, err = self.h.run_resume(322, "sess-rate-limited")
+        self.assertEqual(0, code, out + err)
+        self.assertEqual(
+            ["@claude review"],
+            self.h.comments_sent(),
+            "rate_limited resume must retry the same round once with an exact @claude review",
+        )
+        loop = self.h.loop_for("sess-rate-limited", 322)
+        assert loop is not None
+        self.assertEqual(LoopStatus.WATCHING, loop.status)
+        self.assertIsNone(loop.pause_reason)
+        # trigger_review resets the local observation cursor so the retried run's
+        # ledger is consumed fresh; the review round itself was not reset/escalated.
+        self.assertEqual(0, loop.cursor_round)
+        self.assertEqual("", loop.cursor_head_sha)
+
     def test_active_current_head_with_pending_open_important_zero_commands_then_shared_wait_wakes(self) -> None:
         sb = self.ctl
         pr = sb.create_pr(321)

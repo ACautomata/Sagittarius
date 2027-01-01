@@ -10,6 +10,7 @@ No subprocess, filesystem, network, sibling inner package, or adapter imports.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -23,6 +24,24 @@ REVIEW_ERROR_SIGNAL_RE = re.compile(
     r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：]\s*error\b|claude-review-error)",
     re.IGNORECASE | re.MULTILINE,
 )
+REVIEW_RATE_LIMITED_SIGNAL_RE = re.compile(
+    r"(?:^\s*(?:review_verdict|verdict|review_status|评审结论|评审结果)\s*[:：=]\s*rate_limited\b"
+    r"|\*\*Verdict:\*\*\s*`?rate_limited`?"
+    r'|"review_verdict"\s*:\s*"rate_limited"'
+    r'|"verdict"\s*:\s*"rate_limited"'
+    r"|claude-review-rate-limited)",
+    re.IGNORECASE | re.MULTILINE,
+)
+RATE_LIMIT_JSON_RE = re.compile(r"review_rate_limit\s*[:=]\s*(\{[^\n]*\})")
+RATE_LIMIT_FIELD_PATTERNS = (
+    ("provider", r"^\s*-?\s*Provider\s*[:：]\s*`?([A-Za-z0-9._:/\[\]-]{1,80})`?"),
+    ("status", r"^\s*-?\s*Status\s*[:：]\s*`?(\d{3})`?"),
+    ("reset_at", r"^\s*-?\s*Reset time\s*[:：]\s*`?(\d{4}-\d{2}-\d{2}T[0-9:.+\-]+Z?)`?"),
+    ("retry_after_seconds", r"^\s*-?\s*Retry after\s*[:：]\s*`?(\d+)`?"),
+    ("attempts", r"^\s*-?\s*Attempts\s*[:：]\s*`?(\d+)`?"),
+    ("max_wait_seconds", r"^\s*-?\s*Max in-job wait\s*[:：]\s*`?(\d+)`?"),
+)
+RATE_LIMIT_JSON_KEYS = ("provider", "status", "retry_after_seconds", "reset_at", "attempts", "max_wait_seconds")
 ACTION_RUN_URL_RE = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/[0-9]+"
 )
@@ -106,6 +125,7 @@ class PauseReason(StrEnum):
     ESCALATED = "escalated"
     REVIEW_TIMEOUT = "review-timeout"
     REMOTE_REVIEW_ERROR = "remote-review-error"
+    REMOTE_RATE_LIMITED = "remote-rate-limited"
     NETWORK_ERROR = "network-error"
     BRANCH_MISMATCH = "branch-mismatch"
     WORKSPACE_MISMATCH = "workspace-mismatch"
@@ -133,6 +153,7 @@ class PauseReason(StrEnum):
             PauseReason.ESCALATED: "Ledger 进入 escalated（轮次上限或 A→B→A 震荡，绝不自动重置）",
             PauseReason.REVIEW_TIMEOUT: "当前 head 累计 30 分钟无新 Review Ledger（评审等待超时）",
             PauseReason.REMOTE_REVIEW_ERROR: "远端评审以 error 结束（不自动重发评审命令或重复计费）",
+            PauseReason.REMOTE_RATE_LIMITED: "远端评审被模型服务商限流（可重试：等待重置窗口后显式 resume 重试一次，不消耗评审轮次）",
             PauseReason.NETWORK_ERROR: "只读网络请求持续超时、连接中断或 HTTP 5xx，有界退避重试后仍失败（等待显式恢复）",
             PauseReason.BRANCH_MISMATCH: "当前分支与记录的 PR head / 映射分支不一致（或 detached HEAD）",
             PauseReason.WORKSPACE_MISMATCH: "当前 worktree / 仓库路径与记录不一致",
@@ -3092,24 +3113,70 @@ class ReviewWaitPolicy:
         match = ACTION_RUN_URL_RE.search(text or "")
         return match.group(0) if match else fallback
 
-    def remote_review_error_signal(
+    def rate_limit_facts(self, text: str) -> str:
+        """Extracts compact provider rate-limit facts from summary text or review_rate_limit JSON."""
+        if not text:
+            return ""
+        parts: list[str] = []
+        json_match = RATE_LIMIT_JSON_RE.search(text)
+        if json_match:
+            try:
+                parsed = json.loads(json_match.group(1))
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                for key in RATE_LIMIT_JSON_KEYS:
+                    value = parsed.get(key)
+                    if isinstance(value, (str, int)) and not isinstance(value, bool):
+                        token = str(value).strip()
+                        if token:
+                            parts.append(f"{key}={token[:80]}")
+        if not parts:
+            for key, pattern in RATE_LIMIT_FIELD_PATTERNS:
+                match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+                if match:
+                    parts.append(f"{key}={match.group(1)}")
+        return f"；限流详情: {', '.join(parts)}" if parts else ""
+
+    def remote_review_outcome_signal(
         self,
         pr: ReviewPr,
         loop: ReviewLoop,
         ledger: ReviewLedger | None,
         sticky: IssueComment | None,
         fresh_current: bool,
-    ) -> tuple[str, str] | None:
-        if ledger is not None and ledger.verdict.strip().lower() == "error" and fresh_current:
-            body_text = sticky.body if sticky is not None else ""
+    ) -> tuple[PauseReason, str, str] | None:
+        sticky_text = sticky.body if sticky is not None else ""
+        if fresh_current and ledger is not None:
+            verdict = ledger.verdict.strip().lower()
             fallback_url = ledger.comment_url or (sticky.url if sticky is not None else "") or pr.url
-            return (
-                f"当前 head Ledger 携带评审错误结论 verdict={ledger.verdict}（round={ledger.round}，绝不重发评审命令）",
-                self.action_run_url(body_text, fallback_url),
-            )
+            if verdict == "rate_limited":
+                facts = self.rate_limit_facts(sticky_text)
+                return (
+                    PauseReason.REMOTE_RATE_LIMITED,
+                    f"当前 head Ledger 携带评审限流结论 verdict=rate_limited（round={ledger.round}；模型服务商 HTTP 429/额度限流，"
+                    f"可重试而非普通 error：等待服务商重置窗口后显式 review resume，会发一次精确 @claude review 重试且不消耗评审轮次，"
+                    f"绝不自动重发）{facts}",
+                    self.action_run_url(sticky_text, fallback_url),
+                )
+            if verdict == "error":
+                return (
+                    PauseReason.REMOTE_REVIEW_ERROR,
+                    f"当前 head Ledger 携带评审错误结论 verdict={ledger.verdict}（round={ledger.round}，绝不重发评审命令）",
+                    self.action_run_url(sticky_text, fallback_url),
+                )
         if sticky is not None and (ledger is None or ledger.last_reviewed_head_sha == loop.head_sha):
+            if REVIEW_RATE_LIMITED_SIGNAL_RE.search(sticky.body):
+                facts = self.rate_limit_facts(sticky.body)
+                return (
+                    PauseReason.REMOTE_RATE_LIMITED,
+                    f"远端 sticky 汇总报告当前跟踪 head {loop.head_sha} 评审 rate_limited 信号（模型服务商 HTTP 429/额度限流，"
+                    f"可重试而非普通 error：等待服务商重置窗口后显式 review resume 重试一次，不自动重发评审命令、不消耗评审轮次）{facts}",
+                    self.action_run_url(sticky.body, sticky.url or pr.url),
+                )
             if REVIEW_ERROR_SIGNAL_RE.search(sticky.body):
                 return (
+                    PauseReason.REMOTE_REVIEW_ERROR,
                     f"远端 sticky 汇总报告当前跟踪 head {loop.head_sha} 评审 error 信号（保留诊断链接，绝不自动重试）",
                     self.action_run_url(sticky.body, sticky.url or pr.url),
                 )
@@ -3211,11 +3278,11 @@ class ReviewWaitPolicy:
         if superseded:
             return WaitDecision(WaitActionKind.CONTINUE)
 
-        error_signal = self.remote_review_error_signal(pr, loop, ledger, sticky, fresh_current)
-        if error_signal is not None:
-            detail, diagnostic_url = error_signal
+        outcome_signal = self.remote_review_outcome_signal(pr, loop, ledger, sticky, fresh_current)
+        if outcome_signal is not None:
+            pause_reason, detail, diagnostic_url = outcome_signal
             return self.pause_decision(
-                loop, PauseReason.REMOTE_REVIEW_ERROR, detail, diagnostic_url=diagnostic_url
+                loop, pause_reason, detail, diagnostic_url=diagnostic_url
             )
 
         if pr.head_sha and pr.head_sha != loop.head_sha:
@@ -3881,6 +3948,11 @@ class ResumePolicy:
         )
         if escalated:
             return True, True
+        if initial_pause_reason == PauseReason.REMOTE_RATE_LIMITED:
+            # A provider rate limit is a self-healing window, not a review
+            # result: the Ledger is unchanged, so an explicit resume must send
+            # one exact @claude review to retry the same round once.
+            return False, True
         return False, self.non_escalated_needs_review(ledger, head_sha)
 
     def non_escalated_needs_review(self, ledger: ReviewLedger | None, head_sha: str) -> bool:
