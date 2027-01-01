@@ -73,7 +73,7 @@ class SettingsRuleSetTest(unittest.TestCase):
             self.assertNotIn("Python", by_title[title])
             self.assertNotIn("python-rules.toml", by_title[title])
             self.assertNotIn(".toml", by_title[title])
-        self.assertIn("configured framework", by_title["Class Shape"])
+        self.assertIn("external host interface", by_title["Class Shape"])
         self.assertIn("Makefile", by_title["Task Logic"])
         self.assertIn("make", by_title["Task Logic"])
         self.assertIn("CMake", by_title["Task Logic"])

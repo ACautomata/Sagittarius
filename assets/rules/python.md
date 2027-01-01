@@ -16,16 +16,21 @@ Applies to all `*.py` files.
 
 **Why:** Free functions scatter state and behavior, reducing cohesion, testability, and reuse.
 
-## 2. No Implementation Inheritance — Use Interfaces and Composition
+## 2. No Implementation Inheritance — Use Interfaces, Host Interfaces, and Composition
 
 * Do not use inheritance for implementation reuse. Extract reusable behavior into injected member objects.
 * Use `typing.Protocol` or `abc.ABC` with `@abstractmethod` to define interfaces.
 * Callers must depend on interfaces rather than concrete implementations.
 * Do not create deep inheritance hierarchies.
 * Do not inherit merely to share utility methods; compose a meaningful collaborator instead.
-* Exceptions are limited to inheritance required by third-party frameworks, including `torch.nn.Module`, `monai.transforms.Transform`, `diffusers.ModelMixin`, `abc.ABC`, and `typing.Protocol`.
 
-**Why:** Composition and interfaces reduce coupling and improve replaceability and testability.
+**Source-based judgment.** A base class is allowed only when it is an interface (`typing.Protocol`, `abc.ABC`, or a project interface inheriting only those), an exception (`Exception` subclasses and local exception chains), a language data declaration (`NamedTuple`, `TypedDict`, `Enum`), or a **host interface** (宿主接口): after resolving import aliases to a full dotted name, its module is not part of this project's module index (third-party packages and the standard library both count as external). There is no framework allowlist — Django, DRF, pydantic, LangChain, `unittest.TestCase`, or any other external package qualifies automatically by source. Builtin types such as `dict` or `list` are never host interfaces, and an unimported bare name (`class X(Model)` without a resolvable import) is not external: it fails closed and still violates Rule 2.
+
+**Host shell (宿主外壳) and thin shell (薄壳).** A class that inherits a host interface is a host shell: it adapts the external framework to this project's ports. A host shell must stay thin — only declaration, translation, and delegation, with no business rules and no orchestration; its dependencies point inward only, and inner code must never depend on or inherit a host shell. Review enforces thin-shell discipline; lint only enforces the source rule below.
+
+**No propagation (不扩散).** Only the direct base class is judged. A concrete class defined in this project is never an allowed base, including a host shell itself: `class SpecialBook(Book)` where `Book` inherits an external host interface is still an implementation-inheritance violation. Inherit the host interface directly in each host shell instead.
+
+**Why:** Composition and interfaces reduce coupling and improve replaceability and testability; judging bases by source removes framework-specific allowlists and keeps project code from inheriting its own concrete classes.
 
 ## 3. Reject Large Monolithic Classes
 

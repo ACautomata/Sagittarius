@@ -16,18 +16,10 @@ class PythonRulesModelTest(unittest.TestCase):
         rules = PythonRules(cfg)
         return {v.code for v in rules.lint_sources({path: source}, [path])}
 
-    def test_config_defaults_match_bundled_framework_bases(self) -> None:
+    def test_config_defaults_drop_framework_allowlist(self) -> None:
         cfg = PythonRulesConfig()
         self.assertEqual(10, cfg.max_instance_attributes)
-        for base in (
-            "torch.nn.Module",
-            "monai.transforms.Transform",
-            "diffusers.ModelMixin",
-            "unittest.TestCase",
-            "pydantic.BaseModel",
-        ):
-            self.assertIn(base, cfg.allowed_bases)
-        self.assertIn("pydantic.BaseModel", cfg.exempt_attribute_bases)
+        self.assertFalse(hasattr(cfg, "allowed_bases"))
         self.assertIn(".git", cfg.excluded_dirs)
 
     def test_config_from_mapping_rejects_invalid_values(self) -> None:
@@ -36,14 +28,20 @@ class PythonRulesModelTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             PythonRulesConfig.from_mapping({"max_instance_attributes": "ten"})
         with self.assertRaises(ValueError):
-            PythonRulesConfig.from_mapping({"allowed_bases": "torch.nn.Module"})
-        with self.assertRaises(ValueError):
             PythonRulesConfig.from_mapping({"exclude": [1, 2]})
+
+    def test_config_from_mapping_ignores_retired_allowed_bases_key(self) -> None:
+        cfg = PythonRulesConfig.from_mapping(
+            {"allowed_bases": ["legacy.Base"], "max_instance_attributes": 4}
+        )
+        self.assertEqual(4, cfg.max_instance_attributes)
+        self.assertFalse(hasattr(cfg, "allowed_bases"))
+        self.assertEqual(PythonRulesConfig().excluded_dirs, cfg.excluded_dirs)
 
     def test_config_from_mapping_partial_override_keeps_defaults(self) -> None:
         cfg = PythonRulesConfig.from_mapping({"max_instance_attributes": 4})
         self.assertEqual(4, cfg.max_instance_attributes)
-        self.assertEqual(PythonRulesConfig().allowed_bases, cfg.allowed_bases)
+        self.assertEqual(PythonRulesConfig().excluded_dirs, cfg.excluded_dirs)
         self.assertFalse(cfg.is_excluded("./vendor/mod.py"))
 
     def test_config_exclusions_normalize_paths(self) -> None:
@@ -120,13 +118,84 @@ class PythonRulesModelTest(unittest.TestCase):
         }
         violations = rules.check_sources({"adapters.py": sources["adapters.py"]}, sources, ["adapters.py"])
         self.assertEqual([], violations)
-        rules_without_context = rules.lint_sources({"adapters.py": sources["adapters.py"]}, ["adapters.py"])
-        self.assertIn("PY201", {v.code for v in rules_without_context})
 
-    def test_rule2_third_party_framework_base_configurable(self) -> None:
-        src = "import torch.nn\nclass Net(torch.nn.Module):\n    pass\n"
+    def test_rule2_cross_file_local_concrete_inheritance_rejected(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "domain.py": "class Order:\n    pass\n",
+            "service.py": "from domain import Order\nclass SpecialOrder(Order):\n    pass\n",
+        }
+        violations = rules.check_sources(
+            {"service.py": sources["service.py"]}, sources, ["service.py"]
+        )
+        self.assertEqual(["PY201"], [v.code for v in violations])
+
+    def test_rule2_cross_file_reexported_external_base_fails_closed(self) -> None:
+        rules = PythonRules(PythonRulesConfig())
+        sources = {
+            "models.py": "from django.db.models import Model\n",
+            "entities.py": "from models import Model\nclass Book(Model):\n    pass\n",
+        }
+        violations = rules.check_sources(
+            {"entities.py": sources["entities.py"]}, sources, ["entities.py"]
+        )
+        self.assertEqual(["PY201"], [v.code for v in violations])
+
+    def test_rule2_external_host_interfaces_allowed_without_framework_list(self) -> None:
+        sources = {
+            "django_model": "from django.db.models import Model\nclass Book(Model):\n    pass\n",
+            "drf_serializer": (
+                "from rest_framework.serializers import Serializer\n"
+                "class BookSerializer(Serializer):\n    pass\n"
+            ),
+            "drf_view": (
+                "from rest_framework.views import APIView\n"
+                "class BookView(APIView):\n    pass\n"
+            ),
+            "torch_module": "import torch.nn\nclass Net(torch.nn.Module):\n    pass\n",
+            "aliased_module": (
+                "import django.db.models as models\nclass Author(models.Model):\n    pass\n"
+            ),
+            "unittest_case": "import unittest\nclass Case(unittest.TestCase):\n    pass\n",
+            "stdlib_base": "from collections import UserDict\nclass Registry(UserDict):\n    pass\n",
+        }
+        for label, src in sources.items():
+            with self.subTest(label):
+                self.assertNotIn("PY201", self.codes(src))
+        legacy_cfg = PythonRulesConfig.from_mapping({"allowed_bases": []})
+        self.assertNotIn(
+            "PY201",
+            self.codes("import torch.nn\nclass Net(torch.nn.Module):\n    pass\n", config=legacy_cfg),
+        )
+
+    def test_rule2_unresolved_bare_base_fails_closed(self) -> None:
+        self.assertIn("PY201", self.codes("class Book(Model):\n    pass\n"))
+        self.assertIn("PY201", self.codes("import torch.nn\nclass Net(Module):\n    pass\n"))
+
+    def test_rule2_local_bases_rejected_including_host_shell_subclass(self) -> None:
+        self.assertIn("PY201", self.codes("class Base:\n    pass\nclass Child(Base):\n    pass\n"))
+        shell = (
+            "from django.db.models import Model\n"
+            "class Book(Model):\n    pass\n"
+            "class SpecialBook(Book):\n    pass\n"
+        )
+        self.assertIn("PY201", self.codes(shell))
+
+    def test_rule2_builtin_type_bases_rejected(self) -> None:
+        self.assertIn("PY201", self.codes("class Bag(dict):\n    pass\n"))
+        self.assertIn("PY201", self.codes("class Items(list):\n    pass\n"))
+        self.assertIn(
+            "PY201", self.codes("import builtins\nclass Bag(builtins.dict):\n    pass\n")
+        )
+
+    def test_rule2_exception_hierarchy_still_allowed(self) -> None:
+        src = (
+            "from fastapi import HTTPException\n"
+            "class DomainError(Exception):\n    pass\n"
+            "class NotFound(DomainError):\n    pass\n"
+            "class ApiError(HTTPException):\n    pass\n"
+        )
         self.assertNotIn("PY201", self.codes(src))
-        self.assertIn("PY201", self.codes(src, config=PythonRulesConfig.from_mapping({"allowed_bases": []})))
 
     def test_rule3_monolith_and_exemption(self) -> None:
         attrs = "\n".join(f"        self.a{i} = {i}" for i in range(11))

@@ -3,7 +3,7 @@
 Rule codes:
     PY000  syntax error
     PY101  module-level free function (other than `main`) or module-level lambda assignment
-    PY201  implementation inheritance outside interfaces / exceptions / data bases / allowed bases
+    PY201  implementation inheritance outside interfaces / exceptions / data bases / external host bases
     PY301  non-exempt class owns more than max_instance_attributes instance attributes
     PY302  unstructured dict bag stored on self.context/state/data/options
     PY401  helper/utility class names or leading-underscore private class names
@@ -57,13 +57,6 @@ BUILTIN_EXCEPTION_NAMES = frozenset(
     for name, obj in vars(builtins).items()
     if isinstance(obj, type) and issubclass(obj, BaseException)
 ) | {"BaseException"}
-DEFAULT_ALLOWED_BASES = [
-    "torch.nn.Module",
-    "monai.transforms.Transform",
-    "diffusers.ModelMixin",
-    "unittest.TestCase",
-    "pydantic.BaseModel",
-]
 DEFAULT_EXEMPT_ATTRIBUTE_BASES = ["pydantic.BaseModel"]
 DEFAULT_EXCLUDED_DIRS = [
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
@@ -94,7 +87,6 @@ class LintReport:
 @dataclass(frozen=True)
 class PythonRulesConfig:
     max_instance_attributes: int = 10
-    allowed_bases: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_BASES))
     exempt_attribute_bases: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXEMPT_ATTRIBUTE_BASES)
     )
@@ -128,7 +120,6 @@ class PythonRulesConfig:
             raise ValueError("max_instance_attributes must be a positive integer")
         return cls(
             max_instance_attributes=raw_limit,
-            allowed_bases=cls.string_list(data, "allowed_bases", defaults.allowed_bases),
             exempt_attribute_bases=cls.string_list(
                 data, "exempt_attribute_bases", defaults.exempt_attribute_bases
             ),
@@ -143,9 +134,6 @@ class PythonRulesConfig:
     def is_excluded_dir(self, rel_dir: str) -> bool:
         parts = [part for part in rel_dir.replace("\\", "/").split("/") if part and part != "."]
         return any(part.startswith(".") or part in self.excluded_dirs for part in parts)
-
-    def matches_base(self, value: str, patterns: list[str]) -> bool:
-        return any(fnmatch.fnmatch(value, pattern) for pattern in patterns)
 
 
 @dataclass
@@ -193,6 +181,17 @@ class ModuleInfo:
             return self.resolve(node.value)
         return ast.unparse(node)
 
+    def resolve_imported(self, node: ast.AST) -> str | None:
+        """Canonical dotted name reached through import aliases, or None (fail closed)."""
+        if isinstance(node, ast.Name):
+            return self.aliases.get(node.id)
+        if isinstance(node, ast.Attribute):
+            base = self.resolve_imported(node.value)
+            return None if base is None else f"{base}.{node.attr}"
+        if isinstance(node, ast.Subscript):
+            return self.resolve_imported(node.value)
+        return None
+
     def module_dotted_name(self) -> str:
         dotted = self.path.replace("\\", "/").removesuffix(".py").replace("/", ".")
         return dotted.removesuffix(".__init__")
@@ -203,15 +202,33 @@ class ProjectIndex:
         self.modules: dict[str, ModuleInfo] = {}
         self.by_name: dict[str, list[tuple[str, ast.ClassDef]]] = {}
         self.by_module: dict[str, dict[str, ast.ClassDef]] = {}
+        self.module_dotted_names: set[str] = set()
         self.interface_cache: dict[tuple[str, str], bool] = {}
         self.exception_cache: dict[tuple[str, str], bool] = {}
 
     def add_module(self, module: ModuleInfo) -> None:
         self.modules[module.path] = module
+        self.module_dotted_names.add(module.module_dotted_name())
         classes = {n.name: n for n in module.tree.body if isinstance(n, ast.ClassDef)}
         self.by_module[module.path] = classes
         for name, cls in classes.items():
             self.by_name.setdefault(name, []).append((module.path, cls))
+
+    def is_external_source(self, canonical: str) -> bool:
+        """True when the dotted name lives outside this project's module index.
+
+        Builtin names never count as a host interface, and names without a module
+        part cannot be attributed to an external package (fail closed).
+        """
+        if "." not in canonical:
+            return False
+        module_part = canonical.rsplit(".", 1)[0]
+        if module_part == "builtins" or module_part.startswith("builtins."):
+            return False
+        return not any(
+            name == module_part or name.endswith(f".{module_part}")
+            for name in self.module_dotted_names
+        )
 
     def find_local_class(self, from_path: str, dotted: str) -> tuple[str, ast.ClassDef] | None:
         if "." not in dotted:
@@ -399,26 +416,32 @@ class ModuleChecker:
                     f'class "{name}" contains only static/class methods and models a utility bag, not an object',
                 )
 
-    def is_allowed_base(self, canonical: str, raw: str) -> bool:
+    def is_external_host_base(self, base_node: ast.AST) -> bool:
+        canonical = self.module.resolve_imported(base_node)
+        if canonical is None:
+            return False
+        return self.index.is_external_source(canonical)
+
+    def is_allowed_base(self, base_node: ast.AST, canonical: str, raw: str) -> bool:
         if self.index.is_interface_base(self.module.path, canonical, raw):
             return True
         if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
             return True
         if self.index.is_exception_type(self.module.path, canonical, raw):
             return True
-        return self.config.matches_base(canonical, self.config.allowed_bases)
+        return self.is_external_host_base(base_node)
 
     def check_inheritance(self, cls: ast.ClassDef) -> None:
         for base_node in cls.bases:
             canonical = self.module.resolve(base_node)
             raw = ast.unparse(base_node)
-            if not self.is_allowed_base(canonical, raw):
+            if not self.is_allowed_base(base_node, canonical, raw):
                 self.add(
                     cls,
                     "PY201",
                     f'class "{cls.name}" inherits implementation from "{raw}" ({canonical}); '
                     "use typing.Protocol or abc.ABC interfaces and composition, "
-                    "or configure framework-required bases in the Sagittarius python rules asset",
+                    "or inherit only from an external host interface",
                 )
 
     def is_exempt_data_class(self, cls: ast.ClassDef) -> bool:
@@ -430,7 +453,10 @@ class ModuleChecker:
             raw = ast.unparse(base_node)
             if canonical in DATA_BASES or raw in DATA_RAW_NAMES:
                 return True
-            if self.config.matches_base(canonical, self.config.exempt_attribute_bases):
+            if any(
+                fnmatch.fnmatch(canonical, pattern)
+                for pattern in self.config.exempt_attribute_bases
+            ):
                 return True
         return False
 

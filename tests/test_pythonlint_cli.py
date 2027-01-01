@@ -214,6 +214,9 @@ class PythonLintCliTest(unittest.TestCase):
         loader = PythonRulesLoader()
         cfg = loader.load()
         self.assertEqual(10, cfg.max_instance_attributes)
+        self.assertFalse(hasattr(cfg, "allowed_bases"))
+        bundled_checks = tomllib.loads(BUNDLED_CONFIG_PATH.read_text(encoding="utf-8"))["checks"]
+        self.assertNotIn("allowed_bases", bundled_checks)
         self.assertTrue(BUNDLED_CONFIG_PATH.is_file())
         self.assertEqual(PLUGIN_ROOT / "config" / "python-rules.toml", BUNDLED_CONFIG_PATH)
 
@@ -229,6 +232,11 @@ class PythonLintCliTest(unittest.TestCase):
             wrong_type.write_text('[checks]\nmax_instance_attributes = "many"\n', encoding="utf-8")
             with self.assertRaises(ValueError):
                 loader.load(wrong_type)
+            legacy = base / "legacy.toml"
+            legacy.write_text('[checks]\nallowed_bases = ["legacy.Base"]\n', encoding="utf-8")
+            legacy_cfg = loader.load(legacy)
+            self.assertEqual(10, legacy_cfg.max_instance_attributes)
+            self.assertFalse(hasattr(legacy_cfg, "allowed_bases"))
 
 
 if __name__ == "__main__":

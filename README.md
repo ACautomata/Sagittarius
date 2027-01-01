@@ -96,7 +96,7 @@ Explicit user command. Default mode (no arguments) runs **both** Python OOP/comp
 
 **Exit codes**: `0` = all requested checks pass; `1` = rule violations found (printed with rule codes, positions, and concrete fixes); `2` = environment/usage error (non-git repo, detached HEAD without explicit branch, missing commit range refs, unreadable bundled config or file).
 
-Python rule codes include `PY000` (syntax error), `PY101` (module-level free functions/lambdas), `PY201` (inheritance restrictions), `PY301` (>10 instance attributes), `PY302` (untyped dict attribute bags), `PY401` (helper/utility class names), `PY402` (nested/function-local classes), `PY403` (static-only classes), `PY501` (underscore package names), `PY601`–`PY603` (relative / try-block / function-local imports). Git Flow codes include `GF101`–`GF106` (branch naming, length, flow, base commits, protected branch push), `GF201`–`GF205` (Conventional Commits), `GF301` (manual short-lived branch deletion), `GF401` (missing issue link), `GF402` (merge method), and `GF501` (`worktree-*` pushed to same-name remote or used as PR head).
+Python rule codes include `PY000` (syntax error), `PY101` (module-level free functions/lambdas), `PY201` (implementation inheritance restrictions: interfaces, exceptions, data bases, and external host interfaces), `PY301` (>10 instance attributes), `PY302` (untyped dict attribute bags), `PY401` (helper/utility class names), `PY402` (nested/function-local classes), `PY403` (static-only classes), `PY501` (underscore package names), `PY601`–`PY603` (relative / try-block / function-local imports). Git Flow codes include `GF101`–`GF106` (branch naming, length, flow, base commits, protected branch push), `GF201`–`GF205` (Conventional Commits), `GF301` (manual short-lived branch deletion), `GF401` (missing issue link), `GF402` (merge method), and `GF501` (`worktree-*` pushed to same-name remote or used as PR head).
 
 ### 4. `/sagittarius:doctor`
 
@@ -343,7 +343,7 @@ If you do not have an Anthropic credential, `gh` write access, or a disposable t
 
 - Local hooks, `lint`, and `doctor` always load configuration **only from the plugin's bundled assets**:
   - `config/gitflow.toml` — Git Flow branch, commit, PR, and lifecycle rules.
-  - `config/python-rules.toml` — Python AST lint rules (`PY101`–`PY603`, allowed framework bases).
+  - `config/python-rules.toml` — Python AST lint rules (`PY101`–`PY603`; PY201 judges bases by source, with no framework allowlist).
   - `config/settings-rules.json` — the 7 `soft_deny`, 1 `hard_deny` (`File Write Roots` only), 13 `permissions.deny`, and 18-entry legacy whitelist strings. The four JSON keys are unchanged; the historical `legacy_soft_deny` key name is kept but holds the shared legacy whitelist used to clean **both** `soft_deny` and `hard_deny`.
 - **No custom per-repo overrides**: a `gitflow.toml` or `python-rules.toml` placed at a target repository's root is **not read** and is **not** a supported compatibility mechanism, and Sagittarius never writes those files into target repositories.
 - **Cloud runners are self-contained**: inside target GitHub Actions, the workflows run `python3` directly against `.github/sagittarius/` scripts and load `.github/sagittarius/gitflow.toml` by path relative to the runner script itself. They never depend on your local `CLAUDE_PLUGIN_ROOT` cache path or on a `Makefile` in the target repository.
