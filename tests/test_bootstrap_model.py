@@ -239,6 +239,7 @@ class BootstrapModelTest(unittest.TestCase):
 
     def test_check_result_failures_raise_actionable_bootstrap_error(self) -> None:
         policy = self.policy()
+        self.assertEqual(("git-flow", "AI review"), policy.required_check_names())
         policy.assert_check_passed(CheckResult(CheckState.SUCCESS, "ok"))
         with self.assertRaises(BootstrapError) as fail_ctx:
             policy.assert_check_passed(CheckResult(CheckState.FAILURE, "lint failed"))
@@ -246,6 +247,18 @@ class BootstrapModelTest(unittest.TestCase):
         with self.assertRaises(BootstrapError) as timeout_ctx:
             policy.assert_check_passed(CheckResult(CheckState.PENDING, "timeout after 600s"))
         self.assertIn("timeout", str(timeout_ctx.exception).lower() + timeout_ctx.exception.remedy.lower())
+        with self.assertRaises(BootstrapError) as ai_ctx:
+            policy.assert_check_passed(CheckResult(CheckState.FAILURE, "open Important findings"), "AI review")
+        self.assertIn("AI review", str(ai_ctx.exception))
+        self.assertIn("AI review", ai_ctx.exception.remedy)
+
+    def test_wait_required_check_plan_label_lists_both_required_checks(self) -> None:
+        policy = self.policy()
+        issue = IssueInfo(number=8, state="OPEN", url="https://github.com/o/r/issues/8")
+        plan = policy.plan_steps(issue, None, False)
+        label = next(s.label for s in plan if s.kind == StepKind.WAIT_REQUIRED_CHECK)
+        self.assertIn("git-flow", label)
+        self.assertIn("AI review", label)
 
     def test_ruleset_matching_and_diff_ignore_readonly_metadata(self) -> None:
         policy = self.policy()

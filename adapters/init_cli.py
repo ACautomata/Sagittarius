@@ -55,7 +55,7 @@ class InitCli:
             "--timeout",
             type=int,
             default=600,
-            help="seconds to wait for required check git-flow before failing (default: 600, must be >= 1; invalid exits 2)",
+            help="seconds to wait for each required check (git-flow, AI review) before failing (default: 600, must be >= 1; invalid exits 2)",
         )
         parser.add_argument(
             "--confirm-master",

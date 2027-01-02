@@ -62,7 +62,7 @@ class SetupCli:
             "--timeout",
             type=self.positive_timeout,
             default=600,
-            help="seconds to wait for required check git-flow (default: 600, must be >= 1)",
+            help="seconds to wait for each required check (git-flow, AI review) (default: 600, must be >= 1)",
         )
         parser.add_argument(
             "--confirm-master",

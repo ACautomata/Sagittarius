@@ -12,6 +12,7 @@ from review.model import (
     ABSENT_RULES_FINGERPRINT,
     DEFAULT_MAX_NITS,
     DEFAULT_MAX_ROUNDS,
+    CheckItem,
     LedgerFreshness,
     LedgerStatus,
     LoopStatus,
@@ -23,6 +24,7 @@ from review.model import (
     ReviewPr,
     ReviewWaitPolicy,
     ResumePolicy,
+    StatusDomainRules,
     IssueComment,
 )
 
@@ -471,6 +473,20 @@ class PauseReasonAndSnapshotTest(unittest.TestCase):
         absent = policy.rules_fingerprint(None)
         self.assertEqual(ABSENT_RULES_FINGERPRINT, absent)
         self.assertEqual(ABSENT_RULES_FINGERPRINT, policy.rules_fingerprint(None))
+
+
+class RequiredCheckPartitionTest(unittest.TestCase):
+    def test_git_flow_and_ai_review_are_both_required_checks(self) -> None:
+        rules = StatusDomainRules()
+        self.assertEqual(("git-flow", "AI review"), rules.required_checks())
+        checks = [
+            CheckItem("git-flow", state="SUCCESS", bucket="pass"),
+            CheckItem("AI review", state="FAILURE", bucket="fail"),
+            CheckItem("unit-tests", state="SUCCESS", bucket="pass"),
+        ]
+        required, other = rules.partition_checks(checks)
+        self.assertEqual(["git-flow", "AI review"], [c.name for c in required])
+        self.assertEqual(["unit-tests"], [c.name for c in other])
 
 
 if __name__ == "__main__":
