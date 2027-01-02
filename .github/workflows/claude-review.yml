@@ -102,7 +102,7 @@ jobs:
           echo "review_status=ready" >> "$GITHUB_OUTPUT"
       - name: Ensure subscription label exists
         id: label
-        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}
+        if: "${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}"
         env:
           GH_TOKEN: ${{ github.token }}
           SUBSCRIPTION_LABEL: claude-review:auto

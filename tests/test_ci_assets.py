@@ -692,7 +692,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         # Official GitHub Actions semantics: a bare custom `if` without a status check function
         # still applies implicit `success()` and would skip after preflight exit 1.
         self.assertEqual(
-            "if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}",
+            "if: \"${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}\"",
             label_if,
         )
         self.assertNotIn("env.ANTHROPIC_API_KEY", label_if)
