@@ -336,13 +336,13 @@ class ReviewReportFormatter:
             f"mergeStateStatus={pr.merge_state_status or 'UNKNOWN'} reviewDecision={pr.review_decision or 'NONE'} "
             f"head={pr.head_branch}@{pr.head_sha} base={pr.base_branch}",
         ]
-        lines.append("  必需检查 git-flow（仅作可合并与诊断参考，绝不判定 AI 评审通过或失败）:")
+        lines.append("  必需检查 git-flow、AI review（仅作可合并与诊断参考，绝不判定 AI 评审通过或失败）:")
         if required_checks:
             for c in required_checks:
                 url_txt = f" {c.url}" if c.url else ""
                 lines.append(f"    - {c.name}: {self._display_state(c)}{url_txt}")
         else:
-            lines.append("    - 未查询到 git-flow 必需检查记录")
+            lines.append("    - 未查询到 git-flow / AI review 必需检查记录")
 
         lines.append("  其他 CI 诊断（普通 CI 失败只报告，不属于自动修复范围，不属于本循环职责）:")
         if other_checks:
@@ -364,9 +364,9 @@ class ReviewReportFormatter:
         if pr.merge_state_status.upper() in ("BLOCKED", "DIRTY"):
             blockers.append(f"mergeStateStatus={pr.merge_state_status}")
         if not required_checks:
-            blockers.append("必需检查 git-flow 未就绪")
+            blockers.append("必需检查 git-flow / AI review 未就绪")
         elif not all(c.is_passing for c in required_checks):
-            blockers.append("必需检查 git-flow 未通过")
+            blockers.append("必需检查 git-flow / AI review 未通过")
         if activity.changes_requested > 0:
             blockers.append(f"人工 CHANGES_REQUESTED={activity.changes_requested}")
         if activity.unresolved_human_threads > 0:
@@ -546,7 +546,7 @@ class ReviewReportFormatter:
                 url_txt = f" {chk.url}" if chk.url else ""
                 lines.append(f"    - {chk.name}: {self._display_state(chk)}{url_txt}（普通 CI 失败，非自动修复范围）")
         else:
-            lines.append("    - 当前未查询到其他失败的普通 CI 检查（git-flow 必需检查亦不属自动改码依据）")
+            lines.append("    - 当前未查询到其他失败的普通 CI 检查（git-flow、AI review 必需检查亦不属自动改码依据）")
 
         lines.append("[3. 原生验证计划（严格使用目标仓库既有声明，绝不新建 scripts/ 或改写 Makefile/package.json）]")
         if report.verification_plan.is_empty:

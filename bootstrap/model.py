@@ -21,6 +21,8 @@ INIT_ISSUE_MARKER = "<!-- sagittarius-init -->"
 INIT_ISSUE_TITLE = "Initialize Sagittarius Git Flow"
 DEVELOP_BRANCH = "develop"
 REQUIRED_CHECK_NAME = "git-flow"
+AI_REVIEW_CHECK_NAME = "AI review"
+REQUIRED_CHECK_NAMES = (REQUIRED_CHECK_NAME, AI_REVIEW_CHECK_NAME)
 MERGE_METHOD_SQUASH = "squash"
 LINT_WORKFLOW_REL = ".github/workflows/git-flow-lint.yml"
 LIFECYCLE_WORKFLOW_REL = ".github/workflows/issue-branch-lifecycle.yml"
@@ -442,12 +444,12 @@ class BootstrapPolicy:
         self,
         guard: FlowGuard,
         marker: str = INIT_ISSUE_MARKER,
-        check_name: str = REQUIRED_CHECK_NAME,
+        required_check_names: Sequence[str] = REQUIRED_CHECK_NAMES,
         develop_branch: str = DEVELOP_BRANCH,
     ) -> None:
         self.guard = guard
         self.marker = marker
-        self.check_name = check_name
+        self.check_names = tuple(required_check_names)
         self.develop_branch = develop_branch
 
     def issue_marker(self) -> str:
@@ -459,8 +461,8 @@ class BootstrapPolicy:
     def secret_name(self) -> str:
         return AI_REVIEW_SECRET_NAME
 
-    def required_check_name(self) -> str:
-        return self.check_name
+    def required_check_names(self) -> tuple[str, ...]:
+        return self.check_names
 
     def develop_ref(self) -> str:
         return f"refs/heads/{self.develop_branch}"
@@ -703,7 +705,11 @@ class BootstrapPolicy:
                 InitStep(StepKind.COMMIT_ASSETS, InitStage.COMMIT, "Conventional Commit 提交资产"),
                 InitStep(StepKind.PUSH_BRANCH, InitStage.PUSH, "推送 feature 分支（不带删除标志）"),
                 InitStep(StepKind.ENSURE_PULL_REQUEST, InitStage.PULL_REQUEST, "创建或复用到 develop 的 PR（Closes #N）"),
-                InitStep(StepKind.WAIT_REQUIRED_CHECK, InitStage.CHECKS, "等待必需状态检查 git-flow 通过"),
+                InitStep(
+                    StepKind.WAIT_REQUIRED_CHECK,
+                    InitStage.CHECKS,
+                    f"等待必需状态检查 {'、'.join(self.check_names)} 通过",
+                ),
                 InitStep(StepKind.MERGE_PULL_REQUEST, InitStage.MERGE, "squash 合并 PR（不加 --delete-branch）"),
             ])
         need_lifecycle = self.lifecycle_needed(issue, remote_branch_present)
@@ -721,22 +727,23 @@ class BootstrapPolicy:
     def reuse_pull_request(self, pull_request: PullRequestInfo | None) -> bool:
         return pull_request is not None and pull_request.state == PullRequestState.OPEN
 
-    def assert_check_passed(self, result: CheckResult) -> None:
+    def assert_check_passed(self, result: CheckResult, check_name: str | None = None) -> None:
+        name = check_name if check_name is not None else self.check_names[0]
         if result.passed:
             return
         if result.outcome == CheckState.FAILURE:
             raise BootstrapError(
                 InitStage.CHECKS,
-                f"必需状态检查 {self.check_name} 失败: {result.detail}",
+                f"必需状态检查 {name} 失败: {result.detail}",
                 remedy=(
-                    f"在 GitHub PR 的 Checks 页查看 `{self.check_name}` 失败日志并修复分支/commit/PR body 规则问题；"
+                    f"在 GitHub PR 的 Checks 页查看 `{name}` 失败日志并修复分支/commit/PR body 规则或 AI review 失败问题；"
                     "修复后重跑 `init` 会复用同一 issue、分支与 PR（或在 PR 上重跑失败 workflow 后重跑 init），"
                     "不会重复创建 issue 或 PR。"
                 ),
             )
         raise BootstrapError(
             InitStage.CHECKS,
-            f"等待必需状态检查 {self.check_name} 超时 (timeout): {result.detail}",
+            f"等待必需状态检查 {name} 超时 (timeout): {result.detail}",
             remedy="确认仓库 GitHub Actions 已启用且 workflow 正常排队运行；可增大 `--timeout` 秒数后重跑 init（幂等）。",
         )
 

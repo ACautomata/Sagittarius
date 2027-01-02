@@ -144,6 +144,8 @@ class ReadmeDocumentationTest(unittest.TestCase):
             "glm-5.4[1m]",
             "https://open.bigmodel.cn/api/anthropic",
             "disabled: secret-missing",
+            "skipped: init-exempt",
+            "review_mode: enforce",
             "docs/code-review.md",
             "SAGITTARIUS_REVIEW_MODEL",
             "ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766",
@@ -178,6 +180,8 @@ class ReadmeDocumentationTest(unittest.TestCase):
         self.assertIn("Secrets and variables", init_skill)
         self.assertIn("disabled: secret-missing", setup_skill)
         self.assertIn("skipped: fork-refused", setup_skill)
+        self.assertIn("skipped: init-exempt", setup_skill)
+        self.assertIn("skipped: init-exempt", init_skill)
         self.assertNotIn("远端评审步骤跳过", setup_skill)
 
     def test_ai_review_client_side_auto_mode_classifier_docs(self) -> None:
@@ -237,7 +241,7 @@ class ReadmeDocumentationTest(unittest.TestCase):
             self.assertNotIn(stale_ref, self.text)
         for needle in ("显式", "opt-in", "首轮"):
             self.assertIn(needle, init_skill, needle)
-        self.assertIn("review_mode: observe", init_skill)
+        self.assertIn("review_mode: enforce", init_skill)
 
     def test_worktree_mapping_and_native_permission_rule_details(self) -> None:
         for phrase in (
@@ -499,7 +503,10 @@ class ReadmeDocumentationTest(unittest.TestCase):
             int(sha, 16)
         for contract_phrase in (
             "personal fork",
-            "review_mode: observe",
+            "review_mode: enforce",
+            "both the `git-flow` and `AI review` status checks",
+            "skipped: init-exempt",
+            "steps.preflight.outputs.review_status == 'ready'",
             "env.ANTHROPIC_API_KEY != ''",
             "deploys a **read-only AI** review GitHub Actions workflow by default",
             "bun install",

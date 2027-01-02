@@ -82,12 +82,6 @@ class CiAssetTemplateTest(unittest.TestCase):
         jobs_index = next(i for i, line in enumerate(lines) if line == "jobs:")
         return "\n".join(lines[jobs_index + 1:])
 
-    def job_if_line(self, job_text: str) -> str:
-        for line in job_text.splitlines():
-            if line.startswith("    if:"):
-                return line.strip()
-        self.fail("missing job-level if condition")
-
     def step_blocks(self, job_text: str) -> list[list[str]]:
         blocks: list[list[str]] = []
         current: list[str] = []
@@ -286,7 +280,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertEqual("${{ secrets.ANTHROPIC_API_KEY }}", with_block.get("anthropic_api_key"))
         self.assertEqual("${{ secrets.GITHUB_TOKEN }}", with_block.get("github_token"))
         self.assertEqual("true", with_block.get("review"))
-        self.assertEqual("observe", with_block.get("review_mode"))
+        self.assertEqual("enforce", with_block.get("review_mode"))
         self.assertEqual("true", with_block.get("review_post_inline"))
         self.assertEqual('"3"', with_block.get("review_max_rounds"))
         self.assertEqual('"5"', with_block.get("review_max_nits"))
@@ -324,25 +318,41 @@ class CiAssetTemplateTest(unittest.TestCase):
             )
             self.assertEqual(f'"{DEFAULT_REVIEW_MAX_TURNS}"', raw_turns)
             self.assertNotIn("--max-turns", with_block.get("claude_args", ""))
-            self.assertEqual("observe", with_block.get("review_mode"))
+            self.assertEqual("enforce", with_block.get("review_mode"))
 
     def test_ai_review_workflow_init_exemption_and_secret_step_gate(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
         job_text = self.job_block(text)
-        job_if = self.job_if_line(job_text)
-        self.assertNotIn("secrets", job_if)
-        self.assertNotIn("draft", job_if)
-        self.assertIn("github.event.pull_request.head.ref", job_if)
-        self.assertIn("feature/issue-", job_if)
-        self.assertIn("-init", job_if)
-        self.assertIn("<!-- sagittarius-init -->", job_if)
-        self.assertIn("github.event.issue.body", job_if)
+        self.assertRegex(text, r"(?m)^  review:\n    name: AI review\n")
+        for line in job_text.splitlines():
+            self.assertFalse(
+                line.startswith("    if:"),
+                "AI review job must not skip at job level: the required check must always report a result",
+            )
+        self.assertNotIn("startsWith(", job_text)
 
         job_env = self.mapping_under(job_text, "    ", "env")
         self.assertEqual("${{ secrets.ANTHROPIC_API_KEY }}", job_env.get("ANTHROPIC_API_KEY"))
 
+        preflight = self.step_by_id(text, "preflight")
+        preflight_env = self.mapping_under("\n".join(preflight), "        ", "env")
+        for key, expr in (
+            ("HEAD_BRANCH", "${{ github.event.pull_request.head.ref }}"),
+            ("PR_BODY", "${{ github.event.pull_request.body }}"),
+            ("ISSUE_BODY", "${{ github.event.issue.body }}"),
+        ):
+            self.assertEqual(expr, preflight_env.get(key), key)
+        preflight_script = self.step_run_script(preflight)
+        self.assertNotIn("${{", preflight_script)
+        self.assertIn("feature/issue-*-init", preflight_script)
+        self.assertIn('review_status=skipped: init-exempt', preflight_script)
+        self.assertIn("<!-- sagittarius-init -->", preflight_script)
+
         step_text = "\n".join(self.review_step_lines(text))
-        self.assertIn("if: ${{ env.ANTHROPIC_API_KEY != '' }}", step_text)
+        self.assertIn(
+            "if: ${{ env.ANTHROPIC_API_KEY != '' && steps.preflight.outputs.review_status == 'ready' }}",
+            step_text,
+        )
 
         for line in text.splitlines():
             if line.strip().startswith("if:"):
@@ -357,6 +367,73 @@ class CiAssetTemplateTest(unittest.TestCase):
         ]
         self.assertEqual([], skip_condition_lines)
         self.assertIn('echo "review_status=disabled: secret-missing" >> "$GITHUB_OUTPUT"', text)
+
+    def test_ai_review_workflow_init_pr_exemption_skips_in_preflight_green_without_model(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        same_repo = {
+            "EVENT_NAME": "pull_request",
+            "HEAD_REPO_FULL_NAME": "ACautomata/Sagittarius",
+            "REPO_FULL_NAME": "ACautomata/Sagittarius",
+        }
+        exempt_cases = (
+            ("head-branch", {**same_repo, "HEAD_BRANCH": "feature/issue-7-init"}),
+            ("pr-body", {**same_repo, "PR_BODY": "Closes #7\n<!-- sagittarius-init -->\n"}),
+            (
+                "issue-body",
+                {
+                    "EVENT_NAME": "issue_comment",
+                    "HEAD_REPO_FULL_NAME": "",
+                    "ISSUE_BODY": "<!-- sagittarius-init -->",
+                },
+            ),
+        )
+        for label, overrides in exempt_cases:
+            for api_key in ("", "sk-init-sentinel-not-a-real-key-222222"):
+                with self.subTest(case=label, secret=bool(api_key)):
+                    proc, gh_output, summary = self.run_preflight_script(text, api_key, overrides)
+                    self.assertEqual(0, proc.returncode, f"{label}: {proc.stderr}")
+                    self.assertIn("review_status=skipped: init-exempt", gh_output)
+                    self.assertNotIn("review_status=ready", gh_output)
+                    self.assertNotIn("review_status=disabled: secret-missing", gh_output)
+                    combined = proc.stdout + proc.stderr
+                    self.assertIn("::notice", combined)
+                    self.assertIn("init-exempt", combined)
+                    self.assertNotIn("::error", combined)
+                    self.assertIn("## AI Review Status: skipped: init-exempt", summary)
+                    self.assertIn("init-PR exemption", summary)
+                    self.assertIn("not a review pass", summary)
+                    self.assertIn("no model was called", summary)
+                    if api_key:
+                        for stream in (proc.stdout, proc.stderr, gh_output, summary):
+                            self.assertNotIn(api_key, stream)
+
+        key = "sk-test-sentinel-not-a-real-key-000000"
+        for label, overrides in (
+            ("non-init-branch", {**same_repo, "HEAD_BRANCH": "feature/issue-7-add"}),
+            ("loose-marker-text", {**same_repo, "PR_BODY": "mentions sagittarius-init loosely"}),
+            ("other-branch", {**same_repo, "HEAD_BRANCH": "feature/issue-7-feature/init"}),
+        ):
+            with self.subTest(non_exempt=label):
+                proc, gh_output, summary = self.run_preflight_script(text, key, overrides)
+                self.assertEqual(0, proc.returncode, proc.stderr)
+                self.assertIn("review_status=ready", gh_output)
+                self.assertNotIn("init-exempt", gh_output + summary + proc.stdout + proc.stderr)
+
+        # Fork PRs are still refused before the init exemption can turn them green.
+        fork_proc, fork_output, fork_summary = self.run_preflight_script(
+            text,
+            key,
+            {
+                "EVENT_NAME": "pull_request",
+                "HEAD_REPO_FULL_NAME": "contributor/Sagittarius",
+                "REPO_FULL_NAME": "ACautomata/Sagittarius",
+                "HEAD_BRANCH": "feature/issue-7-init",
+                "PR_BODY": "<!-- sagittarius-init -->",
+            },
+        )
+        self.assertEqual(0, fork_proc.returncode, fork_proc.stderr)
+        self.assertIn("review_status=skipped: fork-refused", fork_output)
+        self.assertNotIn("init-exempt", fork_output + fork_summary)
 
     def test_ai_review_workflow_missing_secret_reports_disabled_secret_missing_not_silent_success(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -385,7 +462,10 @@ class CiAssetTemplateTest(unittest.TestCase):
             self.assertNotIn(sentinel, stream)
 
         review_step = "\n".join(self.review_step_lines(text))
-        self.assertIn("if: ${{ env.ANTHROPIC_API_KEY != '' }}", review_step)
+        self.assertIn(
+            "if: ${{ env.ANTHROPIC_API_KEY != '' && steps.preflight.outputs.review_status == 'ready' }}",
+            review_step,
+        )
 
     def test_ai_review_workflow_fork_pr_preflight_skips_visibly_exit_zero_without_model_or_secret_error(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -451,7 +531,10 @@ class CiAssetTemplateTest(unittest.TestCase):
 
         # On real fork runs secrets are never injected, so the existing secret gate keeps review and verdict steps off.
         review_step = "\n".join(self.review_step_lines(text))
-        self.assertIn("if: ${{ env.ANTHROPIC_API_KEY != '' }}", review_step)
+        self.assertIn(
+            "if: ${{ env.ANTHROPIC_API_KEY != '' && steps.preflight.outputs.review_status == 'ready' }}",
+            review_step,
+        )
         verdict_step = "\n".join(self.step_by_id(text, "verdict"))
         self.assertIn("env.ANTHROPIC_API_KEY != ''", verdict_step)
 
@@ -536,7 +619,7 @@ class CiAssetTemplateTest(unittest.TestCase):
                 for key in fast_keys:
                     self.assertEqual(expected, job_env.get(key), f"{label} {key}")
                     self.assertNotIn("secrets.", job_env.get(key, ""))
-                self.assertEqual("observe", self.mapping_under(
+                self.assertEqual("enforce", self.mapping_under(
                     "\n".join(self.review_step_lines(text)), "        ", "with"
                 ).get("review_mode"))
                 perms = self.mapping_under(text, "", "permissions")
@@ -554,6 +637,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIn("if:", label_text)
         label_if = next(line.strip() for line in label_step if line.strip().startswith("if:"))
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", label_if)
+        self.assertIn("steps.preflight.outputs.review_status != 'skipped: init-exempt'", label_if)
         self.assertNotIn("secrets.", label_if)
         label_env = self.mapping_under(label_text, "        ", "env")
         self.assertEqual("${{ github.token }}", label_env.get("GH_TOKEN"))
@@ -567,6 +651,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         verdict_if = next(line.strip() for line in verdict_step if line.strip().startswith("if:"))
         self.assertIn("always()", verdict_if)
         self.assertIn("env.ANTHROPIC_API_KEY != ''", verdict_if)
+        self.assertIn("steps.preflight.outputs.review_status == 'ready'", verdict_if)
         verdict_env = self.mapping_under("\n".join(verdict_step), "        ", "env")
         self.assertEqual("${{ github.event.repository.default_branch }}", verdict_env.get("DEFAULT_BRANCH"))
         self.assertEqual("${{ steps.review.outputs.review_verdict }}", verdict_env.get("REVIEW_VERDICT"))
@@ -595,7 +680,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         step_text = "\n".join(self.review_step_lines(text))
         with_block = self.mapping_under(step_text, "        ", "with")
         self.assertEqual('"claude-review:auto"', with_block.get("review_subscription_label"))
-        self.assertEqual("observe", with_block.get("review_mode"))
+        self.assertEqual("enforce", with_block.get("review_mode"))
 
     def test_ai_review_workflow_label_step_runs_after_same_repo_preflight_failure_repo_label_only_never_fork(self) -> None:
         text = self.files[AI_REVIEW_WORKFLOW_REL]
@@ -607,7 +692,7 @@ class CiAssetTemplateTest(unittest.TestCase):
         # Official GitHub Actions semantics: a bare custom `if` without a status check function
         # still applies implicit `success()` and would skip after preflight exit 1.
         self.assertEqual(
-            "if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}",
+            "if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}",
             label_if,
         )
         self.assertNotIn("env.ANTHROPIC_API_KEY", label_if)
@@ -734,10 +819,37 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIn("AI Review Error (not a pass)", error_summary)
         self.assertNotIn("AI Review Rate Limited", error_summary)
 
+    def test_ai_review_workflow_enforce_fail_and_escalated_verdicts_fail_not_labeled_error(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        verdict_script = self.step_run_script(self.step_by_id(text, "verdict"))
+        rate_branch = verdict_script.index('"$verdict" = "rate_limited"')
+        fail_branch = verdict_script.index('"$verdict" = "fail"')
+        error_branch = verdict_script.index('"$verdict" = "error"')
+        self.assertLess(rate_branch, fail_branch, "rate_limited branch must stay first")
+        self.assertLess(fail_branch, error_branch, "enforce fail/escalated branch must precede generic error")
+
+        for verdict in ("fail", "escalated"):
+            with self.subTest(verdict=verdict):
+                proc, summary = self.run_verdict_script(text, {
+                    "REVIEW_VERDICT": verdict,
+                    "REVIEW_CONCLUSION": "failure",
+                    "REVIEW_STEP_OUTCOME": "failure",
+                    "REVIEW_RATE_LIMIT": "",
+                })
+                self.assertNotEqual(0, proc.returncode, f"{verdict} must fail the required AI review check")
+                combined = proc.stdout + proc.stderr
+                self.assertIn("::error title=AI review failed (not a pass)", combined)
+                self.assertNotIn("::error title=AI review error", combined)
+                self.assertIn(verdict, combined)
+                self.assertIn("AI Review Failed (not a pass)", summary)
+                self.assertNotIn("AI Review Error (not a pass)", summary)
+                self.assertNotIn("AI Review Rate Limited", summary)
+                self.assertIn("blocks merge", summary)
+
     def test_centralized_supply_chain_constants_and_mirror_seam(self) -> None:
         self.assertEqual("ACautomata/claude-code-action", AI_REVIEW_ACTION_REPO)
         self.assertEqual("fb9c25445318639cc4eb251e68a7f5ce141b6766", AI_REVIEW_ACTION_SHA)
-        self.assertEqual("4", AI_REVIEW_ASSET_VERSION)
+        self.assertEqual("5", AI_REVIEW_ASSET_VERSION)
         self.assertIn(
             "ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/fb9c25445318639cc4eb251e68a7f5ce141b6766/docs/code-review.md",
             self.files[AI_REVIEW_WORKFLOW_REL],
@@ -863,7 +975,21 @@ class CiAssetTemplateTest(unittest.TestCase):
         self.assertIs(True, pr_params["required_review_thread_resolution"])
         self.assertIs(False, pr_params["require_code_owner_review"])
         checks = by_type["required_status_checks"]["parameters"]["required_status_checks"]
-        self.assertEqual([{"context": "git-flow", "integration_id": 15368}], checks)
+        self.assertEqual(
+            [
+                {"context": "git-flow", "integration_id": 15368},
+                {"context": "AI review", "integration_id": 15368},
+            ],
+            checks,
+        )
+        workflow = self.files[AI_REVIEW_WORKFLOW_REL]
+        self.assertRegex(
+            workflow,
+            r"(?m)^  review:\n    name: AI review\n",
+            "workflow job name must match the required AI review check context",
+        )
+        self.assertIn("review_mode: enforce", workflow)
+        self.assertIn("AI review", [c["context"] for c in checks])
         self.assertNotIn("label", json.dumps(data).lower())
 
     def test_restrict_branch_creation_ruleset_whitelist_only(self) -> None:

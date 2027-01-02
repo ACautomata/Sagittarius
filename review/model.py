@@ -52,6 +52,8 @@ STOP_COMMAND = "@claude review stop"
 REVIEW_COMMAND = "@claude review"
 REVIEW_INIT_MARKER = "<!-- sagittarius-init -->"
 REQUIRED_CHECK_NAME = "git-flow"
+AI_REVIEW_CHECK_NAME = "AI review"
+REQUIRED_CHECK_NAMES = (REQUIRED_CHECK_NAME, AI_REVIEW_CHECK_NAME)
 DEFAULT_MAX_ROUNDS = 3
 DEFAULT_MAX_NITS = 5
 DEFAULT_MODEL_VARIABLE = "SAGITTARIUS_REVIEW_MODEL"
@@ -571,7 +573,7 @@ class ReviewPolicy:
     def __init__(
         self,
         subscription_label: str = SUBSCRIPTION_LABEL,
-        required_check_name: str = REQUIRED_CHECK_NAME,
+        required_check_names: Sequence[str] = REQUIRED_CHECK_NAMES,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
         max_nits: int = DEFAULT_MAX_NITS,
         model_variable: str = DEFAULT_MODEL_VARIABLE,
@@ -580,14 +582,14 @@ class ReviewPolicy:
         wait_budget_seconds: int = WAIT_BUDGET_SECONDS,
     ) -> None:
         self.subscription_label_name = subscription_label
-        self.required_check_name = required_check_name
+        self.required_check_names = tuple(required_check_names)
         self.max_rounds = max_rounds
         self.max_nits = max_nits
         self.model_variable_name = model_variable
         self.rules_file_name = rules_file_name
         self.bot_login = bot_login
         self.wait_budget_seconds = wait_budget_seconds
-        self.status_rules = StatusDomainRules(subscription_label, required_check_name)
+        self.status_rules = StatusDomainRules(subscription_label, self.required_check_names)
 
     def assess_ledger(
         self, ledger: ReviewLedger | None, remote_head: str, expected_head: str | None
@@ -1572,19 +1574,20 @@ class StatusReport:
 class StatusDomainRules:
     """Domain rules for PR/loop resolution, context consistency, and CI/merge reporting."""
 
-    def __init__(self, subscription_label: str = SUBSCRIPTION_LABEL, required_check_name: str = REQUIRED_CHECK_NAME) -> None:
+    def __init__(self, subscription_label: str = SUBSCRIPTION_LABEL, required_check_names: Sequence[str] = REQUIRED_CHECK_NAMES) -> None:
         self.subscription_label_name = subscription_label
-        self.required_check_name = required_check_name
+        self.required_check_names = tuple(required_check_names)
 
     def subscription_label(self) -> str:
         return self.subscription_label_name
 
-    def required_check(self) -> str:
-        return self.required_check_name
+    def required_checks(self) -> tuple[str, ...]:
+        return self.required_check_names
 
     def partition_checks(self, checks: Sequence[CheckItem]) -> tuple[tuple[CheckItem, ...], tuple[CheckItem, ...]]:
-        required = tuple(c for c in checks if c.name == self.required_check_name)
-        other = tuple(c for c in checks if c.name != self.required_check_name)
+        names = set(self.required_check_names)
+        required = tuple(c for c in checks if c.name in names)
+        other = tuple(c for c in checks if c.name not in names)
         return required, other
 
     def activity_overview(

@@ -599,6 +599,27 @@ class InitializeRepositoryTest(unittest.TestCase):
         self.assertEqual(InitStage.CHECKS, ctx.exception.stage)
         self.assertEqual(0, self.harness.log.count("github", "merge_pull_request"))
 
+    def test_waits_for_every_required_check_in_ruleset_order(self) -> None:
+        h = self.harness
+        self.execute()
+        waits = [d for ch, n, d in h.log.entries if n == "wait_for_check"]
+        self.assertEqual(2, len(waits), waits)
+        self.assertTrue(waits[0].startswith("77:git-flow:"), waits[0])
+        self.assertTrue(waits[1].startswith("77:AI review:"), waits[1])
+
+    def test_ai_review_required_check_failure_blocks_merge_and_names_check(self) -> None:
+        h = self.harness
+        h.state.check_results = [
+            CheckResult(CheckState.SUCCESS, "git-flow passed"),
+            CheckResult(CheckState.FAILURE, "AI review failed: open Important findings"),
+        ]
+        with self.assertRaises(BootstrapError) as ctx:
+            self.execute()
+        self.assertEqual(InitStage.CHECKS, ctx.exception.stage)
+        self.assertIn("AI review", str(ctx.exception))
+        self.assertIn("AI review", ctx.exception.remedy)
+        self.assertEqual(0, h.log.count("github", "merge_pull_request"))
+
     def seed_expected_develop_assets(self, h: Harness, include_ai: bool = True) -> None:
         catalog_files = h.catalog.target_files()
         for rel, content in catalog_files.items():

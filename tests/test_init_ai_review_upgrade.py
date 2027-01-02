@@ -177,8 +177,8 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
             expected_ai = CiAssetCatalog().render_ai_review_workflow()
-            stale_ai = expected_ai.replace("review_mode: observe", "review_mode: audit").replace(
-                "sagittarius-ai-review-asset-version: 1", "sagittarius-ai-review-asset-version: 0"
+            stale_ai = expected_ai.replace("review_mode: enforce", "review_mode: audit").replace(
+                "sagittarius-ai-review-asset-version: 5", "sagittarius-ai-review-asset-version: 4"
             )
             self.seed_stock_git_flow(sandbox, ai_content=stale_ai)
 
@@ -432,8 +432,8 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertIsNotNone(develop_blob)
             assert develop_blob is not None
             develop_text = develop_blob.decode("utf-8")
-            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
-            self.assertEqual("4", AI_REVIEW_ASSET_VERSION)
+            self.assertIn("# sagittarius-ai-review-asset-version: 5\n", develop_text)
+            self.assertEqual("5", AI_REVIEW_ASSET_VERSION)
             self.assertIn(
                 "uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766",
                 develop_text,
@@ -476,7 +476,7 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             v2_ai = (
                 expected_ai
                 .replace(
-                    "# sagittarius-ai-review-asset-version: 4",
+                    "# sagittarius-ai-review-asset-version: 5",
                     "# sagittarius-ai-review-asset-version: 2",
                 )
                 .replace(
@@ -499,7 +499,7 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
             assert develop_blob is not None
             develop_text = develop_blob.decode("utf-8")
-            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
+            self.assertIn("# sagittarius-ai-review-asset-version: 5\n", develop_text)
             self.assertIn(
                 "uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766",
                 develop_text,
@@ -518,14 +518,14 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertIn("资产已部署且最新", proc2.stdout)
             self.assert_no_github_writes(sandbox)
 
-    def test_deployed_v3_ai_review_workflow_with_v202_pin_upgrades_to_v4_v210_pin(self) -> None:
+    def test_deployed_v3_ai_review_workflow_with_v202_pin_upgrades_to_latest_v210_pin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
             expected_ai = CiAssetCatalog().render_ai_review_workflow()
             v3_ai = (
                 expected_ai
                 .replace(
-                    "# sagittarius-ai-review-asset-version: 4",
+                    "# sagittarius-ai-review-asset-version: 5",
                     "# sagittarius-ai-review-asset-version: 3",
                 )
                 .replace("fb9c25445318639cc4eb251e68a7f5ce141b6766", "1e09be844f3c33eb58c2c7262f10d8d6cc4b4937")
@@ -552,7 +552,7 @@ class InitUpgradeEndToEndTest(unittest.TestCase):
             self.assertEqual(expected_ai.encode("utf-8"), develop_blob)
             assert develop_blob is not None
             develop_text = develop_blob.decode("utf-8")
-            self.assertIn("# sagittarius-ai-review-asset-version: 4\n", develop_text)
+            self.assertIn("# sagittarius-ai-review-asset-version: 5\n", develop_text)
             self.assertIn("uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766", develop_text)
             self.assertIn("review_rate_limit_max_wait_seconds: \"300\"", develop_text)
             self.assertIn("rate_limited", develop_text)
