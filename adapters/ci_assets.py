@@ -10,7 +10,7 @@ from typing import Any
 ASSETS_ROOT = Path(__file__).resolve().parents[1] / "assets"
 WORKFLOW_NAMES = ("git-flow-lint.yml", "issue-branch-lifecycle.yml")
 AI_REVIEW_WORKFLOW_NAME = "claude-review.yml"
-AI_REVIEW_ASSET_VERSION = "4"
+AI_REVIEW_ASSET_VERSION = "5"
 AI_REVIEW_ACTION_REPO = "ACautomata/claude-code-action"
 AI_REVIEW_ACTION_SHA = "fb9c25445318639cc4eb251e68a7f5ce141b6766"
 CHECKOUT_ACTION_REPO = "actions/checkout"

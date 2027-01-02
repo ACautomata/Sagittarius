@@ -101,7 +101,7 @@ label 确认移除即退出 `0`（即使 Action sticky Ledger 仍显示 `active`
 
 ## 评审循环不可协商边界（model/use case 与 hook 强制执行）
 
-- 不自动合并、不开启 auto-merge、不自动关闭 PR；`protect-main-develop` 只保留 `git-flow` 必需检查，绝不为 AI review 改 rulesets。
+- 不自动合并、不开启 auto-merge、不自动关闭 PR；`protect-main-develop` 要求 `git-flow` 与 `AI review` 两个必需检查，本循环绝不弱化或改写 rulesets 绕过 AI review。
 - 不自动修复普通 CI（`普通 CI`）失败、人工意见、图像/截图/设计稿；`Nit`（展示至多 5 条）与 `Pre-existing` 只展示、不阻塞收敛、不触发提交。
 - 不处理 fork 或跨仓库 PR（`allow_fork_prs: "false"`、`restrict_untrusted_prs: "true"`；自动检测与 `attach` 均拒绝 fork；命令作者须为 `write`/`maintain`/`admin` 非 bot 身份）。
 - 不 `resolve`/`dismiss` 评审线程或评审，不发订阅/停止/恢复精确命令之外的讨论评论（Action 只自行 resolve 确认修复/驳回的自身线程，人工线程不动）。

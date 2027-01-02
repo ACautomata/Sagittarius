@@ -1,4 +1,4 @@
-# sagittarius-ai-review-asset-version: 4
+# sagittarius-ai-review-asset-version: 5
 name: claude-review
 
 on:
@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   review:
+    name: AI review
     runs-on: ubuntu-latest
-    if: ${{ !((startsWith(github.event.pull_request.head.ref, 'feature/issue-') && endsWith(github.event.pull_request.head.ref, '-init')) || contains(github.event.pull_request.body, '<!-- sagittarius-init -->') || contains(github.event.issue.body, '<!-- sagittarius-init -->')) }}
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -52,6 +52,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REPO_FULL_NAME: ${{ github.event.pull_request.head.repo.full_name }}
           REPO_FULL_NAME: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           if [ "${EVENT_NAME:-}" = "pull_request" ] && [ -n "${HEAD_REPO_FULL_NAME:-}" ] && [ "${HEAD_REPO_FULL_NAME}" != "${REPO_FULL_NAME:-}" ]; then
             echo "review_status=skipped: fork-refused" >> "$GITHUB_OUTPUT"
@@ -61,6 +64,27 @@ jobs:
               echo ""
               echo "Fork pull request (\`$HEAD_REPO_FULL_NAME\` -> \`$REPO_FULL_NAME\`): GitHub Actions does not pass repository secrets to fork \`pull_request\` runs, and this workflow sets \`allow_fork_prs: \"false\"\`."
               echo "Claude AI review **did not run** (\`skipped: fork-refused\` is a normal skip, **not a review pass** and not a missing-secret error). No subscription label is added and no model is called."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          init_exempt=0
+          case "${HEAD_BRANCH:-}" in
+            feature/issue-*-init) init_exempt=1 ;;
+          esac
+          case "${PR_BODY:-}" in
+            *"<!-- sagittarius-init -->"*) init_exempt=1 ;;
+          esac
+          case "${ISSUE_BODY:-}" in
+            *"<!-- sagittarius-init -->"*) init_exempt=1 ;;
+          esac
+          if [ "$init_exempt" = "1" ]; then
+            echo "review_status=skipped: init-exempt" >> "$GITHUB_OUTPUT"
+            echo "::notice title=AI review skipped (init-exempt)::skipped: init-exempt: this is the init pull request (feature/issue-*-init branch or sagittarius-init marker); Claude review did not run and this is not a review pass."
+            {
+              echo "## AI Review Status: skipped: init-exempt"
+              echo ""
+              echo "This pull request is a Sagittarius init PR (head branch \`feature/issue-*-init\` or \`<!-- sagittarius-init -->\` marker)."
+              echo "Claude AI review is intentionally exempt for init PRs: **no model was called**, no inline review threads are created, and this green check is an **init-PR exemption**, not a review pass."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -78,20 +102,20 @@ jobs:
           echo "review_status=ready" >> "$GITHUB_OUTPUT"
       - name: Ensure subscription label exists
         id: label
-        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: "${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.preflight.outputs.review_status != 'skipped: init-exempt' }}"
         env:
           GH_TOKEN: ${{ github.token }}
           SUBSCRIPTION_LABEL: claude-review:auto
         run: gh label create "$SUBSCRIPTION_LABEL" --repo "$GITHUB_REPOSITORY" --color "1f6feb" --description "Opt in to Sagittarius automatic incremental AI review on push" --force
       - name: Run read-only AI review
         id: review
-        if: ${{ env.ANTHROPIC_API_KEY != '' }}
+        if: ${{ env.ANTHROPIC_API_KEY != '' && steps.preflight.outputs.review_status == 'ready' }}
         uses: ACautomata/claude-code-action@fb9c25445318639cc4eb251e68a7f5ce141b6766
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           review: true
-          review_mode: observe
+          review_mode: enforce
           review_post_inline: true
           review_max_rounds: "3"
           review_max_nits: "5"
@@ -103,12 +127,17 @@ jobs:
           claude_args: "--permission-mode auto --model \"${{ vars.SAGITTARIUS_REVIEW_MODEL || 'glm-5.4[1m]' }}\""
       - name: Summarize review verdict and subscription entry
         id: verdict
-        if: ${{ always() && env.ANTHROPIC_API_KEY != '' }}
+        if: ${{ always() && env.ANTHROPIC_API_KEY != '' && steps.preflight.outputs.review_status == 'ready' }}
         env:
           REVIEW_VERDICT: ${{ steps.review.outputs.review_verdict }}
           REVIEW_RATE_LIMIT: ${{ steps.review.outputs.review_rate_limit }}
           REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
           REVIEW_STEP_OUTCOME: ${{ steps.review.outcome }}
+          REVIEW_IMPORTANT_COUNT: ${{ steps.review.outputs.review_important_count }}
+          REVIEW_LEDGER: ${{ steps.review.outputs.review_ledger }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/fb9c25445318639cc4eb251e68a7f5ce141b6766/docs/code-review.md
         run: |
@@ -156,6 +185,17 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          if [ "$verdict" = "fail" ] || [ "$verdict" = "escalated" ]; then
+            echo "::error title=AI review failed (not a pass)::review_verdict=$verdict conclusion=${REVIEW_CONCLUSION:-unknown} outcome=${REVIEW_STEP_OUTCOME:-unknown}; review_mode=enforce did not pass: open Important findings remain (or the ledger is escalated), so the required AI review status check stays red."
+            {
+              echo ''
+              echo '### AI Review Failed (not a pass)'
+              echo ''
+              echo "review_verdict: $verdict ; conclusion: ${REVIEW_CONCLUSION:-unknown} ; step outcome: ${REVIEW_STEP_OUTCOME:-unknown}"
+              echo 'review_mode=enforce: AI review did not pass. Open Important findings remain (or the Review Ledger is escalated), so this run fails and the required AI review status check blocks merge. Fix the open Important findings, then subscribe with the claude-review:auto label (or comment @claude review) and push so a real review runs until the sticky Review Ledger converges for the current head; pushing an unsubscribed PR skips review and does not turn the check green. Never treat this run as passed or converged.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           if [ "$verdict" = "error" ] || [ "${REVIEW_CONCLUSION:-}" = "failure" ] || [ "${REVIEW_STEP_OUTCOME:-}" = "failure" ]; then
             echo "::error title=AI review error (not a pass)::review_verdict=$verdict conclusion=${REVIEW_CONCLUSION:-unknown} outcome=${REVIEW_STEP_OUTCOME:-unknown}; AI review ended in error, not a clean review."
             {
@@ -164,6 +204,51 @@ jobs:
               echo ''
               echo "review_verdict: $verdict ; conclusion: ${REVIEW_CONCLUSION:-unknown} ; step outcome: ${REVIEW_STEP_OUTCOME:-unknown}"
               echo 'The reviewer run failed or returned no valid conclusion. Inspect the Run read-only AI review step log for the provider/runtime error details. Never treat this run as converged or passed.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$verdict" = "skipped" ]; then
+            if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${PR_DRAFT:-}" != "true" ]; then
+              ledger_ok=0
+              if [ -n "${REVIEW_LEDGER:-}" ]; then
+                if python3 -c '
+          import json, sys
+          try:
+              ledger = json.load(sys.stdin)
+          except Exception:
+              sys.exit(1)
+          if not isinstance(ledger, dict):
+              sys.exit(1)
+          if str(ledger.get("status", "")) != "converged":
+              sys.exit(1)
+          if str(ledger.get("last_reviewed_head_sha", "")) != sys.argv[1]:
+              sys.exit(1)
+          ' "${PR_HEAD_SHA:-}" <<<"$REVIEW_LEDGER"; then
+                  ledger_ok=1
+                fi
+              fi
+              if [ "$ledger_ok" != "1" ]; then
+                echo "::error title=AI review not passed (not converged for current head)::review_verdict=skipped review_important_count=${REVIEW_IMPORTANT_COUNT:-unknown}: the required AI review check stays red because the review skipped this run while the sticky Review Ledger is not converged for the current pull request head ${PR_HEAD_SHA:-unknown}. Subscribe with the claude-review:auto label or comment @claude review, then wait for the Review Ledger to converge."
+                {
+                  echo ''
+                  echo '### AI Review Not Passed (not converged for current head)'
+                  echo ''
+                  echo "review_verdict: $verdict ; review_important_count: ${REVIEW_IMPORTANT_COUNT:-unknown} ; head: ${PR_HEAD_SHA:-unknown}"
+                  echo 'The reviewer skipped this run while the authoritative sticky Review Ledger (claude-review-summary:v1) is not converged for the current pull request head. Skips such as an unsubscribed push, a re-run of an unconverged head, an escalated/converged skip after new commits, or a stopped subscription never count as a pass. Subscribe with the claude-review:auto label or comment @claude review, fix remaining Important findings, and wait until the Review Ledger converges for the current head. Never treat this run as passed or converged.'
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+            fi
+            exit 0
+          fi
+          if [ "$verdict" != "pass" ]; then
+            echo "::error title=AI review not passed (unknown verdict)::review_verdict=$verdict: AI review did not return a pass verdict; the required AI review check stays red."
+            {
+              echo ''
+              echo '### AI Review Not Passed (unknown verdict)'
+              echo ''
+              echo "review_verdict: ${verdict:-unknown}"
+              echo 'AI review did not produce an accepted pass result. Inspect the Run read-only AI review step log; never treat this run as passed or converged.'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi

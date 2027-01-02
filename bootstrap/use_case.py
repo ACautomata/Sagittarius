@@ -307,17 +307,18 @@ class InitializeRepository:
 
     def _wait_required_check(self, run: RunContext) -> None:
         pr = self._require_pr(run, InitStage.CHECKS)
-        result = self._call(
-            InitStage.CHECKS,
-            lambda: self.github.wait_for_check(
-                run.repo,
-                pr.number,
-                self.policy.required_check_name(),
-                run.params.timeout_seconds,
-                run.params.poll_interval_seconds,
-            ),
-        )
-        self.policy.assert_check_passed(result)
+        for check_name in self.policy.required_check_names():
+            result = self._call(
+                InitStage.CHECKS,
+                lambda check_name=check_name: self.github.wait_for_check(
+                    run.repo,
+                    pr.number,
+                    check_name,
+                    run.params.timeout_seconds,
+                    run.params.poll_interval_seconds,
+                ),
+            )
+            self.policy.assert_check_passed(result, check_name)
 
     def _merge_pull_request(self, run: RunContext) -> None:
         pr = self._require_pr(run, InitStage.MERGE)

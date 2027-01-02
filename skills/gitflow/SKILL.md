@@ -38,7 +38,7 @@ description: Git Flow, Conventional Commits, and Sagittarius PR review loop rule
 
 ## 典型工作流
 
-所有 PR 合并的共同前提：`git-flow` CI 通过、评审线程全部 resolved（保护规则审批数为 0）。
+所有 PR 合并的共同前提：`git-flow` 与 `AI review` 两个必需 CI 通过、评审线程全部 resolved（保护规则审批数为 0）。
 
 ### Feature
 

@@ -908,11 +908,18 @@ class FakeGhCli:
                 self.doc["check_failures_remaining"] = remaining - 1
                 self.save()
                 mode = "fail"
+            required_names = ("git-flow", "AI review")
             if mode == "pass":
-                return 0, json.dumps([{"name": "git-flow", "bucket": "pass", "state": "SUCCESS"}]), ""
+                return 0, json.dumps([
+                    {"name": name, "bucket": "pass", "state": "SUCCESS"} for name in required_names
+                ]), ""
             if mode == "pending":
-                return 8, json.dumps([{"name": "git-flow", "bucket": "pending", "state": "IN_PROGRESS"}]), ""
-            return 1, json.dumps([{"name": "git-flow", "bucket": "fail", "state": "FAILURE"}]), ""
+                return 8, json.dumps([
+                    {"name": name, "bucket": "pending", "state": "IN_PROGRESS"} for name in required_names
+                ]), ""
+            return 1, json.dumps([
+                {"name": name, "bucket": "fail", "state": "FAILURE"} for name in required_names
+            ]), ""
 
         if sub == "view":
             fields = self._json_fields(args) if "--json" in args else []

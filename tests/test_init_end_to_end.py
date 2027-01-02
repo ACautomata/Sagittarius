@@ -470,6 +470,39 @@ class InitEndToEndTest(unittest.TestCase):
             self.assertFalse(sandbox.bare_has_branch("feature/issue-1-init"))
 
 
+    def test_ai_review_required_check_failure_blocks_init_merge_until_green(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = E2ERepoSandbox(Path(tmp), "main")
+            state = sandbox.read_state()
+            state["pr_checks"] = {
+                "default": [
+                    {"name": "git-flow", "bucket": "pass", "state": "SUCCESS"},
+                    {"name": "AI review", "bucket": "fail", "state": "FAILURE"},
+                ]
+            }
+            sandbox.write_state(state)
+
+            runner = PreToolUseCheckingRunner(SubprocessRunner(), sandbox.env)
+            with self.assertRaises(BootstrapError) as ctx:
+                self.run_use_case(sandbox, runner)
+            self.assertEqual(InitStage.CHECKS, ctx.exception.stage)
+            self.assertIn("AI review", str(ctx.exception))
+            self.assertEqual(0, sandbox.read_state()["pulls"]["1"].get("mergedAt") or 0)
+            self.assertEqual("OPEN", sandbox.read_state()["pulls"]["1"]["state"])
+
+            state = sandbox.read_state()
+            state["pr_checks"] = {
+                "default": [
+                    {"name": "git-flow", "bucket": "pass", "state": "SUCCESS"},
+                    {"name": "AI review", "bucket": "pass", "state": "SUCCESS"},
+                ]
+            }
+            sandbox.write_state(state)
+            runner2 = PreToolUseCheckingRunner(SubprocessRunner(), sandbox.env)
+            summary2 = self.run_use_case(sandbox, runner2)
+            self.assertTrue(summary2.merged_now)
+            self.assertEqual("MERGED", sandbox.read_state()["pulls"]["1"]["state"])
+
     def test_fresh_local_clone_with_remote_workflows_does_not_recreate_init_issue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sandbox = E2ERepoSandbox(Path(tmp), "main")
@@ -547,7 +580,13 @@ class InitAiReviewEndToEndTest(unittest.TestCase):
         self.assertEqual(0, by_type["pull_request"]["parameters"]["required_approving_review_count"])
         self.assertTrue(by_type["pull_request"]["parameters"]["required_review_thread_resolution"])
         checks = by_type["required_status_checks"]["parameters"]["required_status_checks"]
-        self.assertEqual([{"context": "git-flow", "integration_id": 15368}], checks)
+        self.assertEqual(
+            [
+                {"context": "git-flow", "integration_id": 15368},
+                {"context": "AI review", "integration_id": 15368},
+            ],
+            checks,
+        )
         refs = protect["conditions"]["ref_name"]["include"]
         self.assertEqual([f"refs/heads/{main_role}", "refs/heads/develop"], refs)
 
