@@ -846,6 +846,105 @@ class CiAssetTemplateTest(unittest.TestCase):
                 self.assertNotIn("AI Review Rate Limited", summary)
                 self.assertIn("blocks merge", summary)
 
+    def test_ai_review_workflow_skipped_verdict_requires_converged_ledger_for_current_head(self) -> None:
+        text = self.files[AI_REVIEW_WORKFLOW_REL]
+        verdict_env = self.mapping_under("\n".join(self.step_by_id(text, "verdict")), "        ", "env")
+        self.assertEqual("${{ steps.review.outputs.review_important_count }}", verdict_env.get("REVIEW_IMPORTANT_COUNT"))
+        self.assertEqual("${{ steps.review.outputs.review_ledger }}", verdict_env.get("REVIEW_LEDGER"))
+        self.assertEqual("${{ github.event_name }}", verdict_env.get("EVENT_NAME"))
+        self.assertEqual("${{ github.event.pull_request.head.sha }}", verdict_env.get("PR_HEAD_SHA"))
+        self.assertEqual("${{ github.event.pull_request.draft }}", verdict_env.get("PR_DRAFT"))
+
+        head = "a" * 40
+        converged = json.dumps({
+            "version": 1,
+            "round": 2,
+            "last_reviewed_head_sha": head,
+            "status": "converged",
+        })
+        active = json.dumps({
+            "version": 1,
+            "round": 1,
+            "last_reviewed_head_sha": head,
+            "status": "active",
+        })
+        escalated = json.dumps({
+            "version": 1,
+            "round": 3,
+            "last_reviewed_head_sha": head,
+            "status": "escalated",
+        })
+        stale_converged = json.dumps({
+            "version": 1,
+            "round": 1,
+            "last_reviewed_head_sha": "b" * 40,
+            "status": "converged",
+        })
+        base = {
+            "REVIEW_VERDICT": "skipped",
+            "REVIEW_CONCLUSION": "",
+            "REVIEW_STEP_OUTCOME": "success",
+            "REVIEW_RATE_LIMIT": "",
+            "EVENT_NAME": "pull_request",
+            "PR_HEAD_SHA": head,
+            "PR_DRAFT": "false",
+        }
+
+        ok_proc, ok_summary = self.run_verdict_script(text, {
+            **base,
+            "REVIEW_LEDGER": converged,
+            "REVIEW_IMPORTANT_COUNT": "0",
+        })
+        self.assertEqual(0, ok_proc.returncode, ok_proc.stderr)
+        self.assertNotIn("::error", ok_proc.stdout + ok_proc.stderr)
+        self.assertIn("review_verdict: skipped", ok_summary)
+
+        for label, ledger in (
+            ("active with open Important", active),
+            ("escalated", escalated),
+            ("converged for an older head", stale_converged),
+            ("empty ledger", ""),
+            ("invalid ledger json", "{not-json"),
+        ):
+            with self.subTest(case=label):
+                proc, summary = self.run_verdict_script(text, {
+                    **base,
+                    "REVIEW_LEDGER": ledger,
+                    "REVIEW_IMPORTANT_COUNT": "1" if ledger is active else "0",
+                })
+                self.assertNotEqual(0, proc.returncode, f"skipped pass must be rejected: {label}")
+                combined = proc.stdout + proc.stderr
+                self.assertIn("::error title=AI review not passed (not converged for current head)", combined)
+                self.assertIn("AI Review Not Passed (not converged for current head)", summary)
+                self.assertIn(head, summary)
+                self.assertNotIn("AI Review Failed (not a pass)", summary)
+
+        draft_proc, _ = self.run_verdict_script(text, {
+            **base,
+            "PR_DRAFT": "true",
+            "REVIEW_LEDGER": active,
+            "REVIEW_IMPORTANT_COUNT": "1",
+        })
+        self.assertEqual(0, draft_proc.returncode, draft_proc.stderr)
+
+        comment_proc, _ = self.run_verdict_script(text, {
+            **base,
+            "EVENT_NAME": "issue_comment",
+            "PR_HEAD_SHA": "",
+            "REVIEW_LEDGER": active,
+            "REVIEW_IMPORTANT_COUNT": "1",
+        })
+        self.assertEqual(0, comment_proc.returncode, comment_proc.stderr)
+
+        unknown_proc, unknown_summary = self.run_verdict_script(text, {
+            **base,
+            "REVIEW_VERDICT": "",
+            "REVIEW_CONCLUSION": "",
+            "REVIEW_STEP_OUTCOME": "success",
+        })
+        self.assertNotEqual(0, unknown_proc.returncode, "unknown non-pass verdict must fail closed")
+        self.assertIn("AI Review Not Passed (unknown verdict)", unknown_summary)
+
     def test_centralized_supply_chain_constants_and_mirror_seam(self) -> None:
         self.assertEqual("ACautomata/claude-code-action", AI_REVIEW_ACTION_REPO)
         self.assertEqual("fb9c25445318639cc4eb251e68a7f5ce141b6766", AI_REVIEW_ACTION_SHA)

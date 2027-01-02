@@ -133,6 +133,11 @@ jobs:
           REVIEW_RATE_LIMIT: ${{ steps.review.outputs.review_rate_limit }}
           REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
           REVIEW_STEP_OUTCOME: ${{ steps.review.outcome }}
+          REVIEW_IMPORTANT_COUNT: ${{ steps.review.outputs.review_important_count }}
+          REVIEW_LEDGER: ${{ steps.review.outputs.review_ledger }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           ACTION_DOC_URL: https://github.com/ACautomata/claude-code-action/blob/fb9c25445318639cc4eb251e68a7f5ce141b6766/docs/code-review.md
         run: |
@@ -187,7 +192,7 @@ jobs:
               echo '### AI Review Failed (not a pass)'
               echo ''
               echo "review_verdict: $verdict ; conclusion: ${REVIEW_CONCLUSION:-unknown} ; step outcome: ${REVIEW_STEP_OUTCOME:-unknown}"
-              echo 'review_mode=enforce: AI review did not pass. Open Important findings remain (or the Review Ledger is escalated), so this run fails and the required AI review status check blocks merge. Fix or resolve the open Important findings, push the changes and let the review re-run until the sticky Review Ledger converges for the current head. Never treat this run as passed or converged.'
+              echo 'review_mode=enforce: AI review did not pass. Open Important findings remain (or the Review Ledger is escalated), so this run fails and the required AI review status check blocks merge. Fix the open Important findings, then subscribe with the claude-review:auto label (or comment @claude review) and push so a real review runs until the sticky Review Ledger converges for the current head; pushing an unsubscribed PR skips review and does not turn the check green. Never treat this run as passed or converged.'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -199,6 +204,51 @@ jobs:
               echo ''
               echo "review_verdict: $verdict ; conclusion: ${REVIEW_CONCLUSION:-unknown} ; step outcome: ${REVIEW_STEP_OUTCOME:-unknown}"
               echo 'The reviewer run failed or returned no valid conclusion. Inspect the Run read-only AI review step log for the provider/runtime error details. Never treat this run as converged or passed.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$verdict" = "skipped" ]; then
+            if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${PR_DRAFT:-}" != "true" ]; then
+              ledger_ok=0
+              if [ -n "${REVIEW_LEDGER:-}" ]; then
+                if python3 -c '
+          import json, sys
+          try:
+              ledger = json.load(sys.stdin)
+          except Exception:
+              sys.exit(1)
+          if not isinstance(ledger, dict):
+              sys.exit(1)
+          if str(ledger.get("status", "")) != "converged":
+              sys.exit(1)
+          if str(ledger.get("last_reviewed_head_sha", "")) != sys.argv[1]:
+              sys.exit(1)
+          ' "${PR_HEAD_SHA:-}" <<<"$REVIEW_LEDGER"; then
+                  ledger_ok=1
+                fi
+              fi
+              if [ "$ledger_ok" != "1" ]; then
+                echo "::error title=AI review not passed (not converged for current head)::review_verdict=skipped review_important_count=${REVIEW_IMPORTANT_COUNT:-unknown}: the required AI review check stays red because the review skipped this run while the sticky Review Ledger is not converged for the current pull request head ${PR_HEAD_SHA:-unknown}. Subscribe with the claude-review:auto label or comment @claude review, then wait for the Review Ledger to converge."
+                {
+                  echo ''
+                  echo '### AI Review Not Passed (not converged for current head)'
+                  echo ''
+                  echo "review_verdict: $verdict ; review_important_count: ${REVIEW_IMPORTANT_COUNT:-unknown} ; head: ${PR_HEAD_SHA:-unknown}"
+                  echo 'The reviewer skipped this run while the authoritative sticky Review Ledger (claude-review-summary:v1) is not converged for the current pull request head. Skips such as an unsubscribed push, a re-run of an unconverged head, an escalated/converged skip after new commits, or a stopped subscription never count as a pass. Subscribe with the claude-review:auto label or comment @claude review, fix remaining Important findings, and wait until the Review Ledger converges for the current head. Never treat this run as passed or converged.'
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+            fi
+            exit 0
+          fi
+          if [ "$verdict" != "pass" ]; then
+            echo "::error title=AI review not passed (unknown verdict)::review_verdict=$verdict: AI review did not return a pass verdict; the required AI review check stays red."
+            {
+              echo ''
+              echo '### AI Review Not Passed (unknown verdict)'
+              echo ''
+              echo "review_verdict: ${verdict:-unknown}"
+              echo 'AI review did not produce an accepted pass result. Inspect the Run read-only AI review step log; never treat this run as passed or converged.'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
